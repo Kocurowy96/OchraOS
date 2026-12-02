@@ -85,8 +85,14 @@ int main(void) {
         _exit(0);
     }
     close(fds[1]);
-    long length = read(fds[0], buffer, sizeof buffer - 1);
-    buffer[length > 0 ? length : 0] = 0;
+    // Until the end: a read returns what is there, and the child may write in several parts
+    // (the compiler turns that printf into puts, which writes the newline on its own).
+    long length = 0;
+    long count;
+    while ((count = read(fds[0], buffer + length, sizeof buffer - 1 - length)) > 0) {
+        length += count;
+    }
+    buffer[length] = 0;
     printf("child wrote: %s", buffer);
     close(fds[0]);
     waitpid(child, NULL, 0);
