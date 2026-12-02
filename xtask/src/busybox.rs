@@ -19,6 +19,8 @@ const BUSYBOX: Pinned = Pinned {
     repository: "https://git.busybox.net/busybox",
     tag: "1_38_0",
     commit: "fc71374dfccd46448c62947269a35f1420d7ee28",
+    // GitHub runners sometimes cannot reach git.busybox.net.
+    mirrors: &["https://github.com/mirror/busybox"],
 };
 
 /// The BusyBox binary and the applets it has (`busybox --list`).

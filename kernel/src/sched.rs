@@ -11,13 +11,15 @@
 //! ```text
 //!            schedule()               wait queue: prepare_sleep()      block()
 //!   Ready <-------------> Running ------------------------> Sleeping ---------> Blocked
-//!     ^       picked                ^   wake() before block()  |                    |
-//!     |                             +--------------------------+                    |
+//!     ^ ^     picked                ^   wake() before block()  |                    |
+//!     | |                           +--------------------------+                    |
+//!     | +---------------------- schedule(): preempted ---------+                    |
 //!     +---------------------------------- wake(): back into the queue --------------+
 //! ```
 //!
 //! "Sleeping" means: about to block, but still running. A wake-up that comes in that window
-//! (from another CPU, or an interrupt) simply cancels the sleep, so it is never lost. Only a
+//! (from another CPU, or an interrupt) simply cancels the sleep, so it is never lost; a
+//! timer tick in that window queues the task as if it had been woken. Only a
 //! "Blocked" task is off the CPU and out of the queue; waking it puts it back in the queue,
 //! and `task::switch_to` makes the next CPU wait until the old one has really left it.
 
@@ -149,15 +151,15 @@ pub fn schedule() {
             let mut queue = RUN_QUEUE.lock();
             let thread = thread(&current);
             match thread.state.load(Ordering::Relaxed) {
-                state::RUNNING => pick(&mut queue).inspect(|_| {
+                // A sleeping task is preempted like a running one, never blocked here: it may
+                // not have checked its condition yet since it registered, and an event that
+                // came before the registration would then never wake it (Linux keeps a
+                // preempted task on the run queue too). Back on a CPU, it finds itself
+                // running, so `block` returns and the wait checks again.
+                state::RUNNING | state::SLEEPING => pick(&mut queue).inspect(|_| {
                     thread.state.store(state::READY, Ordering::Relaxed);
                     queue.push_back(current.clone());
                 }),
-                // Preempted on its way to block: block now.
-                state::SLEEPING => {
-                    thread.state.store(state::BLOCKED, Ordering::Relaxed);
-                    Some(pick_any(&mut queue))
-                }
                 _ => None,
             }
         };

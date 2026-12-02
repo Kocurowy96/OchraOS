@@ -121,6 +121,10 @@ Lesson from the xz backdoor (2024): open code allows audits but does not guarant
 attacks can come through trust and pressure on a maintainer.
 
 - Build only from Git sources, never from release tarballs. CI flags unexplained binary files.
+- External sources (musl, BusyBox) are pinned to a tag and a commit hash; the build fails if
+  the checked-out commit is not the pinned one. A mirror may stand in for an unreachable
+  project server, but from it only the pinned commit is fetched, by its hash: a mirror can
+  make the build fail, never change what is built.
 - Reproducible builds: the same source gives the same image, bit for bit.
 - Commit rights are granted slowly. Changes to CI, build scripts and Ochra Guard always need
   review by two people.

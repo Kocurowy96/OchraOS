@@ -17,6 +17,7 @@ const MUSL: Pinned = Pinned {
     repository: "https://git.musl-libc.org/git/musl",
     tag: "v1.2.6",
     commit: "9fa28ece75d8a2191de7c5bb53bed224c5947417",
+    mirrors: &[],
 };
 
 /// Returns musl's install prefix (with `include/` and `lib/`), building it first if needed.
