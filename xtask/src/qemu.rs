@@ -48,7 +48,10 @@ pub fn command(image: &Path) -> Result<Command> {
     let mut qemu = Command::new("qemu-system-x86_64");
     qemu.args(["-machine", "q35", "-m", "256M"])
         // `max`: every CPU feature the accelerator can offer (we will want SMEP/SMAP later).
-        .args(["-cpu", "max"])
+        // `+invtsc`: a TSC with a constant rate, as on real CPUs for many years; `max` leaves
+        // it out under KVM (it stops live migration), and the monotonic clock would then
+        // only move in 10 ms ticks.
+        .args(["-cpu", "max,+invtsc"])
         // Four cores, so SMP code always runs on more than one.
         .args(["-smp", "4"])
         // Hardware virtualisation if available, otherwise plain emulation.

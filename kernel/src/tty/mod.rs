@@ -46,7 +46,7 @@ use termios::index::*;
 use termios::{Termios, WindowSize, input, local, output};
 
 pub use pty::devpts_root;
-pub use serial::poll as poll_serial;
+pub use serial::{poll as poll_serial, start_output_task};
 
 /// How many bytes of input a terminal holds (Linux's `N_TTY_BUF_SIZE`).
 const INPUT_SIZE: usize = 4096;

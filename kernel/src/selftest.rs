@@ -432,24 +432,21 @@ static TASKS_DONE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32
 /// (never how long anything takes).
 #[cfg(feature = "selftest")]
 pub fn spawn_tasks() {
-    fn steps(name: &str) {
+    // They end when done: a task that stayed would always be ready to run, and an idle task
+    // only runs when no other task is.
+    fn steps(name: &str) -> ! {
         for step in 1..=TASK_STEPS {
             log::info!("task {name}: step {step} of {TASK_STEPS}");
             ochra_frame::arch::interrupts::wait();
         }
         TASKS_DONE.fetch_add(1, core::sync::atomic::Ordering::Release);
+        crate::sched::exit_current()
     }
     fn task_a() -> ! {
-        steps("A");
-        loop {
-            ochra_frame::arch::interrupts::wait();
-        }
+        steps("A")
     }
     fn task_b() -> ! {
-        steps("B");
-        loop {
-            ochra_frame::arch::interrupts::wait();
-        }
+        steps("B")
     }
     crate::sched::spawn("A", task_a);
     crate::sched::spawn("B", task_b);

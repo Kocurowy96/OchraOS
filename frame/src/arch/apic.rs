@@ -20,7 +20,7 @@ use core::fmt;
 use spin::Once;
 
 use super::cpu::{read_msr, write_msr};
-use super::pit;
+use super::{interrupts, pit};
 use crate::mm::PhysAddr;
 use crate::mm::paging;
 
@@ -39,6 +39,9 @@ const TASK_PRIORITY: u32 = 0x80;
 const EOI: u32 = 0xB0;
 const SPURIOUS: u32 = 0xF0;
 const INTERRUPT_COMMAND: u32 = 0x300;
+/// xAPIC only: the destination half of the interrupt command register (x2APIC has one
+/// 64-bit register).
+const INTERRUPT_COMMAND_HIGH: u32 = 0x310;
 const LVT_TIMER: u32 = 0x320;
 const TIMER_INITIAL_COUNT: u32 = 0x380;
 const TIMER_CURRENT_COUNT: u32 = 0x390;
@@ -193,6 +196,35 @@ pub fn start_timer(hz: u32) -> TimerInfo {
     apic.write(LVT_TIMER, TIMER_PERIODIC | u32::from(TIMER_VECTOR));
     apic.write(TIMER_INITIAL_COUNT, (counts_per_ms * 1000 / hz).max(1));
     TimerInfo { counts_per_ms, hz }
+}
+
+/// Sends interrupt `vector` to the core whose local APIC ID is `apic_id`.
+pub fn send_to(apic_id: u32, vector: u8) {
+    let apic = local();
+    // Off, so that no handler on this core sends an IPI between the two xAPIC writes.
+    let were_enabled = interrupts::disable();
+    match apic.kind {
+        // SAFETY: MSR 0x830 is the x2APIC interrupt command register; destination in the
+        // high half, fixed delivery of `vector` in the low half. It only raises `vector` on
+        // that core.
+        Kind::X2Apic => unsafe {
+            write_msr(
+                0x800 + INTERRUPT_COMMAND / 16,
+                (u64::from(apic_id) << 32) | u64::from(vector),
+            )
+        },
+        Kind::XApic => {
+            // The destination first: writing the low half sends the interrupt.
+            apic.write(INTERRUPT_COMMAND_HIGH, apic_id << 24);
+            apic.write(INTERRUPT_COMMAND, u32::from(vector));
+            while apic.read(INTERRUPT_COMMAND) & (1 << 12) != 0 {
+                core::hint::spin_loop();
+            }
+        }
+    }
+    if were_enabled {
+        interrupts::enable();
+    }
 }
 
 /// Sends interrupt `vector` to every other core.

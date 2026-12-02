@@ -105,7 +105,9 @@ Checklist:
       groups, stopping and continuing processes, `poll`, `ppoll`, `select`, `pselect6`;
       ash with line editing and job control; minimal `/proc` and `/sys`
 - [ ] P3: PCI (ACPI MCFG, ECAM), NVMe (polling, then MSI-X), block cache, GPT; AHCI; disk
-      images made by `cargo xtask` without root (`mkfs.ext4 -d`)
+      images made by `cargo xtask` without root (`mkfs.ext4 -d`). First done: switches and
+      wake-ups without waiting for a tick (idle tasks out of the run queue, reschedule IPIs,
+      asynchronous console output), with a latency test
 - [ ] P4: ext2 (read and write), then ext4 (extents, 64bit, flex_bg, metadata checksums),
       writing without the journal (see `docs/decisions.md`); `mount`, `umount2`; the kernel
       mounts `root=`; boot test from ext4 on a virtual NVMe disk; in CI, after the write

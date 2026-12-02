@@ -89,6 +89,7 @@ fn main(boot: &'static BootInfo) -> ! {
     selftest::prepare(command_line);
     smp::init_boot_cpu();
     time::init(smp::cpu_count());
+    sched::init(smp::cpu_count());
 
     let local_apic = apic::init();
     pic::disable();
@@ -136,10 +137,8 @@ fn main(boot: &'static BootInfo) -> ! {
     if !selftest::runs_user_tests(command_line) {
         start_init(command_line);
     }
-    // One idle task per CPU, so every CPU always has something to run.
-    for _ in 0..smp::cpu_count() {
-        sched::spawn("idle", idle);
-    }
+    tty::start_output_task();
+    sched::spawn_idle_tasks(idle);
     sched::start(true);
 }
 
@@ -187,7 +186,8 @@ fn ap_main(cpu: CpuInfo) -> ! {
 
 static BOOT_FINISHED: AtomicBool = AtomicBool::new(false);
 
-/// Runs when no other task has work: sleeps until the next interrupt.
+/// Every CPU's idle task (see `sched::spawn_idle_tasks`): runs when no other task has work, and sleeps
+/// until the next interrupt.
 fn idle() -> ! {
     while !selftest::tasks_finished() {
         interrupts::wait();

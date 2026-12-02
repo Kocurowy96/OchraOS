@@ -5,6 +5,11 @@
 //! a task may continue on a different CPU after every tick. The mechanism (task stacks, the
 //! context switch, making sure two CPUs never run the same task) is in `ochra_frame::task`.
 //!
+//! Every CPU also has its own idle task, which is never in the queue: a CPU runs it only when
+//! the queue is empty, and leaves it as soon as there is work. A wake-up that queues a task
+//! while some CPU idles sends that CPU an IPI, so the task runs at once instead of at that
+//! CPU's next timer tick (as Linux's reschedule IPI).
+//!
 //! Every task has a [`Thread`] record with its scheduling state. All state changes happen
 //! under the run queue lock, so they are seen in one order by every CPU:
 //!
@@ -28,7 +33,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use ochra_frame::arch::interrupts;
+use ochra_frame::arch::{apic, interrupts};
+use ochra_frame::cpu_local;
 use ochra_frame::mm::user::UserSpace;
 use ochra_frame::sync::{IrqMutex, TryMutex, TryMutexGuard};
 use ochra_frame::task::{self, Task};
@@ -42,6 +48,8 @@ pub struct Thread {
     state: AtomicU8,
     /// The process the task belongs to (user tasks; `None` for kernel tasks).
     pub process: Option<Arc<Process>>,
+    /// A CPU's idle task: never queued, never blocks.
+    idle: bool,
 }
 
 mod state {
@@ -54,10 +62,15 @@ mod state {
 
 impl Thread {
     fn new(process: Option<Arc<Process>>) -> Arc<Self> {
+        Self::with(process, false)
+    }
+
+    fn with(process: Option<Arc<Process>>, idle: bool) -> Arc<Self> {
         Arc::new(Self {
             // Becomes `READY` when queued.
             state: AtomicU8::new(state::READY),
             process,
+            idle,
         })
     }
 }
@@ -69,12 +82,74 @@ pub fn thread(task: &Task) -> &Thread {
         .expect("every task is created by the scheduler, with a Thread")
 }
 
-/// Tasks waiting for the CPU, in the order they will get it. The running task is not here.
-static RUN_QUEUE: IrqMutex<VecDeque<Arc<Task>>> = IrqMutex::new(VecDeque::new());
+/// The interrupt vector of the reschedule IPI, sent to an idle CPU when there is work.
+pub const RESCHEDULE_VECTOR: u8 = 0x31;
+
+/// Tasks waiting for a CPU, and what the scheduler knows about every CPU. One lock for both:
+/// whether a CPU idles changes together with the queue.
+struct RunQueue {
+    /// Tasks waiting for a CPU, in the order they will get it. Neither the running tasks nor
+    /// the idle tasks are here.
+    ready: VecDeque<Arc<Task>>,
+    /// Indexed by the CPU's logical index; made by [`init`], filled in by
+    /// [`spawn_idle_tasks`] and [`start`].
+    cpus: Vec<Cpu>,
+}
+
+#[derive(Default)]
+struct Cpu {
+    /// Runs when the queue is empty.
+    idle: Option<Arc<Task>>,
+    apic_id: u32,
+    /// Runs its idle task and has not been sent a reschedule IPI since: it may be sent one.
+    can_kick: bool,
+}
+
+impl RunQueue {
+    /// The task CPU `cpu` runs next: the first one in the queue, or its idle task. Marks it
+    /// running.
+    fn next(&mut self, cpu: usize) -> Arc<Task> {
+        let slot = &mut self.cpus[cpu];
+        let next = match self.ready.pop_front() {
+            Some(task) => {
+                slot.can_kick = false;
+                task
+            }
+            None => {
+                slot.can_kick = true;
+                slot.idle
+                    .clone()
+                    .expect("sched::spawn_idle_tasks gives every CPU an idle task")
+            }
+        };
+        thread(&next).state.store(state::RUNNING, Ordering::Relaxed);
+        next
+    }
+
+    /// An idle CPU to send a reschedule IPI to (its APIC ID), if there is one. It will not be
+    /// picked again until it has looked at the queue.
+    fn kick_idle_cpu(&mut self) -> Option<u32> {
+        let cpu = self.cpus.iter_mut().find(|cpu| cpu.can_kick)?;
+        cpu.can_kick = false;
+        Some(cpu.apic_id)
+    }
+}
+
+static RUN_QUEUE: IrqMutex<RunQueue> = IrqMutex::new(RunQueue {
+    ready: VecDeque::new(),
+    cpus: Vec::new(),
+});
 
 /// Puts a new task at the end of the queue.
 fn enqueue(task: Arc<Task>) {
-    RUN_QUEUE.lock().push_back(task);
+    let kick = {
+        let mut queue = RUN_QUEUE.lock();
+        queue.ready.push_back(task);
+        queue.kick_idle_cpu()
+    };
+    if let Some(apic_id) = kick {
+        apic::send_to(apic_id, RESCHEDULE_VECTOR);
+    }
 }
 
 /// Creates a kernel task and puts it at the end of the queue.
@@ -109,11 +184,38 @@ pub fn spawn_fork(
 /// Set by the boot CPU once the first tasks are queued; the other CPUs wait for it.
 static READY: AtomicBool = AtomicBool::new(false);
 
-/// Starts scheduling on this CPU: runs the first queued task, and the caller's code never
-/// continues. The boot CPU calls it once the first tasks are queued; the other CPUs call it
-/// right away and wait (taking interrupts) until the boot CPU gets here.
+/// Makes room for `cpus` CPUs. Call once, on the boot CPU, before the other CPUs start: from
+/// then on the scheduler's records never grow, so the other CPUs do not allocate while
+/// they start (the boot self-tests count frames and heap bytes meanwhile).
+pub fn init(cpus: u32) {
+    RUN_QUEUE
+        .lock()
+        .cpus
+        .resize_with(cpus as usize, Cpu::default);
+}
+
+/// Creates one idle task per CPU, running `idle`: it runs when there is nothing else to do,
+/// and should sleep until the next interrupt (a task queued meanwhile comes with a reschedule
+/// IPI). Call once, on the boot CPU, before [`start`].
+pub fn spawn_idle_tasks(idle: fn() -> !) {
+    let cpus = RUN_QUEUE.lock().cpus.len();
+    let tasks: Vec<Arc<Task>> = (0..cpus)
+        .map(|_| task::spawn("idle", idle, Some(Thread::with(None, true))))
+        .collect();
+    let mut queue = RUN_QUEUE.lock();
+    for (cpu, task) in queue.cpus.iter_mut().zip(tasks) {
+        cpu.idle = Some(task);
+    }
+}
+
+/// Starts scheduling on this CPU: runs the first queued task (or its idle task), and the
+/// caller's code never continues. The boot CPU calls it once the first tasks are queued; the
+/// other CPUs call it right away and wait (taking interrupts) until the boot CPU gets here.
 pub fn start(boot_cpu: bool) -> ! {
+    let cpu = cpu_local::cpu_index() as usize;
+    RUN_QUEUE.lock().cpus[cpu].apic_id = cpu_local::apic_id();
     if boot_cpu {
+        interrupts::set_handler(RESCHEDULE_VECTOR, |_| schedule());
         READY.store(true, Ordering::Release);
     }
     while !READY.load(Ordering::Acquire) {
@@ -122,26 +224,12 @@ pub fn start(boot_cpu: bool) -> ! {
     // Interrupts off until the task runs: a tick in between would find no current task and
     // do nothing, but the popped task must not wait outside the queue for long.
     interrupts::disable();
-    let first =
-        pick(&mut RUN_QUEUE.lock()).expect("fewer tasks than CPUs (every CPU needs an idle task)");
+    let first = RUN_QUEUE.lock().next(cpu);
     task::start(first)
 }
 
-/// Takes the next task from the queue and marks it running.
-fn pick(queue: &mut VecDeque<Arc<Task>>) -> Option<Arc<Task>> {
-    let next = queue.pop_front()?;
-    thread(&next).state.store(state::RUNNING, Ordering::Relaxed);
-    Some(next)
-}
-
-/// Like [`pick`], when the current task cannot go on: there is always a task, because idle
-/// tasks (one per CPU) never block, so at least one of them waits in the queue.
-fn pick_any(queue: &mut VecDeque<Arc<Task>>) -> Arc<Task> {
-    pick(queue).expect("the run queue holds an idle task")
-}
-
 /// Gives the CPU to the next task in the queue, if there is one. Called on every timer tick,
-/// and by `sched_yield`.
+/// by the reschedule IPI, and by `sched_yield`.
 pub fn schedule() {
     // Interrupts stay off from looking at the current task until the switch: a timer tick in
     // between would queue the current task twice.
@@ -149,17 +237,28 @@ pub fn schedule() {
     if let Some(current) = task::current() {
         let next = {
             let mut queue = RUN_QUEUE.lock();
+            let cpu = cpu_local::cpu_index() as usize;
             let thread = thread(&current);
             match thread.state.load(Ordering::Relaxed) {
+                // Nothing else to run: go on (an idle CPU may be sent an IPI again).
+                state::RUNNING | state::SLEEPING if queue.ready.is_empty() => {
+                    if thread.idle {
+                        queue.cpus[cpu].can_kick = true;
+                    }
+                    None
+                }
                 // A sleeping task is preempted like a running one, never blocked here: it may
                 // not have checked its condition yet since it registered, and an event that
                 // came before the registration would then never wake it (Linux keeps a
                 // preempted task on the run queue too). Back on a CPU, it finds itself
                 // running, so `block` returns and the wait checks again.
-                state::RUNNING | state::SLEEPING => pick(&mut queue).inspect(|_| {
+                state::RUNNING | state::SLEEPING => {
                     thread.state.store(state::READY, Ordering::Relaxed);
-                    queue.push_back(current.clone());
-                }),
+                    if !thread.idle {
+                        queue.ready.push_back(current.clone());
+                    }
+                    Some(queue.next(cpu))
+                }
                 _ => None,
             }
         };
@@ -199,7 +298,7 @@ fn block(current: &Task) {
         let thread = thread(current);
         (thread.state.load(Ordering::Relaxed) == state::SLEEPING).then(|| {
             thread.state.store(state::BLOCKED, Ordering::Relaxed);
-            pick_any(&mut queue)
+            queue.next(cpu_local::cpu_index() as usize)
         })
     };
     if let Some(next) = next {
@@ -213,15 +312,25 @@ fn block(current: &Task) {
 /// Makes `task` run again if it sleeps or is blocked. May be called from any CPU and from
 /// interrupt handlers.
 pub fn wake(task: &Arc<Task>) {
-    let mut queue = RUN_QUEUE.lock();
-    let thread = thread(task);
-    match thread.state.load(Ordering::Relaxed) {
-        state::SLEEPING => thread.state.store(state::RUNNING, Ordering::Relaxed),
-        state::BLOCKED => {
-            thread.state.store(state::READY, Ordering::Relaxed);
-            queue.push_back(task.clone());
+    let kick = {
+        let mut queue = RUN_QUEUE.lock();
+        let thread = thread(task);
+        match thread.state.load(Ordering::Relaxed) {
+            state::SLEEPING => {
+                thread.state.store(state::RUNNING, Ordering::Relaxed);
+                None
+            }
+            state::BLOCKED => {
+                thread.state.store(state::READY, Ordering::Relaxed);
+                queue.ready.push_back(task.clone());
+                queue.kick_idle_cpu()
+            }
+            _ => None,
         }
-        _ => {}
+    };
+    // After the lock: the IPI's handler on the other CPU takes it at once.
+    if let Some(apic_id) = kick {
+        apic::send_to(apic_id, RESCHEDULE_VECTOR);
     }
 }
 
@@ -234,7 +343,7 @@ pub fn exit_current() -> ! {
         thread(&current)
             .state
             .store(state::EXITED, Ordering::Relaxed);
-        pick_any(&mut queue)
+        queue.next(cpu_local::cpu_index() as usize)
     };
     drop(current);
     task::exit_to(next)
