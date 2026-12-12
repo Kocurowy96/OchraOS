@@ -1,0 +1,36 @@
+{# SPDX-License-Identifier: MIT OR Apache-2.0 #}
+{% extends "base.html" %}
+{% block title %}Credits — {{ config.title }}{% endblock title %}
+{% block description %}{{ page.description }}{% endblock description %}
+{% block content %}
+  {% set credits = load_data(path="data/credits.toml") %}
+  <section class="wrap section stack post">
+    <div class="heading">
+      <p class="eyebrow">Credits</p>
+      <h1 class="h1-page">Who made OchraOS</h1>
+    </div>
+    <p class="lead">OchraOS is written with AI assistants. Every change is reviewed and signed off by a human, who takes responsibility for it; the commits say which model helped. The rules are in <a href="{{ config.extra.repo_url }}/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>.</p>
+    <ul class="credit-list">
+      {% for person in credits.people %}
+      <li class="credit credit-{{ person.kind }}">
+        <span class="credit-name">{{ person.name }}{% if person.period %} <span class="credit-period">({{ person.period }})</span>{% endif %}</span>
+        <span class="credit-role">{{ person.role }}</span>
+      </li>
+      {% endfor %}
+    </ul>
+
+    <div class="heading">
+      <h2 class="h2-small">Thanks</h2>
+      <p class="lead-small">People who help with the system will be listed here. For now, see the <a href="{{ config.extra.repo_url }}/graphs/contributors">contributors on GitHub</a>.</p>
+    </div>
+
+    <div class="heading">
+      <h2 class="h2-small">Built with</h2>
+      <ul class="tool-list">
+        {% for tool in credits.tools %}
+        <li><a href="{{ tool.url }}">{{ tool.name }}</a>: {{ tool.what }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+  </section>
+{% endblock content %}

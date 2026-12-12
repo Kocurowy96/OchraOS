@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Who made OchraOS: shown in the footer and on the Credits page. Whether models are named is
+# an open question (the project-design chat advised against it); to change the policy, edit
+# only this file. `kind` is "human" or "ai".
+
+[[people]]
+name = "Kocurowy96"
+kind = "human"
+role = "Idea and vision, design decisions, mascots, review and sign-off of every change"
+
+# `period` is when the model worked on the project; the open end ("Nov 2026 –") is closed when
+# a model is replaced, so this list becomes the project's history of models.
+[[people]]
+name = "Claude Opus 5.5 (chat)"
+kind = "ai"
+period = "Nov 2026 –"
+role = "Design discussions and architecture, stage planning, pitstop reviews, website and mascot mockups"
+
+[[people]]
+name = "Claude Opus 5.5 (Claude Code)"
+kind = "ai"
+period = "Nov 2026 –"
+role = "Most of the system's code"
+
+[[people]]
+name = "Claude Sonnet 5.5 (Claude Code)"
+kind = "ai"
+period = "Dec 2026 –"
+role = "The website and branding docs"
+
+# Projects OchraOS is built with or on. Shown on the Credits page.
+[[tools]]
+name = "Rust"
+url = "https://www.rust-lang.org"
+what = "the language of the kernel"
+
+[[tools]]
+name = "Linux"
+url = "https://www.kernel.org"
+what = "the system-call interface OchraOS implements, and the reference our tests compare with"
+
+[[tools]]
+name = "Linux man-pages"
+url = "https://man7.org/linux/man-pages/"
+what = "the specification of every system call we write"
+
+[[tools]]
+name = "Asterinas"
+url = "https://github.com/asterinas/asterinas"
+what = "inspiration for the framekernel split: a small unsafe core and a safe kernel"
+
+[[tools]]
+name = "e2fsprogs"
+url = "https://e2fsprogs.sourceforge.net"
+what = "makes and checks the ext4 test disks"
+
+[[tools]]
+name = "Limine"
+url = "https://limine-bootloader.org"
+what = "boots the kernel"
+
+[[tools]]
+name = "musl"
+url = "https://musl.libc.org"
+what = "the C library of our test programs and BusyBox"
+
+[[tools]]
+name = "BusyBox"
+url = "https://busybox.net"
+what = "the shell and the basic tools"
+
+[[tools]]
+name = "QEMU"
+url = "https://www.qemu.org"
+what = "runs the system for every test"
+
+[[tools]]
+name = "Zola"
+url = "https://www.getzola.org"
+what = "builds this website"
+
+[[tools]]
+name = "Roboto Flex"
+url = "https://github.com/googlefonts/roboto-flex"
+what = "the font of this website (SIL OFL 1.1)"
