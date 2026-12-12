@@ -9,6 +9,7 @@ mod check_unsafe;
 mod cpio;
 mod disk;
 mod ext4;
+mod fuzz;
 mod git;
 mod image;
 mod limine;
@@ -35,15 +36,25 @@ commands:
   test [case…] [--repeat N]
                      boot in QEMU headless and check the serial log: every case, or
                      only those named (boot, usertests, onecpu…), each N times
-  check-unsafe       fail if `unsafe` appears in code outside frame/
+  check-unsafe       fail if `unsafe` appears in code outside frame/, and check the
+                     no-panic rules of the crates in fs/
+  fuzz [target…] [--time SECONDS]
+                     fuzz the ext4 parser (targets: image, patches; 60 s each by
+                     default) with the nightly pinned in fs/ext4/fuzz/
+  fuzz --regression <target> <crash file>
+                     keep a crash the fuzzer found as a regression test
 
 --release builds an optimised kernel without debug output (no addresses in the log).";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let command = arguments.first().map(String::as_str);
-    if command == Some("test") {
-        let result = test::parse(&arguments[1..]).and_then(|selection| test::run(&selection));
+    if matches!(command, Some("test" | "fuzz")) {
+        let result = if command == Some("test") {
+            test::parse(&arguments[1..]).and_then(|selection| test::run(&selection))
+        } else {
+            fuzz::parse(&arguments[1..]).and_then(|request| fuzz::run(&request))
+        };
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

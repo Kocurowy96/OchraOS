@@ -43,6 +43,8 @@ Between pitstops, stop right away only when:
 ```
 kernel/     the kernel crate (no_std, target x86_64-unknown-none), safe Rust only
 frame/      ochra-frame: boot entry, arch code, drivers' register access — all low-level unsafe
+fs/         filesystem formats as no_std crates (fs/ext4; later fs/erofs, fs/fat): no unsafe,
+            no panics, no dependencies, fuzzed on the host (fs/*/fuzz/)
 xtask/      build / run / test helper, used as `cargo xtask <cmd>`
 docs/       design documents — read the relevant one before a larger change
 journal/    session journal, one file per day (journal/YYYY-MM-DD.md)
@@ -58,6 +60,8 @@ cargo xtask run      # boot in QEMU (UEFI via OVMF), 4 cores, serial in the term
 cargo xtask test     # boot in QEMU headless and check the serial log
 cargo xtask test onecpu --repeat 20  # only the named cases, each N times (flaky hunts)
 cargo xtask check-unsafe  # fail if `unsafe` appears in code outside frame/
+cargo xtask fuzz --time 600  # fuzz the ext4 parser (pinned nightly + cargo-fuzz 0.13.2)
+cargo test -p ochra-ext4  # host tests of the ext4 crate (images from mkfs, regressions)
 ```
 
 The owner's machine is Garuda Linux (Arch-based). OVMF lives in `/usr/share/edk2/x64/`.
@@ -78,6 +82,8 @@ The owner's machine is Garuda Linux (Arch-based). OVMF lives in `/usr/share/edk2
 6. **No unexplained binary files** in the repository. Build only from source.
 7. **Toolchain pinned** in `rust-toolchain.toml`. `cargo fmt` clean, `cargo clippy` with
    `-D warnings` clean.
+   - Exception: the fuzzing crates (`fs/*/fuzz/`) pin their own nightly; nothing they build
+     goes into the kernel or the boot image (`docs/decisions.md`).
 8. **Licences:** kernel `GPL-2.0-only`; userspace components `MIT OR Apache-2.0`; artwork
    `CC-BY-SA-4.0`. Put an SPDX header at the top of every source file.
 9. **Commits at pitstops.** At a pitstop (see "Working mode") you run `git commit -s` with an
@@ -105,5 +111,6 @@ The owner's machine is Garuda Linux (Arch-based). OVMF lives in `/usr/share/edk2
 - `docs/security.md` — Ochra Guard, USB protection, keys, supply chain
 - `docs/releases.md` — channels, versioning, codenames
 - `docs/vfs.md` — the VFS: inodes, dentries, mounts, page cache, permissions, locking
+- `docs/ext4.md` — ext2/ext4: parsing untrusted images, htree, checksums, fuzzing
 - `docs/decisions.md` — log of design decisions
 - `CONTRIBUTING.md` — DCO, AI-assisted contributions, code style

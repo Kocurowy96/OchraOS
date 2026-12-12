@@ -25,6 +25,8 @@
 compile_error!("the `selftest` feature must never be enabled in a release build");
 
 #[cfg(feature = "selftest")]
+mod ext4;
+#[cfg(feature = "selftest")]
 mod locks;
 #[cfg(feature = "selftest")]
 mod storage;
@@ -206,6 +208,7 @@ pub fn run_checks() {
     storage::check_pci();
     storage::check_block_layer();
     storage::check_disks();
+    ext4::check_ext4();
 }
 
 /// Terminals: `TIOCSTI` (pushing bytes into a terminal's input, as if typed) is refused

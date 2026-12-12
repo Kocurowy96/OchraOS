@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Fuzzing of the ext4 parser (docs/ext4.md): a few minutes per target on every push, an hour
+# per target once a week. A crash fails the run and is uploaded; `cargo xtask fuzz
+# --regression` turns it into a regression test. Actions are pinned by commit SHA.
+
+name: Fuzz
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Mondays, 03:17 UTC.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: fuzz the ext4 parser
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # mke2fs makes the seeds and the base image.
+      - name: Install e2fsprogs
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends e2fsprogs
+      # The stable toolchain for xtask, then the nightly pinned in fs/ext4/fuzz/.
+      - run: rustup toolchain install
+      - run: rustup toolchain install
+        working-directory: fs/ext4/fuzz
+      - name: Cache cargo-fuzz
+        id: cargo-fuzz
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-0.13.2-${{ runner.os }}
+      - name: Install cargo-fuzz
+        if: steps.cargo-fuzz.outputs.cache-hit != 'true'
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Fuzz
+        run: cargo xtask fuzz --time ${{ github.event_name == 'schedule' && 3600 || 180 }}
+      - name: Upload what the fuzzer found
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: build/fuzz/ext4/artifacts
+          if-no-files-found: ignore

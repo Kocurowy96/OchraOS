@@ -59,12 +59,20 @@ echo "init: /tmp holds $(ls -a /tmp | wc -l) entries again"
 cd /
 
 # Disks, when the test disks of `cargo xtask` are there: the partitions the kernel found, the
-# block device files (/checks/blockdev checks its own results), and the pattern partition of
-# every test disk (NVMe and SATA) read whole through /dev, whose checksums xtask compares
-# with the disk image.
+# block device files (/checks/blockdev checks its own results), the ext4 filesystem on them
+# mounted (/checks/ext4, the same), and the pattern partition of every test disk (NVMe and
+# SATA) read whole through /dev, whose checksums xtask compares with the disk image.
 if [ -e /dev/nvme0n1p1 ]; then
     cat /proc/partitions
     /checks/blockdev
+    /checks/ext4
+    # The same disk through BusyBox's mount, which retries read-only after EROFS (quietly),
+    # and lists the mounts from /proc/mounts.
+    mkdir /tmp/mnt
+    mount -t ext4 /dev/sdb3 /tmp/mnt
+    mount
+    echo "init: mounted $(cat /tmp/mnt/htree/target), $(ls /tmp/mnt/htree/many | wc -l) files"
+    umount /tmp/mnt && rmdir /tmp/mnt
     for partition in nvme0n1p1 nvme1n1p1 sdb1 sdc1; do
         set -- $(dd if=/dev/$partition bs=65536 2>/dev/null | sha256sum)
         echo "init: $partition sha256 $1"

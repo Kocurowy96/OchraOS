@@ -3,3 +3,8 @@
 *.iso
 *.img
 *.log
+# Fuzzing (cargo fuzz): its build output, and what it creates when run by hand.
+/fs/ext4/fuzz/target/
+/fs/ext4/fuzz/artifacts/
+/fs/ext4/fuzz/corpus/
+/fs/ext4/fuzz/coverage/

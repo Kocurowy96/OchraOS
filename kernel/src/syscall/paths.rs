@@ -152,7 +152,7 @@ pub fn openat(dirfd: i32, path: u64, open_flags: u64, permissions: u64) -> Sysca
         if writes || open_flags & O_TRUNC != 0 {
             wanted = wanted.union(Access::WRITE);
         }
-        may_access(&metadata, &credentials, wanted)?;
+        found.may_access(&metadata, &credentials, wanted)?;
     }
     let own = found.inode().open(&found, access_mode);
     let file: Arc<dyn File> = if let Some(own) = own {
@@ -272,7 +272,7 @@ pub fn faccessat2(dirfd: i32, path: u64, mode: u64, at_flags: u64) -> SyscallRes
         credentials.effective_user = credentials.user;
         credentials.effective_group = credentials.group;
     }
-    may_access(
+    found.may_access(
         &found.metadata(),
         &credentials,
         Access::from_bits(mode as u32),
@@ -341,6 +341,8 @@ pub fn readlinkat(dirfd: i32, path: u64, buffer: u64, size: u64) -> SyscallResul
 
 /// Sets the permission bits of the file at `path`: its owner or root only.
 fn change_mode(path: &Path, permissions: u64) -> SyscallResult {
+    // A read-only filesystem first, as Linux's `chmod_common`.
+    path.check_not_read_only()?;
     may_own(&path.metadata(), &credentials()?)?;
     let now = Timestamp::now();
     path.inode().set_metadata(&mut |metadata| {
@@ -370,6 +372,7 @@ pub fn fchmodat(dirfd: i32, path: u64, permissions: u64) -> SyscallResult {
 /// Changes the owner and group of the file at `path`; -1 keeps one. Only root may give a
 /// file away; an owner may set its group to one of its own groups (`man 2 chown`).
 fn change_owner(path: &Path, user: u64, group: u64) -> SyscallResult {
+    path.check_not_read_only()?;
     let user = (user as u32 != u32::MAX).then_some(user as u32);
     let group = (group as u32 != u32::MAX).then_some(group as u32);
     let metadata = path.metadata();
@@ -481,6 +484,7 @@ pub fn utimensat(dirfd: i32, path: u64, times: u64, at_flags: u64) -> SyscallRes
     if wanted == [None, None] {
         return Ok(0);
     }
+    found.check_not_read_only()?;
     // Setting a time to "now" needs only write access; any other time, ownership.
     let metadata = found.metadata();
     let credentials = credentials()?;
@@ -515,7 +519,7 @@ pub fn truncate(path: u64, length: u64) -> SyscallResult {
     if !metadata.is_regular() {
         return Err(EINVAL);
     }
-    may_access(&metadata, &credentials()?, Access::WRITE)?;
+    found.may_access(&metadata, &credentials()?, Access::WRITE)?;
     vfs::truncate(&found, length)?;
     Ok(0)
 }

@@ -100,6 +100,11 @@ impl VfsFile {
 /// working (mail readers ask it) without a write for every read.
 pub fn touch_accessed(path: &Path) {
     const DAY: u64 = 24 * 60 * 60;
+    // Nothing changes on a read-only filesystem, access times neither (Linux's
+    // `atime_needs_update`).
+    if path.mount.read_only {
+        return;
+    }
     let metadata = path.metadata();
     let now = Timestamp::now();
     let stale = metadata.accessed <= metadata.modified
@@ -269,6 +274,7 @@ pub fn truncate(path: &Path, size: u64) -> Result<(), Errno> {
     if metadata.is_directory() {
         return Err(EISDIR);
     }
+    path.check_not_read_only()?;
     let inode = path.inode();
     let cache = inode.page_cache().ok_or(EINVAL)?;
     if size > MAX_FILE_SIZE {

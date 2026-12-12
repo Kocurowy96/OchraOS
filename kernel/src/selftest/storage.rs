@@ -49,7 +49,7 @@ const EXT4_UUID: [u8; 16] = [
     0x4f, 0x43, 0x48, 0x52, 0x41, 0x00, 0x40, 0x00, 0x80, 0x00, 0, 0, 0, 0, 0, 0xe4,
 ];
 const EXT4_LABEL: &[u8] = b"ochra-root";
-const EXT4_INODES: u32 = 2048;
+const EXT4_INODES: u32 = 8192;
 const EXT4_BLOCKS: u32 = 77_824 * 512 / 4096;
 
 /// The large disk (`disk::BIG_SECTORS` in xtask): block numbers above 2^32. It is zeros

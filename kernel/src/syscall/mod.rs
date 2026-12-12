@@ -9,6 +9,7 @@
 mod credentials;
 mod files;
 mod memory;
+mod mounts;
 mod names;
 mod paths;
 mod poll;
@@ -118,6 +119,8 @@ mod number {
     pub const MKNOD: u64 = 133;
     pub const ARCH_PRCTL: u64 = 158;
     pub const SYNC: u64 = 162;
+    pub const MOUNT: u64 = 165;
+    pub const UMOUNT2: u64 = 166;
     pub const GETTID: u64 = 186;
     pub const TKILL: u64 = 200;
     pub const TIME: u64 = 201;
@@ -184,6 +187,8 @@ fn dispatch(context: &mut UserContext) {
         number::FSYNC | number::FDATASYNC => files::fsync(a0),
         number::SYNCFS => files::syncfs(a0),
         number::SYNC => files::sync(),
+        number::MOUNT => mounts::mount(a0, a1, a2, a3, a4),
+        number::UMOUNT2 => mounts::umount2(a0, a1),
         number::GETDENTS64 => files::getdents64(a0, a1, a2),
         number::STAT => paths::stat(a0, a1),
         number::LSTAT => paths::lstat(a0, a1),

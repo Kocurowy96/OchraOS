@@ -2,7 +2,9 @@
 
 [workspace]
 resolver = "3"
-members = ["frame", "kernel", "xtask"]
+members = ["frame", "fs/ext4", "kernel", "xtask"]
+# The fuzzing crate has its own workspace and a pinned nightly (docs/decisions.md).
+exclude = ["fs/ext4/fuzz"]
 # A plain `cargo build` / `cargo test` in the repository root only touches the host tool.
 # The kernel needs `--target x86_64-unknown-none`, and `cargo xtask` passes it for us.
 default-members = ["xtask"]

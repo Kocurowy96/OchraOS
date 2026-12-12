@@ -36,11 +36,11 @@ Wine and Proton.
 | Memory | own page tables, frame allocator and heap, guard pages, per-process address spaces |
 | CPUs | SMP, local APIC and timer on every CPU, preemptive scheduler |
 | Processes | `fork`, `execve` of static ELF programs (PIE or not), `wait4`, signals, sessions and job control |
-| Files | VFS with a page cache, tmpfs, procfs, sysfs, initramfs, pipes, terminals with termios |
+| Files | VFS with a page cache, tmpfs, procfs, sysfs, initramfs, pipes, terminals with termios; ext2, ext3 and ext4 read-only (`mount`, `umount`) |
 | Disks | ACPI, PCI, NVMe (MSI-X interrupts) and SATA through AHCI (MSI), reads and writes, GPT partitions, block cache, `/dev/nvme*` and `/dev/sd*` |
 | Userspace | BusyBox shell and tools on musl, with Ctrl-C, Ctrl-Z, `jobs` and `fg` |
 
-Next: reading and writing ext2 and ext4, and booting from ext4 (stage 3), then dynamic glibc programs, threads and `epoll` (stage 4).
+Next: writing ext2 and ext4, and booting from ext4 (stage 3), then dynamic glibc programs, threads and `epoll` (stage 4).
 
 ## Roadmap
 
@@ -95,13 +95,19 @@ window to stop it.
 | `cargo xtask run` | boots the image in QEMU |
 | `cargo xtask test` | boots in QEMU without a window, many times, and checks the log (self-tests, crash reports, Linux ABI comparison) |
 | `cargo xtask test boot --repeat 5` | only the named test cases, each booted N times |
-| `cargo xtask check-unsafe` | fails if `unsafe` appears outside `frame/` |
+| `cargo xtask check-unsafe` | fails if `unsafe` appears outside `frame/`, and checks the rules of the crates in `fs/` |
+| `cargo xtask fuzz --time 600` | fuzzes the ext4 parser (needs `cargo-fuzz`; see below) |
+
+Fuzzing needs the nightly compiler pinned in `fs/ext4/fuzz/rust-toolchain.toml` (rustup
+installs it there by itself) and `cargo install cargo-fuzz --version 0.13.2 --locked`.
+Nothing it builds goes into OchraOS.
 
 ## Repository layout
 
 ```text
 kernel/     the kernel (no_std, safe Rust only)
 frame/      ochra-frame: boot entry, CPU and memory code, register access (all the unsafe)
+fs/         filesystem formats (ext4) as crates without unsafe code or panics, fuzzed
 xtask/      build, run and test helper (cargo xtask)
 userspace/  /init script, BusyBox configuration, test programs
 docs/       design documents

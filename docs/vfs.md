@@ -119,8 +119,8 @@ Rules that prevent deadlocks:
 - `/tmp` is a tmpfs with mode 1777 (sticky, writable by all);
 - a devtmpfs is mounted at `/dev` with `null`, `zero`, `full`, `random`, `urandom`,
   `console`, `tty`, `ptmx` and `ttyS0`, and devpts at `/dev/pts`;
-- until `mount(2)` exists (P4), the kernel also mounts procfs at `/proc` and sysfs at
-  `/sys`;
+- the kernel also mounts procfs at `/proc` and sysfs at `/sys` (`mount(2)` exists since
+  P4a, but `/init` does not mount them yet);
 - in P4 the kernel mounts the disk given by `root=` (ext4) and starts `/sbin/init` or the
   `init=` program from there; with an initramfs, `/init` can still mount it itself
   (`switch_root`).
@@ -190,6 +190,44 @@ and what is still missing:
 - **Mounts** record their kind and source (`/proc/mounts`); there are no mount options yet.
 - **`/proc`** (`kernel/src/fs/procfs.rs`): see the deviations in `docs/decisions.md`
   (2026-11-24) and the access rules in `docs/security.md`.
+
+## As built in P4a
+
+- **`SuperBlock`** is a trait a disk filesystem gives its mounts. For now it has only
+  `sync`, called at unmount. The device number stays in each inode's metadata. `statfs`
+  and the mount options come with the calls that need them.
+- **`Mount`** records:
+  - its source (`/dev/sdb3`, or what `mount` was given for tmpfs);
+  - its type;
+  - whether it is read-only;
+  - its superblock;
+  - the "expiring" mark of `MNT_EXPIRE`.
+- **Read-only mounts** refuse changes as Linux's `mnt_want_write` does, in Linux's order.
+  - `create` and `link` check for an existing name first (`EEXIST` wins).
+  - `unlink`, `rmdir` and `rename` refuse before the lookup.
+  - `chmod`, `chown`, `utimensat` and `truncate` refuse too, and so does an `open` that
+    could write: write access, `O_TRUNC` or `O_CREAT`.
+  - Permission checks follow `sb_permission`: asking to write a regular file, directory
+    or link on a read-only filesystem is `EROFS`, whatever the mode bits, while device
+    nodes stay writable.
+  - `atime` is not updated there.
+- **`mount(2)`** (`kernel/src/syscall/mounts.rs`):
+  - It checks in Linux's order: strings, target, magic flags, `MS_NOUSER`, root, flags,
+    type, source.
+  - It mounts ext2/3/4 from a block device (read-only only: without `MS_RDONLY` it is
+    `EROFS`, after which `mount(8)` retries read-only), new tmpfs instances (`mode=`; the
+    size options are accepted but not enforced), procfs and sysfs.
+  - Remounting, bind mounts, moving and propagation flags are `EINVAL`.
+- **`umount2(2)`**:
+  - A mount is busy (`EBUSY`) while anything but the mount table and the caller holds it
+    (an open file, a current directory, a walk in progress) or something is mounted
+    inside it.
+  - `MNT_DETACH` takes it and everything below it out of the tree at once. The
+    filesystem goes when its last user lets go.
+  - `MNT_EXPIRE` unmounts only on the second call; the first one is `EAGAIN`.
+  - `/` stays (`EBUSY`).
+- **Tests:** `userspace/tests/mount_root.c` (compared with Linux under sudo in CI), the
+  kernel's ext4 self-test and `/checks/ext4` (`docs/ext4.md`).
 
 ## Not in stage 3
 

@@ -36,6 +36,23 @@ jobs:
       # No `unsafe` outside frame/ (CLAUDE.md, rule 3).
       - run: cargo xtask check-unsafe
 
+  ext4:
+    name: ext4 crate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The tests build filesystems with mke2fs and check them with e2fsck, debugfs and
+      # dumpe2fs (fs/ext4/tests/images.rs).
+      - name: Install e2fsprogs
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends e2fsprogs
+      - run: rustup toolchain install
+      - run: cargo clippy --package ochra-ext4 --all-targets -- -D warnings
+      - run: cargo clippy --package ochra-ext4 --target x86_64-unknown-none -- -D warnings
+      # Also replays every crash the fuzzer found (fs/ext4/fuzz/regressions/).
+      - run: cargo test --package ochra-ext4
+
   test:
     name: build and boot test
     runs-on: ubuntu-24.04

@@ -650,11 +650,18 @@ fn meminfo() -> Result<String, Errno> {
     Ok(text)
 }
 
-/// `/proc/mounts`: one line per mount, as `fstab` writes them (no mount options yet).
+/// `/proc/mounts`: one line per mount, as `fstab` writes them (of the options only `ro` or
+/// `rw` yet).
 fn mounts_file() -> Result<String, Errno> {
     Ok(mounts()
         .into_iter()
-        .map(|(kind, source, at)| format!("{source} {at} {kind} rw 0 0\n"))
+        .map(|mount| {
+            let access = if mount.read_only { "ro" } else { "rw" };
+            format!(
+                "{} {} {} {access} 0 0\n",
+                mount.source, mount.at, mount.kind
+            )
+        })
         .collect())
 }
 

@@ -19,6 +19,15 @@ You need:
 - `sfdisk` (util-linux) for the partition tables of the test disks,
 - e2fsprogs 1.47 or newer (`mkfs.ext4`, `debugfs`, `e2fsck`) for their ext4 filesystem.
 
+For `cargo xtask fuzz` (fuzzing the filesystem parsers in `fs/`) also:
+
+- the nightly compiler pinned in `fs/ext4/fuzz/rust-toolchain.toml` (rustup installs it
+  when a command runs there; it is used for nothing else),
+- `cargo install cargo-fuzz --version 0.13.2 --locked`.
+
+A crash it finds is kept as a regression test with `cargo xtask fuzz --regression <target>
+<file>`, which `cargo test -p ochra-ext4` then replays.
+
 On Arch / Garuda:
 
 ```

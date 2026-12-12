@@ -19,6 +19,12 @@ Stage 3, files and disks (in progress).
 
 ### Added
 
+- Disks with ext2, ext3 or ext4 filesystems can be mounted with `mount` and read: files,
+  directories (also very large ones with an index), symbolic links and programs on them.
+  For now they are always mounted read-only. Damaged filesystems give an error message
+  instead of a crash; the code that reads them is fuzzed for exactly that.
+- `mount` and `umount` work for disks, tmpfs, `/proc` and `/sys`, including lazy
+  (`umount -l`) unmounts and the usual "target is busy" refusal.
 - SATA disks (AHCI controllers) are found, read and written like NVMe disks, and appear as
   `/dev/sda`, `/dev/sda1`… with Linux's names and numbers. As with NVMe, only the QEMU
   emulator's disks are ever written.

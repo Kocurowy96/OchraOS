@@ -124,7 +124,16 @@ Checklist:
 - [ ] P4: ext2 (read and write), then ext4 (extents, 64bit, flex_bg, metadata checksums),
       writing without the journal (see `docs/decisions.md`); `mount`, `umount2`; the kernel
       mounts `root=`; boot test from ext4 on a virtual NVMe disk; in CI, after the write
-      test, `e2fsck -fn` on the image and its contents compared through `debugfs`
+      test, `e2fsck -fn` on the image and its contents compared through `debugfs`. Plan in
+      `docs/ext4.md`:
+  - [x] P4a: `ochra-ext4` crate, read-only (block maps, extents, directories with htree
+        lookup, symlinks, xattrs, crc32c verified on every read); every on-disk field
+        checked, errors (`EUCLEAN`/`EBADMSG`/`EIO`) instead of panics; fuzzed on the host (cargo
+        fuzz, seeds from `mkfs`); VFS superblock, `mount`/`umount2`
+  - [ ] P4b: writing, with every metadata checksum computed on every change; htree
+        directories kept valid on writes; a test directory with thousands of files; host
+        operation sequences and CI images checked by `e2fsck -fn` and `debugfs`
+  - [ ] P4c: `root=` on NVMe and SATA, init from the ext4 root, stage 3 "Done when" test
 - [ ] P5: EROFS (read-only)
 
 ## Stage 4 — Full userspace

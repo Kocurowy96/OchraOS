@@ -127,9 +127,53 @@ pub struct Mount {
     /// The filesystem type (`tmpfs`, `proc`…), and what was mounted (Linux's "source"), for
     /// `/proc/mounts`.
     pub kind: &'static str,
-    pub source: &'static str,
+    pub source: String,
+    /// Mounted read-only: every change fails with `EROFS`.
+    pub read_only: bool,
+    /// The filesystem as a whole, for those on a disk.
+    pub superblock: Option<Arc<dyn SuperBlock>>,
     /// Where it is attached: the parent mount and the dentry there (`None` for `/`).
     mountpoint: Option<(Arc<Mount>, Arc<Dentry>)>,
+    /// Marked by `umount2(MNT_EXPIRE)`: the next such call unmounts it.
+    expiring: AtomicBool,
+}
+
+/// One mounted filesystem as a whole (Linux's `struct super_block`), for the filesystems
+/// on a disk; the in-memory ones need none yet (`docs/vfs.md`).
+pub trait SuperBlock: Send + Sync {
+    /// Writes everything changed to the disk (`syncfs`, before unmounting).
+    fn sync(&self) -> Result<(), Errno>;
+}
+
+/// What [`mount`] attaches.
+pub struct NewMount {
+    pub root: InodeRef,
+    pub kind: &'static str,
+    pub source: String,
+    pub read_only: bool,
+    pub superblock: Option<Arc<dyn SuperBlock>>,
+}
+
+impl NewMount {
+    /// An in-memory filesystem of type `kind`, writable, whose source is its type.
+    pub fn memory(root: InodeRef, kind: &'static str) -> Self {
+        Self {
+            root,
+            kind,
+            source: String::from(kind),
+            read_only: false,
+            superblock: None,
+        }
+    }
+}
+
+/// One line of the mount table (`/proc/mounts`).
+pub struct MountInfo {
+    pub kind: &'static str,
+    pub source: String,
+    /// Where it is mounted.
+    pub at: String,
+    pub read_only: bool,
 }
 
 /// Every mount but the root one.
@@ -151,8 +195,11 @@ pub(super) fn set_root(inode: InodeRef, kind: &'static str) {
     let mount = Arc::new(Mount {
         root: Dentry::new("/", None, inode),
         kind,
-        source: kind,
+        source: String::from(kind),
+        read_only: false,
+        superblock: None,
         mountpoint: None,
+        expiring: AtomicBool::new(false),
     });
     *ROOT.lock() = Some(Path {
         dentry: mount.root.clone(),
@@ -165,26 +212,87 @@ pub fn root() -> Path {
     ROOT.lock().clone().expect("the root is mounted at boot")
 }
 
-/// Mounts the filesystem of type `kind` with root directory `inode` on the directory `at`.
-pub fn mount(at: &Path, inode: InodeRef, kind: &'static str) -> Result<(), Errno> {
-    if !at.metadata().is_directory() {
+/// Attaches `new` on the directory `at`. Its root must be a directory too (Linux's
+/// `graft_tree`).
+pub fn mount(at: &Path, new: NewMount) -> Result<(), Errno> {
+    if !at.metadata().is_directory() || !new.root.metadata().is_directory() {
         return Err(ENOTDIR);
     }
     let mount = Arc::new(Mount {
-        root: Dentry::new("/", None, inode),
-        kind,
-        source: kind,
+        root: Dentry::new("/", None, new.root),
+        kind: new.kind,
+        source: new.source,
+        read_only: new.read_only,
+        superblock: new.superblock,
         mountpoint: Some((at.mount.clone(), at.dentry.clone())),
+        expiring: AtomicBool::new(false),
     });
     MOUNTS.lock().push(mount);
     Ok(())
 }
 
-/// Every mount, `/` first, in mount order: the filesystem type, the source and where it is
-/// (`/proc/mounts`).
-pub fn mounts() -> Vec<(&'static str, &'static str, String)> {
+/// How `umount2` was asked to unmount (its flags).
+#[derive(Clone, Copy, Default)]
+pub struct Unmount {
+    /// `MNT_DETACH`: take it out of the tree now, with everything mounted below it, even
+    /// while it is in use; it goes when the last user lets go ("lazy" unmount).
+    pub detach: bool,
+    /// `MNT_EXPIRE`: unmount only if unused, and only on the second such call.
+    pub expire: bool,
+}
+
+/// `umount2`: detaches the filesystem whose root is `path`. `EINVAL` if `path` is not the
+/// root of a mount; `EBUSY` if it is in use (a file open on it, a current directory in it,
+/// a filesystem mounted inside it), unless detaching. `/` stays.
+pub fn unmount(path: &Path, how: Unmount) -> Result<(), Errno> {
+    if !Arc::ptr_eq(&path.dentry, &path.mount.root) {
+        return Err(EINVAL);
+    }
+    if path.mount.mountpoint.is_none() {
+        return Err(EBUSY);
+    }
+    if how.expire && how.detach {
+        return Err(EINVAL);
+    }
+    let mut mounts = MOUNTS.lock();
+    let inside = |mount: &Arc<Mount>, ancestor: &Arc<Mount>| {
+        let mut current = mount.mountpoint.as_ref().map(|(parent, _)| parent.clone());
+        while let Some(parent) = current {
+            if Arc::ptr_eq(&parent, ancestor) {
+                return true;
+            }
+            current = parent.mountpoint.as_ref().map(|(parent, _)| parent.clone());
+        }
+        false
+    };
+    if !how.detach {
+        // In use: the table and the caller's `path` hold it; anyone else (an open file, a
+        // current directory, a mount on top) is a user.
+        let children = mounts.iter().any(|mount| inside(mount, &path.mount));
+        if children || Arc::strong_count(&path.mount) > 2 {
+            return Err(EBUSY);
+        }
+        if how.expire && !path.mount.expiring.swap(true, Ordering::Relaxed) {
+            return Err(crate::errno::EAGAIN);
+        }
+    }
+    mounts.retain(|mount| !Arc::ptr_eq(mount, &path.mount) && !inside(mount, &path.mount));
+    drop(mounts);
+    if let Some(superblock) = &path.mount.superblock {
+        superblock.sync()?;
+    }
+    Ok(())
+}
+
+/// Every mount, `/` first, in mount order (`/proc/mounts`).
+pub fn mounts() -> Vec<MountInfo> {
     let root = root();
-    let mut all = alloc::vec![(root.mount.kind, root.mount.source, String::from("/"))];
+    let mut all = alloc::vec![MountInfo {
+        kind: root.mount.kind,
+        source: root.mount.source.clone(),
+        at: String::from("/"),
+        read_only: root.mount.read_only,
+    }];
     let mounts = MOUNTS.lock().clone();
     for mount in mounts {
         let at = Path {
@@ -192,7 +300,12 @@ pub fn mounts() -> Vec<(&'static str, &'static str, String)> {
             mount: mount.clone(),
         };
         if let Ok(name) = at.absolute_name() {
-            all.push((mount.kind, mount.source, name));
+            all.push(MountInfo {
+                kind: mount.kind,
+                source: mount.source.clone(),
+                at: name,
+                read_only: mount.read_only,
+            });
         }
     }
     all
@@ -243,6 +356,32 @@ fn components(path: &str) -> Result<Vec<String>, Errno> {
 impl Path {
     pub fn inode(&self) -> &InodeRef {
         &self.dentry.inode
+    }
+
+    /// `EROFS` if the filesystem here is mounted read-only (Linux's `mnt_want_write`).
+    pub fn check_not_read_only(&self) -> Result<(), Errno> {
+        if self.mount.read_only {
+            Err(crate::errno::EROFS)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// [`may_access`] for the inode here (`metadata` is its metadata), and before it Linux's
+    /// `sb_permission`: writing a regular file, directory or link on a read-only filesystem
+    /// is `EROFS`, whatever the permission bits. Device nodes there stay writable: writing
+    /// goes to the device, not the filesystem.
+    pub fn may_access(
+        &self,
+        metadata: &Metadata,
+        credentials: &Credentials,
+        access: Access,
+    ) -> Result<(), Errno> {
+        let stored = metadata.is_regular() || metadata.is_directory() || metadata.is_symlink();
+        if stored && access.contains(Access::WRITE) {
+            self.check_not_read_only()?;
+        }
+        may_access(metadata, credentials, access)
     }
 
     pub fn metadata(&self) -> Metadata {
@@ -427,6 +566,8 @@ impl Path {
             Err(ENOENT) => {}
             Err(error) => return Err(error),
         }
+        // As Linux: an existing name is `EEXIST` even on a read-only filesystem.
+        self.check_not_read_only()?;
         let owner = (credentials.effective_user, credentials.effective_group);
         let inode = self.inode().create(name, node, permissions, owner)?;
         touch_directory(self.inode());
@@ -460,6 +601,7 @@ impl Path {
             Err(ENOENT) => {}
             Err(error) => return Err(error),
         }
+        self.check_not_read_only()?;
         self.inode().link(name, target.inode())?;
         touch_directory(self.inode());
         touch_changed(target.inode());
@@ -472,6 +614,8 @@ impl Path {
         if name == "." || name == ".." {
             return Err(EISDIR);
         }
+        // Before looking the name up, as Linux's `do_unlinkat`.
+        self.check_not_read_only()?;
         let _lock = self.dentry.lock.lock();
         let victim = self.dentry.lookup_locked(name)?;
         let metadata = victim.metadata();
@@ -497,6 +641,7 @@ impl Path {
             ".." => return Err(crate::errno::ENOTEMPTY),
             _ => {}
         }
+        self.check_not_read_only()?;
         let _lock = self.dentry.lock.lock();
         let victim = self.dentry.lookup_locked(name)?;
         let metadata = victim.metadata();
@@ -625,6 +770,7 @@ pub fn rename(
     if !Arc::ptr_eq(&old_directory.mount, &new_directory.mount) {
         return Err(EXDEV);
     }
+    old_directory.check_not_read_only()?;
     let _rename = RENAME.lock();
     let source = {
         let _lock = old_directory.dentry.lock.lock();

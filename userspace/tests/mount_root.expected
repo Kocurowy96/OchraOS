@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# What mount_root.c prints on Linux, as root (it must also exit with 0). Lines that start
+# with # at the top are not part of it. CI checks this against the host under sudo.
+mkdtemp: yes
+mkdir target: 0
+create a file: yes
+unknown type: -1 errno 19
+missing target: -1 errno 2
+no type: -1 errno 22
+ext4 from a character device: -1 errno 15
+ext4 from a missing device: -1 errno 2
+ext4 without a source: -1 errno 22
+tmpfs on a file: -1 errno 20
+tmpfs with an unknown option: -1 errno 22
+umount2 of a missing path: -1 errno 2
+umount2 of a directory that is no mount: -1 errno 22
+umount2 with unknown flags: -1 errno 22
+mount tmpfs mode=0700: 0
+stat: 0
+  mode 700
+  a device of its own: yes
+open a file in it: yes
+umount2 while a file is open: -1 errno 16
+umount2 MNT_EXPIRE | MNT_DETACH: -1 errno 22
+umount2 MNT_EXPIRE: -1 errno 11
+umount2 MNT_EXPIRE again: 0
+back on the parent's device: yes
+mount with the old magic flags: 0
+umount2: 0
+mount tmpfs: 0
+open a file in it: yes
+umount2 MNT_DETACH while it is open: 0
+gone from the tree: yes
+write to the open file: 5
+fstat: 0
+  size 5
+mount tmpfs read-only: 0
+create a file: -1 errno 30
+mkdir: -1 errno 30
+access W_OK: -1 errno 30
+access R_OK: 0
+chmod: -1 errno 30
+umount2: 0
+as user 65534:
+  mount: -1 errno 1
+  umount2: -1 errno 1
+  (child exited with 0)
+unlink: 0
+rmdir target: 0
+rmdir: 0

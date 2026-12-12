@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Fuzzing for ochra-ext4 (docs/ext4.md): run it with `cargo xtask fuzz`, which makes the
+# seeds and the base image with mkfs.ext4. Its own workspace and toolchain (a pinned
+# nightly, rust-toolchain.toml); the root workspace excludes it.
+
+[package]
+name = "ochra-ext4-fuzz"
+description = "Fuzz targets for the ochra-ext4 parser"
+license = "GPL-2.0-only"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ochra-ext4 = { path = ".." }
+
+[workspace]
+
+# The image is the fuzzer's bytes.
+[[bin]]
+name = "image"
+path = "fuzz_targets/image.rs"
+test = false
+doc = false
+bench = false
+
+# The fuzzer's bytes are patches to a valid base image.
+[[bin]]
+name = "patches"
+path = "fuzz_targets/patches.rs"
+test = false
+doc = false
+bench = false
+
+# Turns a crash into a regression test (`cargo xtask fuzz --regression`).
+[[bin]]
+name = "to-regression"
+path = "tools/to_regression.rs"
+test = false
+doc = false
+bench = false
