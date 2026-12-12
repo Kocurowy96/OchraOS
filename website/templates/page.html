@@ -1,0 +1,12 @@
+{# SPDX-License-Identifier: MIT OR Apache-2.0 #}
+{% extends "base.html" %}
+{% block title %}{{ page.title }} — {{ config.title }}{% endblock title %}
+{% block description %}{{ page.description }}{% endblock description %}
+{% block content %}
+  <article class="wrap section post">
+    <p class="eyebrow"><a href="{{ get_url(path='devlog/') }}">Devlog</a></p>
+    <h1 class="h1-page">{{ page.title }}</h1>
+    <time class="card-date" datetime="{{ page.date }}">{{ page.date | date(format="%-d %B %Y") }}</time>
+    <div class="post-body">{{ page.content | safe }}</div>
+  </article>
+{% endblock content %}

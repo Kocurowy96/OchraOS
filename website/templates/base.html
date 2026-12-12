@@ -1,0 +1,49 @@
+{# SPDX-License-Identifier: MIT OR Apache-2.0 #}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{% block title %}{{ config.title }} — a hobby OS in Rust{% endblock title %}</title>
+  <meta name="description" content="{% block description %}{{ config.description }}{% endblock description %}">
+  <link rel="icon" type="image/svg+xml" href="{{ get_url(path='mascots/bursztyn.svg') }}">
+  {# Served from this site: visitors make no request to a font CDN. #}
+  <link rel="preload" href="{{ get_url(path='fonts/RobotoFlex.woff2') }}" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="{{ get_url(path='style.css') }}">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to the content</a>
+
+  <div class="notice" role="note">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
+    <p><strong>Early development — not usable as a daily system yet.</strong>
+    OchraOS runs in a virtual machine only; do not install it on a real computer.</p>
+  </div>
+
+  <header class="site-header">
+    <a class="brand" href="{{ config.base_url }}/">
+      <img src="{{ get_url(path='mascots/bursztyn.svg') }}" alt="" width="40" height="50">
+      <span class="brand-name">Ochra<span class="accent">OS</span></span>
+    </a>
+    <nav class="nav" aria-label="Main">
+      <a href="{{ config.base_url }}/#progress">Progress</a>
+      <a href="{{ config.base_url }}/#devlog">Devlog</a>
+      <a href="{{ config.base_url }}/#docs">Docs</a>
+      <a class="nav-button" href="{{ config.extra.repo_url }}">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    {% block content %}{% endblock content %}
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <span>Kernel GPL-2.0-only · userspace MIT or Apache-2.0 · art CC-BY-SA-4.0</span>
+      <span>No cookies, no trackers, no third-party requests · Font: Roboto Flex, <a href="{{ get_url(path='fonts/OFL.txt') }}">SIL OFL 1.1</a></span>
+      <span>Made with care by Kocurowy96</span>
+    </div>
+  </footer>
+</body>
+</html>

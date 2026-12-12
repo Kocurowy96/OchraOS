@@ -1,0 +1,129 @@
+{# SPDX-License-Identifier: MIT OR Apache-2.0 #}
+{% extends "base.html" %}
+{% block content %}
+  {% set status = load_data(path="data/status.toml") %}
+  {% set devlog = get_section(path="devlog/_index.md") %}
+
+  <section class="wrap hero">
+    <div class="hero-text">
+      <h1>An operating system written <span class="accent-pine">from scratch</span> in <span class="accent-ochre">Rust</span>.</h1>
+      <p class="lead">OchraOS has its own kernel that speaks the Linux system-call interface, so Linux programs run on it as they are. The goal: a calm, secure desktop that can also play your Steam games.</p>
+      <div class="actions">
+        <a class="button button-filled" href="{{ config.extra.repo_url }}">View on GitHub</a>
+        <a class="button button-tonal" href="#progress">See the progress</a>
+      </div>
+    </div>
+    <div class="hero-art">
+      <svg class="blob" viewBox="0 0 400 400" width="380" height="380" aria-hidden="true">
+        <path class="blob-shape" d="M200 12 C236 12 246 40 278 48 C310 56 334 44 352 72 C370 100 350 124 360 156 C370 188 392 204 380 240 C368 276 340 278 324 306 C308 334 318 362 286 380 C254 398 230 376 200 380 C170 384 146 398 114 380 C82 362 92 334 76 306 C60 278 32 276 20 240 C8 204 30 188 40 156 C50 124 30 100 48 72 C66 44 90 56 122 48 C154 40 164 12 200 12 Z"/>
+        <circle class="blob-sun" cx="330" cy="70" r="26"/>
+        <rect class="blob-tile" x="34" y="300" width="56" height="56" rx="18" transform="rotate(14 62 328)"/>
+      </svg>
+      <img class="hero-cat" src="{{ get_url(path='mascots/bursztyn.svg') }}" alt="Bursztyn, the ginger OchraOS cat" width="300" height="375">
+    </div>
+  </section>
+
+  <section id="progress" class="band band-surface">
+    <div class="wrap stack">
+      <div class="section-head">
+        <div class="heading">
+          <p class="eyebrow">Progress</p>
+          <h2>Where OchraOS is today</h2>
+        </div>
+        <p class="small">Measured {{ status.updated }}; updated by hand at each milestone for now</p>
+      </div>
+
+      <div class="tiles">
+        <div class="tile tile-pine">
+          <span class="tile-label">Quality tests</span>
+          <span class="tile-value">{{ status.quality_tests }}</span>
+          <span class="tile-note">test cases in the boot suite (<code>cargo xtask test</code>)</span>
+        </div>
+        <div class="tile tile-ochre">
+          <span class="tile-label">Programs matching Linux</span>
+          <span class="tile-value">{{ status.linux_matching_programs }}</span>
+          <span class="tile-note">C programs whose output is compared with the host's Linux</span>
+        </div>
+        <div class="tile tile-plain">
+          <span class="tile-label">Linux ABI (LTP)</span>
+          <span class="tile-value tile-value-text">{{ status.ltp }}</span>
+          <span class="tile-note">{{ status.ltp_note }}</span>
+        </div>
+      </div>
+
+      <ul class="stages">
+        {% for stage in status.stages %}
+        <li class="stage stage-{{ stage.state }}">
+          <span class="stage-label">{{ stage.label }}{% if stage.state == "done" %} · done{% elif stage.state == "current" %} · in progress{% endif %}</span>
+          <span class="stage-text">{{ stage.text }}</span>
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
+  </section>
+
+  <section id="devlog" class="wrap section stack">
+    <div class="heading">
+      <p class="eyebrow">Devlog</p>
+      <h2>Notes from the build</h2>
+    </div>
+    {% if devlog.pages | length > 0 %}
+    <div class="cards">
+      {% for page in devlog.pages %}
+      {% if loop.index <= 3 %}
+      <a class="card" href="{{ page.permalink }}">
+        <time class="card-date" datetime="{{ page.date }}">{{ page.date | date(format="%-d %b %Y") }}</time>
+        <span class="card-title">{{ page.title }}</span>
+        <span class="card-text">{{ page.description }}</span>
+      </a>
+      {% endif %}
+      {% endfor %}
+    </div>
+    <p><a href="{{ devlog.permalink }}">All devlog posts</a></p>
+    {% else %}
+    <p class="lead">The first posts are on their way.</p>
+    {% endif %}
+  </section>
+
+  <section class="band band-crew">
+    <div class="wrap stack">
+      <div class="heading">
+        <p class="eyebrow">The cats</p>
+        <h2>Meet the crew</h2>
+      </div>
+      <div class="crew">
+        <div class="crew-card">
+          <div class="crew-art"><img class="cat cat-bursztyn" src="{{ get_url(path='mascots/bursztyn.svg') }}" alt="Bursztyn, a ginger Maine Coon sitting"></div>
+          <h3>Bursztyn</h3>
+          <p>Ginger Maine Coon and the face of the system.</p>
+        </div>
+        <div class="crew-card">
+          <div class="crew-art"><img class="cat cat-selenit" src="{{ get_url(path='mascots/selenit.svg') }}" alt="Selenit, a white Devon Rex sitting"></div>
+          <h3>Selenit</h3>
+          <p>White Devon Rex who looks after developers.</p>
+        </div>
+        <div class="crew-card">
+          <div class="crew-art"><img class="cat cat-tazi" src="{{ get_url(path='mascots/tazi.svg') }}" alt="Tazi, a blue British Longhair sitting"></div>
+          <h3>Tazi <span class="rip">[R.I.P]</span></h3>
+          <p>Blue British Longhair who guards Ochra Guard.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="docs" class="wrap section docs">
+    <div class="docs-text">
+      <h2 class="h2-small">For developers</h2>
+      <p class="lead-small">Architecture, security model, roadmap and every design decision, written down as the system is built. The documents live on GitHub for now.</p>
+      <ul class="doc-links">
+        <li><a href="{{ config.extra.docs_url }}/architecture.md">Architecture</a></li>
+        <li><a href="{{ config.extra.docs_url }}/security.md">Security</a></li>
+        <li><a href="{{ config.extra.docs_url }}/roadmap.md">Roadmap</a></li>
+        <li><a href="{{ config.extra.docs_url }}/decisions.md">Design decisions</a></li>
+        <li><a href="{{ config.extra.docs_url }}/vfs.md">The VFS</a></li>
+        <li><a href="{{ config.extra.docs_url }}/releases.md">Releases</a></li>
+      </ul>
+    </div>
+    <a class="button button-dark" href="{{ config.extra.docs_url }}/architecture.md">Read the docs</a>
+  </section>
+{% endblock content %}

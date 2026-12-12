@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Build-time tools that turn the Roboto Flex TTF into a small woff2 (fetch-font.sh installs
+# them into a throwaway virtualenv with `pip install --require-hashes --only-binary=:all:`).
+# They never run for visitors. The hashes are SHA-256 of the files on PyPI: the pure-Python
+# wheel plus the manylinux x86_64 wheels for CPython 3.12 (GitHub's Ubuntu 24.04) and 3.14.
+# To bump a version, re-take the hashes from https://pypi.org/pypi/<name>/<version>/json.
+
+fonttools==4.69.1 \
+    --hash=sha256:b5d90b9fac1989a85661c3e4b2a9d482f98b62b7fdc817178f117a26e7329118 \
+    --hash=sha256:b8049f31d648732458a4b1c7b2e68b5ce90c7f033961990bf3dbfecfe688343c \
+    --hash=sha256:20e9dfac71694d9eeae48bb53c877bdf43b914794d69a769940728a1929cc835
+
+brotli==1.2.1 \
+    --hash=sha256:4b9dd0173ca5e01d1eb307d3c184fe8c09bdc168ede560889b1018d216d38c61 \
+    --hash=sha256:a998857af4fcd19920bdf5f30f0f1a23f38472a703d33e49168cd4fd32438377
