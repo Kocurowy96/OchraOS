@@ -340,13 +340,10 @@ pub fn send(process: &Process, signal: u8, info: Info) {
     }
     // Job control happens when the signal is sent, even if it is blocked or ignored.
     if signal == SIGCONT {
-        {
-            let mut signals = process.signals.lock();
-            for stop in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
-                signals.discard(stop);
-            }
+        let mut signals = process.signals.lock();
+        for stop in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
+            signals.discard(stop);
         }
-        process::resume(process);
     } else if is_stop(signal) {
         process.signals.lock().discard(SIGCONT);
     }
@@ -354,15 +351,19 @@ pub fn send(process: &Process, signal: u8, info: Info) {
         let mut signals = process.signals.lock();
         let blocked = signals.blocked & bit(signal) != 0;
         let default = signals.action(signal).handler == SIG_DFL;
-        if !blocked && (signals.ignores(signal) || default && process::is_init(process)) {
-            return;
-        }
-        if signals.pending & bit(signal) == 0 {
+        let dropped = !blocked && (signals.ignores(signal) || default && process::is_init(process));
+        if !dropped && signals.pending & bit(signal) == 0 {
             signals.pending |= bit(signal);
             signals.info[usize::from(signal - 1)] = Some(info);
         }
-        !blocked
+        !dropped && !blocked
     };
+    // Only now, with `SIGCONT` already pending: the process may run on another CPU at once and
+    // must find it there, or it could even exit before its handler ran (Linux does both under
+    // one lock).
+    if signal == SIGCONT {
+        process::resume(process);
+    }
     // A blocked task gives up its wait (see `interrupted`); a running one sees the signal
     // when it next returns to user mode, at the latest after one timer tick.
     if wake && let Some(task) = process.task() {

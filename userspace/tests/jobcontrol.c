@@ -2,9 +2,9 @@
 //
 // Job control: stop and continue signals, what wait4 reports about them (WUNTRACED,
 // WCONTINUED), SIGCHLD for a stopped child (and none with SA_NOCLDSTOP), ignored stop
-// signals, SIGKILL for a stopped process, and orphaned process groups: a stopped group
-// that becomes orphaned gets SIGHUP and SIGCONT, and an orphaned group is not stopped by
-// SIGTSTP.
+// signals, SIGKILL for a stopped process, SIGCONT already pending when the continued process
+// runs again, and orphaned process groups: a stopped group that becomes orphaned gets SIGHUP
+// and SIGCONT, and an orphaned group is not stopped by SIGTSTP.
 
 #define _GNU_SOURCE
 #include <signal.h>
@@ -123,6 +123,52 @@ static void ignored_stop(void) {
     waitpid(child, &status, 0);
 }
 
+#define CONTINUES 300
+
+static volatile int continues_handled;
+
+static void count_continue(int signal) {
+    (void)signal;
+    continues_handled++;
+}
+
+// SIGCONT resumes the process and becomes pending in one step (Linux does both under one
+// lock): when the process runs again, the signal is already there. With SIGCONT blocked, the
+// child checks that with sigpending(2) right after every stop; then it lets the handler run.
+static void pending_when_continued(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        signal(SIGCONT, count_continue);
+        sigset_t cont;
+        sigemptyset(&cont);
+        sigaddset(&cont, SIGCONT);
+        sigprocmask(SIG_BLOCK, &cont, NULL);
+        int missing = 0;
+        for (int round = 0; round < CONTINUES; round++) {
+            raise(SIGSTOP);
+            sigset_t pending;
+            sigpending(&pending);
+            if (!sigismember(&pending, SIGCONT)) {
+                missing++;
+            }
+            sigprocmask(SIG_UNBLOCK, &cont, NULL);
+            sigprocmask(SIG_BLOCK, &cont, NULL);
+        }
+        // Rounds where SIGCONT came late are delivered late; count them too.
+        sigprocmask(SIG_UNBLOCK, &cont, NULL);
+        printf("SIGCONT pending whenever the child ran again: %s\n", missing == 0 ? "yes" : "no");
+        printf("SIGCONT handled %d times of %d\n", continues_handled, CONTINUES);
+        fflush(stdout);
+        _exit(0);
+    }
+    for (int round = 0; round < CONTINUES; round++) {
+        int status = 0;
+        waitpid(child, &status, WUNTRACED);
+        kill(child, SIGCONT);
+    }
+    wait_for("the child that was continued", child, 0);
+}
+
 static int pipe_out;
 
 static void note(int signal) {
@@ -214,6 +260,7 @@ int main(void) {
         stop_and_continue();
         no_stop_signal();
         ignored_stop();
+        pending_when_continued();
         orphaned_stopped_group();
         orphaned_group_not_stopped();
         fflush(stdout);
