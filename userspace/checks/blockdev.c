@@ -8,8 +8,7 @@
 //
 // Covered: stat(2) of the nodes, read(2), pread(2), pwrite(2), lseek(2) with every whence,
 // the size and read-only ioctls, BLKFLSBUF, fsync(2), mknod(2) of a block device, ENOSPC at
-// the end, EPERM on the read-only disk. Not yet: EACCES for a user who is not root (opening a
-// node, BLKFLSBUF), which needs setuid(2) to become one.
+// the end, EPERM on the read-only disk, EACCES for a user who is not root.
 //
 // Writes go to the scratch partition, inside a range the kernel's self-test has already
 // filled with `written`; this program puts the same bytes back at the end, so xtask's check
@@ -18,6 +17,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +25,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 // Block device ioctls (Linux's include/uapi/linux/fs.h; musl has no kernel headers).
@@ -230,6 +231,32 @@ static void check_mknod(void) {
     expect("unlink the nodes", unlink("/tmp/pattern") == 0 && unlink("/tmp/nothing") == 0);
 }
 
+// A user who is not root may not open the nodes (rw-rw---- root:root) or drop the cache,
+// even through a descriptor root opened. It must leave root's group too, or the group bits
+// would let it open them.
+static void check_user(void) {
+    int fd = open("/dev/nvme0n1p1", O_RDONLY);
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) {
+            _exit(10);
+        }
+        if (open("/dev/nvme0n1p1", O_RDONLY) != -1 || errno != EACCES) {
+            _exit(11);
+        }
+        if (ioctl(fd, BLKFLSBUF, 0) != -1 || errno != EACCES) {
+            _exit(12);
+        }
+        _exit(0);
+    }
+    int status = -1;
+    expect("wait for the user", waitpid(child, &status, 0) == child);
+    char what[64];
+    snprintf(what, sizeof what, "the user is refused (status %d)", status);
+    expect(what, WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(fd);
+}
+
 int main(void) {
     check_node("/dev/nvme0n1", 0);
     check_node("/dev/nvme0n1p1", 1);
@@ -240,6 +267,7 @@ int main(void) {
     check_writes();
     check_read_only();
     check_mknod();
+    check_user();
     if (failures == 0) {
         printf("blockdev: all %d checks passed\n", checks);
     } else {

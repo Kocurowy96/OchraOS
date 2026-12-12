@@ -56,6 +56,7 @@ Created during stage 0; keep this list up to date:
 cargo xtask build    # build the kernel and the bootable image (--release: optimised)
 cargo xtask run      # boot in QEMU (UEFI via OVMF), 4 cores, serial in the terminal
 cargo xtask test     # boot in QEMU headless and check the serial log
+cargo xtask test onecpu --repeat 20  # only the named cases, each N times (flaky hunts)
 cargo xtask check-unsafe  # fail if `unsafe` appears in code outside frame/
 ```
 

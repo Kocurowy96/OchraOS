@@ -25,6 +25,8 @@
 compile_error!("the `selftest` feature must never be enabled in a release build");
 
 #[cfg(feature = "selftest")]
+mod locks;
+#[cfg(feature = "selftest")]
 mod storage;
 
 /// Runs the self-test `name`. Without the `selftest` feature it only logs a warning.
@@ -459,6 +461,7 @@ pub fn spawn_tasks() {
     crate::sched::spawn("B", task_b);
     spawn_user_program("hello");
     storage::spawn_readers();
+    locks::spawn_tasks();
 }
 
 /// Spawns the ring 3 test program `name` (see `ochra_frame::selftest::user_program`) in a new
@@ -494,6 +497,7 @@ pub fn tasks_finished() -> bool {
     #[cfg(feature = "selftest")]
     return TASKS_DONE.load(core::sync::atomic::Ordering::Acquire) == 2
         && storage::readers_finished()
+        && locks::finished()
         && !USER_TESTS_RUNNING.load(core::sync::atomic::Ordering::Acquire);
     #[cfg(not(feature = "selftest"))]
     true

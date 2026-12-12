@@ -255,8 +255,10 @@ pub fn access(path: u64, mode: u64) -> SyscallResult {
 }
 
 /// `faccessat2(dirfd, pathname, mode, flags)` (and `faccessat`, without flags): whether the
-/// caller may read, write or execute the file (`F_OK`, 0: whether it exists). The real IDs
-/// are used unless `AT_EACCESS`; they are the same as the effective ones for now.
+/// caller may read, write or execute the file (`F_OK`, 0: whether it exists). As the real
+/// user and group, unless `AT_EACCESS`: a program running with another effective ID asks
+/// whether the user who started it may (Linux's `access_override_creds`; root's privileges
+/// count only if the real ID is root).
 pub fn faccessat2(dirfd: i32, path: u64, mode: u64, at_flags: u64) -> SyscallResult {
     /// Check with the effective IDs.
     const AT_EACCESS: u64 = 0x200;
@@ -265,9 +267,14 @@ pub fn faccessat2(dirfd: i32, path: u64, mode: u64, at_flags: u64) -> SyscallRes
     }
     let path = read_path(path)?;
     let found = lookup_or_descriptor(dirfd, &path, at_flags, at_flags & AT_SYMLINK_NOFOLLOW == 0)?;
+    let mut credentials = credentials()?;
+    if at_flags & AT_EACCESS == 0 {
+        credentials.effective_user = credentials.user;
+        credentials.effective_group = credentials.group;
+    }
     may_access(
         &found.metadata(),
-        &credentials()?,
+        &credentials,
         Access::from_bits(mode as u32),
     )?;
     Ok(0)

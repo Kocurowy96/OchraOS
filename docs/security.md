@@ -24,8 +24,16 @@ Security is priority number one.
   program may set itself are restored (interrupts stay on, I/O privilege stays 0), the
   selectors never come from the frame, unsupported MXCSR bits are cleared before `fxrstor`,
   and an instruction pointer in the kernel half becomes the program's own fault.
-- **setuid and setgid:** `execve` ignores these bits until there are real users; every
-  process runs as root, so they could only hide where privileges come from.
+- **User and group IDs:** a process may change its IDs with `setuid`, `setresuid`,
+  `setgroups` and the rest, by Linux's rules. There are no capabilities yet: an effective
+  user ID of 0 has every privilege, any other none (`CAP_SETUID`, `CAP_KILL`… come to the
+  same for the usual cases). Once the IDs differ, the checks that depend on them apply as on
+  Linux: `kill` only to processes of the same real or saved user (`SIGCONT` within a
+  session), `access` as the real user, new files owned by the effective one.
+- **setuid and setgid bits:** `execve` ignores them, so no program gains privileges by being
+  run; it copies the effective IDs to the saved ones, as Linux does. The bits come with
+  real accounts, together with the rules that keep them safe (no new privileges, secure
+  environment for the dynamic linker).
 - **One access decision:** every file access is decided in one VFS function (`may_access`,
   see `docs/vfs.md`), with a hook for Ochra Guard that can only refuse, as Linux security
   modules do.
@@ -47,8 +55,7 @@ Security is priority number one.
   type commands into the shell that reads it.
 - **`/proc` of other processes:** `/proc/<pid>/environ`, `fd/` and `maps` of another process
   are shown only after a check modelled on Linux's `ptrace_may_access` (same user and no
-  set-ID transition, or root), even while every process runs as root, so the check is in
-  place when users come.
+  set-ID transition, or root).
 - **No kernel addresses in `/proc`:** fields that would show them are always 0, as in Linux
   (`kstkeip`, `kstkesp`, `wchan` in `stat`); nothing in `/proc` or `/sys` reveals where the
   kernel lies (KASLR).

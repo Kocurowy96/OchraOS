@@ -6,6 +6,7 @@
 //! picks the function, and the result goes back in RAX: a value, or `-errno` on failure.
 //! The functions are grouped by topic: files, memory and processes.
 
+mod credentials;
 mod files;
 mod memory;
 mod names;
@@ -94,12 +95,22 @@ mod number {
     pub const GETTIMEOFDAY: u64 = 96;
     pub const GETUID: u64 = 102;
     pub const GETGID: u64 = 104;
+    pub const SETUID: u64 = 105;
+    pub const SETGID: u64 = 106;
     pub const GETEUID: u64 = 107;
     pub const GETEGID: u64 = 108;
     pub const SETPGID: u64 = 109;
     pub const GETPPID: u64 = 110;
     pub const GETPGRP: u64 = 111;
     pub const SETSID: u64 = 112;
+    pub const SETREUID: u64 = 113;
+    pub const SETREGID: u64 = 114;
+    pub const GETGROUPS: u64 = 115;
+    pub const SETGROUPS: u64 = 116;
+    pub const SETRESUID: u64 = 117;
+    pub const GETRESUID: u64 = 118;
+    pub const SETRESGID: u64 = 119;
+    pub const GETRESGID: u64 = 120;
     pub const GETPGID: u64 = 121;
     pub const GETSID: u64 = 124;
     pub const RT_SIGPENDING: u64 = 127;
@@ -231,6 +242,16 @@ fn dispatch(context: &mut UserContext) {
         number::GETUID | number::GETGID | number::GETEUID | number::GETEGID => {
             process::identity(number)
         }
+        number::SETUID => credentials::setuid(a0),
+        number::SETGID => credentials::setgid(a0),
+        number::SETREUID => credentials::setreuid(a0, a1),
+        number::SETREGID => credentials::setregid(a0, a1),
+        number::SETRESUID => credentials::setresuid(a0, a1, a2),
+        number::SETRESGID => credentials::setresgid(a0, a1, a2),
+        number::GETRESUID => credentials::getresuid(a0, a1, a2),
+        number::GETRESGID => credentials::getresgid(a0, a1, a2),
+        number::GETGROUPS => credentials::getgroups(a0, a1),
+        number::SETGROUPS => credentials::setgroups(a0, a1),
         number::GETPGRP => process::getpgrp(),
         number::SETPGID => process::setpgid(a0, a1),
         number::GETPGID => process::getpgid(a0),

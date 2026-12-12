@@ -6,7 +6,8 @@
 //! so the kernel can load it at a random address); files named `*_nopie.c` are built as a
 //! classic static executable at a fixed address, so the kernel's loader is tested with both
 //! kinds. Files named `*_nostart.c` have no C library at all: they bring their own `_start`,
-//! to see exactly what the kernel hands a new program.
+//! to see exactly what the kernel hands a new program. Tests named `*_root.c` must start as
+//! root; `cargo xtask test` compares them with `<name>.expected` (see `test::host_result`).
 //!
 //! Layout of the initramfs:
 //!

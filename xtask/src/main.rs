@@ -30,7 +30,9 @@ usage: cargo xtask <command>
 commands:
   build [--release]  build the kernel and the bootable image
   run [--release]    boot in QEMU (UEFI via OVMF), serial output in the terminal
-  test               boot in QEMU headless and check the serial log
+  test [case…] [--repeat N]
+                     boot in QEMU headless and check the serial log: every case, or
+                     only those named (boot, usertests, onecpu…), each N times
   check-unsafe       fail if `unsafe` appears in code outside frame/
 
 --release builds an optimised kernel without debug output (no addresses in the log).";
@@ -38,6 +40,16 @@ commands:
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let command = arguments.first().map(String::as_str);
+    if command == Some("test") {
+        let result = test::parse(&arguments[1..]).and_then(|selection| test::run(&selection));
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("xtask: error: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let profile = match arguments.get(1).map(String::as_str) {
         None => Profile::Debug,
         Some("--release") if matches!(command, Some("build" | "run")) => Profile::Release,
@@ -57,7 +69,6 @@ fn main() -> ExitCode {
             let disks = disk::build(&build_dir()?)?;
             qemu::run(&image, &disks)
         }),
-        Some("test") => test::run(),
         Some("check-unsafe") => check_unsafe::run(),
         _ => {
             eprintln!("{USAGE}");

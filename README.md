@@ -93,6 +93,7 @@ window to stop it.
 | `cargo xtask build` | builds the kernel and a bootable image (`--release` for an optimised one) |
 | `cargo xtask run` | boots the image in QEMU |
 | `cargo xtask test` | boots in QEMU without a window, many times, and checks the log (self-tests, crash reports, Linux ABI comparison) |
+| `cargo xtask test boot --repeat 5` | only the named test cases, each booted N times |
 | `cargo xtask check-unsafe` | fails if `unsafe` appears outside `frame/` |
 
 ## Repository layout

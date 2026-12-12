@@ -469,6 +469,14 @@ pub fn exec(
     let closed = process.files.lock().take_close_on_exec();
     drop(closed);
     process.signals.lock().reset_handlers();
+    // The effective IDs become the saved ones (`man 2 execve`): the new program may switch
+    // back to them, but not to IDs only the old program had kept. Set-user-ID and
+    // set-group-ID bits of the file are not honoured yet, so the effective IDs stay.
+    {
+        let mut credentials = process.credentials.lock();
+        credentials.saved_user = credentials.effective_user;
+        credentials.saved_group = credentials.effective_group;
+    }
     context.start_program(image.entry, image.stack_pointer);
     Ok(())
 }

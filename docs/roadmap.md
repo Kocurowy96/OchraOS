@@ -114,6 +114,10 @@ Checklist:
   - [x] P3b: MSI-X and the I/O APIC (serial input by interrupt); writing and flushing, on
         QEMU's disks only; block cache with writeback; block device files, their ioctls,
         `/proc/partitions`; `fsync`, `fdatasync`, `syncfs`, `sync`
+  - [x] Between P3b and P3c: user and group IDs (`setuid` and the rest, as Linux, without
+        capabilities), `kill` permissions, `access` by the real IDs; `cargo xtask test
+        <case> --repeat N`; every wait queue registration after marking the task sleeping,
+        with a lock contention self-test
   - [ ] P3c: AHCI with MSI; the ext4 partition made by `mkfs.ext4 -d` (every feature given
         with `-O`, fixed UUID, hash seed and time), `e2fsck -fn` in CI; final tests
 - [ ] P4: ext2 (read and write), then ext4 (extents, 64bit, flex_bg, metadata checksums),

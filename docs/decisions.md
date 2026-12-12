@@ -4,6 +4,10 @@ Short record of what was decided and why. Newest first.
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| 2026-12-12 | `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setgroups` and their `get` calls as in Linux, without capabilities: an effective user ID of 0 is privileged | real permission checks before filesystems with owners (P4); capabilities can come later without changing the calls |
+| 2026-12-12 | `kill` checks who may signal whom (Linux's `check_kill_permission`); `access` and `faccessat` use the real IDs; `execve` copies the effective IDs to the saved ones; setuid bits of files stay ignored | once IDs can differ, these are what makes them mean anything; setuid bits need accounts and more rules first |
+| 2026-12-12 | Test programs that must start as root (`*_root.c`) are compared with an `.expected` file kept with them; CI runs them on the host under sudo and fails if the file is out of date | local runs need no sudo, and the file still comes from Linux |
+| 2026-12-12 | `cargo xtask test [case…] [--repeat N]` | rare failures can be chased by booting one case many times |
 | 2026-12-12 | A waiting task marks itself sleeping before it registers in wait queues | a registration used up by a wake-up before the task slept lost the wake-up when the condition could be taken back (locks) |
 | 2026-12-12 | A disk is writable only if it is QEMU's (vendor `1b36`) and its NSATTR does not say write-protected; the second test controller claims to be Intel's (`use-intel-id=on`) | QEMU's `readonly=on` does not set NSATTR; an Intel ID lets the tests prove that a "real" disk is never written |
 | 2026-12-12 | Every boot gets a fresh copy of the test disk, and xtask compares the whole image with the expected one afterwards | boots stay independent, and what reached the disk is checked from outside the kernel |

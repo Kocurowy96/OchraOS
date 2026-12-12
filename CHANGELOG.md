@@ -19,6 +19,8 @@ Stage 3, files and disks (in progress).
 
 ### Added
 
+- Programs can switch to another user or group (`su`-style tools, services that drop
+  root), with the same rules as on Linux.
 - OchraOS writes to disks, and keeps recently used parts of them in memory so they are read
   only once. Changes reach the disk within 5 seconds, or at once with `sync` or `fsync`.
 - Disks and partitions appear in `/dev` (`/dev/nvme0n1`, `/dev/nvme0n1p1`…) and can be read
@@ -61,6 +63,8 @@ Stage 3, files and disks (in progress).
   until its ext4 support has a journal. There is no option to change this.
 - Disks and other devices use memory in a way that does not let a slow or broken device
   overwrite memory that is already used for something else.
+- A program can send signals only to programs of its own user (root to any), and asking
+  whether a file may be opened (`access`) answers for the user who started the program.
 - The terminal refuses `TIOCSTI` (typing into another program's terminal), a common way for
   one program to take over another's shell.
 

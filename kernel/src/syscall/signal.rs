@@ -8,10 +8,10 @@ use alloc::sync::Arc;
 use ochra_frame::user_mode::UserContext;
 
 use super::{SyscallResult, current, read_user, write_user};
-use crate::errno::{EINVAL, ERESTARTNOHAND, ESRCH, Errno};
+use crate::errno::{EINVAL, EPERM, ERESTARTNOHAND, ESRCH, Errno};
 use crate::process::{self, Process};
 use crate::sched::WaitQueue;
-use crate::signal::{self, Action, Info, MAX_SIGNAL, SIGKILL, SIGSTOP, UNBLOCKABLE, code};
+use crate::signal::{self, Action, Info, MAX_SIGNAL, SIGCONT, SIGKILL, SIGSTOP, UNBLOCKABLE, code};
 
 /// The size of the kernel's signal set: 64 bits. The C library passes it to every call.
 const SET_SIZE: u64 = 8;
@@ -165,7 +165,24 @@ pub fn rt_sigreturn(context: &mut UserContext) -> SyscallResult {
 }
 
 /// Sends `number` (0: only check that the targets exist) to `targets`.
-fn send_to(targets: &[Arc<Process>], number: u64, info: Info) -> SyscallResult {
+/// Whom a `kill` reaches, which decides how refusals are reported (Linux's
+/// `kill_something_info`): for one process, its error; for a group, success if the signal
+/// reached anyone; for everyone (-1), refusals do not count at all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    One,
+    Group,
+    Everyone,
+}
+
+/// Sends signal `number` (0: only checks) from `sender` to every target it may signal.
+fn send_to(
+    sender: &Process,
+    targets: &[Arc<Process>],
+    number: u64,
+    info: Info,
+    reach: Reach,
+) -> SyscallResult {
     let signal = if number == 0 {
         None
     } else {
@@ -174,12 +191,55 @@ fn send_to(targets: &[Arc<Process>], number: u64, info: Info) -> SyscallResult {
     if targets.is_empty() {
         return Err(ESRCH);
     }
-    if let Some(signal) = signal {
-        for target in targets {
-            signal::send(target, signal, info);
+    let mut reached = false;
+    let mut refused = None;
+    for target in targets {
+        match may_signal(sender, target, signal) {
+            Ok(()) => {
+                if let Some(signal) = signal {
+                    signal::send(target, signal, info);
+                }
+                reached = true;
+            }
+            Err(errno) => refused = Some(errno),
         }
     }
-    Ok(0)
+    match (reach, refused) {
+        (Reach::Everyone, _) | (_, None) => Ok(0),
+        (Reach::Group, Some(_)) if reached => Ok(0),
+        (_, Some(errno)) => Err(errno),
+    }
+}
+
+/// Whether `sender` may send `signal` to `target` (Linux's `check_kill_permission`): to
+/// itself; with the privilege (`CAP_KILL`: root); when its real or effective user ID is the
+/// target's real or saved one; and `SIGCONT` within one session, so a shell can continue the
+/// jobs it started even if they changed user.
+fn may_signal(sender: &Process, target: &Process, signal: Option<u8>) -> Result<(), Errno> {
+    if sender.id == target.id {
+        return Ok(());
+    }
+    let (user, effective_user, root) = {
+        let credentials = sender.credentials.lock();
+        (
+            credentials.user,
+            credentials.effective_user,
+            credentials.is_root(),
+        )
+    };
+    let (target_user, target_saved) = {
+        let credentials = target.credentials.lock();
+        (credentials.user, credentials.saved_user)
+    };
+    let same_user = [user, effective_user]
+        .iter()
+        .any(|id| *id == target_user || *id == target_saved);
+    let continuing = signal == Some(SIGCONT) && sender.session() == target.session();
+    if root || same_user || continuing {
+        Ok(())
+    } else {
+        Err(EPERM)
+    }
 }
 
 /// `kill(pid, sig)`: to one process (`pid` > 0), the caller's group (0), every process but
@@ -197,11 +257,16 @@ pub fn kill(pid: i32, number: u64) -> SyscallResult {
         pid if pid < 0 => process::matching(|target| process::group(target) == pid.unsigned_abs()),
         pid => process::matching(|target| target.id == pid as u32),
     };
+    let reach = match pid {
+        -1 => Reach::Everyone,
+        pid if pid <= 0 => Reach::Group,
+        _ => Reach::One,
+    };
     let info = Info::Sent {
         code: code::SI_USER,
         sender: process.id,
     };
-    send_to(&targets, number, info)
+    send_to(&process, &targets, number, info, reach)
 }
 
 /// `tkill(tid, sig)`: to one thread. Every process has one thread, with the process's ID.
@@ -215,7 +280,7 @@ pub fn tkill(tid: i32, number: u64) -> SyscallResult {
         code: code::SI_TKILL,
         sender: process.id,
     };
-    send_to(&targets, number, info)
+    send_to(&process, &targets, number, info, Reach::One)
 }
 
 /// `tgkill(tgid, tid, sig)`: `tkill`, checking that the thread belongs to process `tgid`.

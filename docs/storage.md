@@ -299,13 +299,13 @@ SATA disk get their own copies.
   over nvme0's limit, the last block) with read-back, refused writes (past the end,
   overflowing, the read-only disk); MSI-X interrupts counted after the reader tasks; the
   cache (byte reads across pages, a 16 MiB read through an 8 MiB cache, a write that
-  reaches the disk only on writeback, `drop_pages`). `/checks/blockdev` (62 checks, run by
+  reaches the disk only on writeback, `drop_pages`). `/checks/blockdev` (64 checks, run by
   `/init`) covers the block device files from user space; `/init` prints
   `/proc/partitions` and the SHA-256 of both pattern partitions read with `dd`, which xtask
   compares with the image. `/tests/sync` and `/tests/transfers` are compared with the host.
 - Not yet: `pwritev2`/`preadv2` (musl's `pwrite` tries `pwritev2` first and falls back on
-  `ENOSYS`); `setuid` and friends, so the checks for a user who is not root (`EACCES` when
-  opening a node, for `BLKFLSBUF`) wait for them.
+  `ENOSYS`). The checks for a user who is not root (`EACCES` when opening a node, for
+  `BLKFLSBUF`) came with `setuid`, right after P3b.
 
 ## Not in P3
 

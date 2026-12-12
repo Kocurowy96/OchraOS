@@ -12,6 +12,10 @@
 //! failed boot, with QEMU's own error output, is also kept as `build/failed/<name>-<time>.log`,
 //! so a rare failure is not overwritten by the next run.
 //!
+//! `cargo xtask test boot onecpu --repeat 10` boots only the named cases, each ten times; the
+//! checks across boots then run on every log of the cases they need, and are left out when
+//! those cases were not booted.
+//!
 //! The `usertests` boot runs the syscall test programs (`userspace/tests/`) in OchraOS; their
 //! output and exit status must be exactly what the same binaries give on the host Linux.
 
@@ -115,7 +119,7 @@ const CASES: &[Case] = &[
             " 259        5      16384 nvme1n1p1",
             " 259        6       8192 nvme1n1p2",
             " 259        7      38912 nvme1n1p3",
-            "blockdev: all 62 checks passed",
+            "blockdev: all 64 checks passed",
             "init: nvme0n1p1 sha256 ",
             "init: nvme1n1p1 sha256 ",
             "init: checks done",
@@ -148,6 +152,7 @@ const CASES: &[Case] = &[
             "self-test disk reader 2: 40 reads checked",
             "self-test disk reader 3: 40 reads checked",
             "self-test disk interrupts: ok",
+            "self-test lock contention: ok",
             // The keys typed on the console came by interrupt.
             "ttyS0: first input interrupt",
             "boot finished, idling",
@@ -412,7 +417,43 @@ const BOOT_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long to keep reading after a final line, to catch the rest of a panic message.
 const DRAIN_TIME: Duration = Duration::from_millis(500);
 
-pub fn run() -> Result<()> {
+/// What `cargo xtask test` runs: some of the [`CASES`] (all by default), each booted
+/// `repeat` times, to chase a failure that comes only now and then.
+pub struct Selection {
+    cases: Vec<&'static Case>,
+    repeat: u32,
+}
+
+/// Reads `[case…] [--repeat N]` from the command line.
+pub fn parse(arguments: &[String]) -> Result<Selection> {
+    let mut cases = Vec::new();
+    let mut repeat = 1;
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        if argument == "--repeat" {
+            repeat = arguments
+                .next()
+                .and_then(|count| count.parse().ok())
+                .filter(|count| *count > 0)
+                .ok_or("--repeat needs a number of times, at least 1")?;
+        } else if let Some(case) = CASES.iter().find(|case| case.name == argument) {
+            if !cases.iter().any(|chosen: &&Case| chosen.name == case.name) {
+                cases.push(case);
+            }
+        } else {
+            let names: Vec<&str> = CASES.iter().map(|case| case.name).collect();
+            return Err(
+                format!("no test case {argument:?}; there are: {}", names.join(", ")).into(),
+            );
+        }
+    }
+    if cases.is_empty() {
+        cases = CASES.iter().collect();
+    }
+    Ok(Selection { cases, repeat })
+}
+
+pub fn run(selection: &Selection) -> Result<()> {
     // Self-tests exist only in debug builds (the feature refuses release).
     let kernel = build_kernel(&["selftest"], Profile::Debug)?;
     let bootloader = limine::build(&build_dir()?)?;
@@ -420,120 +461,160 @@ pub fn run() -> Result<()> {
     let image = build_dir()?.join("test.img");
     let disks = disk::build(&build_dir()?)?;
 
-    let mut failed = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let mut passed = 0;
     let mut kernel_addresses = Vec::new();
-    let mut boot_log = String::new();
-    let mut one_cpu_log = String::new();
-    let mut user_tests_log = String::new();
-    for case in CASES {
-        image::create(&image, &kernel, &bootloader, &initramfs, case.command_line)?;
-        step(&format!("test {}: booting", case.name));
-        let typing = TYPING.iter().find(|typing| typing.case == case.name);
-        disks.refresh()?;
-        let (log, qemu_errors) = boot(&image, &disks, case.qemu_args, typing)?;
-        std::fs::write(build_dir()?.join(format!("test-{}.log", case.name)), &log)?;
-        kernel_addresses.extend(kernel_virtual_address(&log));
-        match case.name {
-            "boot" => boot_log = log.clone(),
-            "onecpu" => one_cpu_log = log.clone(),
-            "usertests" => user_tests_log = log.clone(),
-            _ => {}
-        }
-
-        // What the kernel wrote must be on the disk, and nothing else may have changed.
-        let disk = if log.contains("self-test disks: ok") {
-            disks.check_writes()
+    // The logs the checks across boots look at, by case name.
+    let mut logs: Vec<(&str, String)> = Vec::new();
+    for round in 1..=selection.repeat {
+        let suffix = if selection.repeat > 1 {
+            format!(" (round {round} of {})", selection.repeat)
         } else {
-            Ok(())
+            String::new()
         };
-        match check(case, &log).and(disk.map_err(|problem| format!("disk image: {problem}"))) {
-            Ok(()) => eprintln!("    ok"),
-            Err(problem) => {
-                eprintln!("    FAILED: {problem}");
-                let kept = keep_failed_log(case.name, &problem, &log, &qemu_errors)?;
-                eprintln!("    full log: {}", kept.display());
-                failed.push(case.name);
+        for case in &selection.cases {
+            image::create(&image, &kernel, &bootloader, &initramfs, case.command_line)?;
+            step(&format!("test {}: booting{suffix}", case.name));
+            let typing = TYPING.iter().find(|typing| typing.case == case.name);
+            disks.refresh()?;
+            let (log, qemu_errors) = boot(&image, &disks, case.qemu_args, typing)?;
+            std::fs::write(build_dir()?.join(format!("test-{}.log", case.name)), &log)?;
+            kernel_addresses.extend(kernel_virtual_address(&log));
+
+            // What the kernel wrote must be on the disk, and nothing else may have changed.
+            let disk = if log.contains("self-test disks: ok") {
+                disks.check_writes()
+            } else {
+                Ok(())
+            };
+            match check(case, &log).and(disk.map_err(|problem| format!("disk image: {problem}"))) {
+                Ok(()) => {
+                    eprintln!("    ok");
+                    passed += 1;
+                }
+                Err(problem) => {
+                    eprintln!("    FAILED: {problem}");
+                    let kept = keep_failed_log(case.name, &problem, &log, &qemu_errors)?;
+                    eprintln!("    full log: {}", kept.display());
+                    failed.push(format!("{}{suffix}", case.name));
+                }
             }
+            logs.push((case.name, log));
         }
     }
-
-    // KASLR: Limine picks a new random address at every boot. The chance that all boots land
-    // on the same one by accident is negligible (the offset is chosen in 4 KiB steps).
-    step("test kaslr: comparing the kernel addresses of all boots");
-    kernel_addresses.sort();
-    kernel_addresses.dedup();
-    if kernel_addresses.len() >= 2 {
-        eprintln!("    ok ({} different addresses)", kernel_addresses.len());
-    } else {
-        eprintln!("    FAILED: the kernel was loaded at the same address every time");
-        failed.push("kaslr");
-    }
+    let logs_of = |name: &str| -> Vec<&String> {
+        logs.iter()
+            .filter(|(case, _)| *case == name)
+            .map(|(_, log)| log)
+            .collect()
+    };
+    // Runs `test` once per log of case `name` (none if that case was not booted).
+    let mut across =
+        |title: &str,
+         name: &str,
+         test: &mut dyn FnMut(&str) -> std::result::Result<String, String>| {
+            for log in logs_of(name) {
+                step(&format!("test {title}"));
+                match test(log) {
+                    Ok(note) => {
+                        eprintln!("    ok ({note})");
+                        passed += 1;
+                    }
+                    Err(problem) => {
+                        eprintln!("    FAILED: {problem}");
+                        failed.push(String::from(title.split(':').next().unwrap_or(title)));
+                    }
+                }
+            }
+        };
 
     // On one CPU, A and B can only make progress together if the timer switches between them.
-    step("test scheduler: on one CPU, tasks A and B take turns");
-    match check_interleaving(&one_cpu_log) {
-        Ok(switches) => eprintln!("    ok ({switches} switches between A and B)"),
-        Err(problem) => {
-            eprintln!("    FAILED: {problem}");
-            failed.push("scheduler");
-        }
-    }
-
+    across(
+        "scheduler: on one CPU, tasks A and B take turns",
+        "onecpu",
+        &mut |log| {
+            check_interleaving(log).map(|switches| format!("{switches} switches between A and B"))
+        },
+    );
     // Stage 1.5 "Done when": with four CPUs, the tasks run on more than one of them.
-    step("test smp: tasks run on more than one CPU");
-    match check_cpus_used(&boot_log) {
-        Ok(cpus) => eprintln!("    ok (task steps ran on {} CPUs: {cpus:?})", cpus.len()),
-        Err(problem) => {
-            eprintln!("    FAILED: {problem}");
-            failed.push("smp");
-        }
-    }
-
+    across("smp: tasks run on more than one CPU", "boot", &mut |log| {
+        check_cpus_used(log).map(|cpus| format!("task steps ran on {} CPUs: {cpus:?}", cpus.len()))
+    });
     // Stage 3: a partition read whole through /dev is what the host sees in the image.
-    step("test disks: partitions read through /dev match the image");
-    match check_partition_sums(&boot_log, &disks.pattern_sha256()?) {
-        Ok(()) => eprintln!("    ok (nvme0n1p1 and nvme1n1p1)"),
-        Err(problem) => {
-            eprintln!("    FAILED: {problem}");
-            failed.push("disks");
-        }
-    }
-
+    let sum = disks.pattern_sha256()?;
+    across(
+        "disks: partitions read through /dev match the image",
+        "boot",
+        &mut |log| {
+            check_partition_sums(log, &sum).map(|()| String::from("nvme0n1p1 and nvme1n1p1"))
+        },
+    );
     // Stage 2: Linux programs behave the same on OchraOS as on Linux.
-    step("test linux abi: user programs give the same results as on the host");
     let tests: Vec<&userspace::Program> = programs
         .iter()
         .filter(|program| program.path.starts_with("/tests/"))
         .collect();
-    let mut differences = Vec::new();
-    for program in &tests {
-        let name = &program.path["/tests/".len()..];
-        let on_host = run_on_host(program)?;
-        match result_in_log(&user_tests_log, name) {
-            Some(in_ochra) if in_ochra == on_host => {}
-            Some(in_ochra) => differences.push(format!(
-                "{name}:\n      host:    {}\n      OchraOS: {}",
-                on_host.describe(),
-                in_ochra.describe()
-            )),
-            None => differences.push(format!("{name}: no result in the log")),
+    let mut on_host = Vec::new();
+    if !logs_of("usertests").is_empty() {
+        for program in &tests {
+            on_host.push(host_result(program)?);
         }
     }
-    if differences.is_empty() {
-        eprintln!("    ok ({} programs)", tests.len());
-    } else {
-        for difference in &differences {
-            eprintln!("    FAILED: {difference}");
+    across(
+        "linux abi: user programs give the same results as on the host",
+        "usertests",
+        &mut |log| {
+            let mut differences = Vec::new();
+            for (program, on_host) in tests.iter().zip(&on_host) {
+                let name = &program.path["/tests/".len()..];
+                let on_host = match on_host {
+                    Ok(outcome) => outcome,
+                    Err(problem) => {
+                        differences.push(format!("{name}: {problem}"));
+                        continue;
+                    }
+                };
+                match result_in_log(log, name) {
+                    Some(in_ochra) if in_ochra == *on_host => {}
+                    Some(in_ochra) => differences.push(format!(
+                        "{name}:\n      host:    {}\n      OchraOS: {}",
+                        on_host.describe(),
+                        in_ochra.describe()
+                    )),
+                    None => differences.push(format!("{name}: no result in the log")),
+                }
+            }
+            if differences.is_empty() {
+                Ok(format!("{} programs", tests.len()))
+            } else {
+                Err(differences.join("\n    "))
+            }
+        },
+    );
+
+    // KASLR: Limine picks a new random address at every boot. The chance that all boots land
+    // on the same one by accident is negligible (the offset is chosen in 4 KiB steps).
+    if logs.len() >= 2 {
+        step("test kaslr: comparing the kernel addresses of all boots");
+        kernel_addresses.sort();
+        kernel_addresses.dedup();
+        if kernel_addresses.len() >= 2 {
+            eprintln!("    ok ({} different addresses)", kernel_addresses.len());
+            passed += 1;
+        } else {
+            eprintln!("    FAILED: the kernel was loaded at the same address every time");
+            failed.push(String::from("kaslr"));
         }
-        failed.push("linux abi");
     }
 
     if failed.is_empty() {
-        step(&format!("all {} tests passed", CASES.len() + 5));
+        step(&format!("all {passed} tests passed"));
         Ok(())
     } else {
         Err(format!(
-            "failed tests: {} (logs in build/test-<name>.log)",
+            "{} of {} tests failed: {} (logs in build/test-<name>.log, failures in build/failed/)",
+            failed.len(),
+            passed + failed.len(),
             failed.join(", ")
         )
         .into())
@@ -575,14 +656,90 @@ impl Outcome {
     }
 }
 
-/// Runs a test program on the host as the kernel does: `argv[0]` is its path in the
-/// initramfs, and the environment is empty.
-fn run_on_host(program: &userspace::Program) -> Result<Outcome> {
+/// What a test program gives on Linux. Most run on the host as the kernel runs them:
+/// `argv[0]` is their path in the initramfs, and the environment is empty.
+///
+/// A program named `*_root` must start as root, as the kernel's user tests do. Its result is
+/// kept in `userspace/tests/<name>.expected` (its output after a header of `#` lines; it
+/// must exit with 0), so a host
+/// without root can still compare. When this host can run it as root (xtask runs as root,
+/// or `OCHRA_ROOT_ON_HOST=sudo`, as CI sets, for `sudo -n`), it runs, and the file must
+/// match: a file that went out of date fails here, with the host's output in
+/// `build/<name>.host-output`.
+fn host_result(program: &userspace::Program) -> Result<std::result::Result<Outcome, String>> {
+    let name = &program.path[program.path.rfind('/').map_or(0, |slash| slash + 1)..];
+    if !name.ends_with("_root") {
+        return run_on_host(program, false).map(Ok);
+    }
+    let file = crate::root().join(format!("userspace/tests/{name}.expected"));
+    let text =
+        std::fs::read_to_string(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+    // Leading lines that start with `#` are its header (licence, what it is).
+    let output: String = text
+        .split_inclusive('\n')
+        .skip_while(|line| line.starts_with('#'))
+        .collect();
+    let expected = Outcome {
+        ending: String::from("exit 0"),
+        output: output.into_bytes(),
+    };
+    let use_sudo = match std::env::var("OCHRA_ROOT_ON_HOST").as_deref() {
+        Ok("sudo") => {
+            // Otherwise sudo's own refusal would look like a wrong expected file.
+            let works = std::process::Command::new("sudo")
+                .args(["-n", "true"])
+                .stdin(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            if !works {
+                return Err("OCHRA_ROOT_ON_HOST=sudo, but sudo -n true fails (a password?)".into());
+            }
+            true
+        }
+        Ok(other) => return Err(format!("OCHRA_ROOT_ON_HOST={other}: only sudo is known").into()),
+        Err(_) if host_is_root()? => false,
+        Err(_) => return Ok(Ok(expected)),
+    };
+    let on_host = run_on_host(program, use_sudo)?;
+    if on_host == expected {
+        return Ok(Ok(expected));
+    }
+    let kept = build_dir()?.join(format!("{name}.host-output"));
+    std::fs::write(&kept, &on_host.output)?;
+    Ok(Err(format!(
+        "{} is out of date: the host gives {} (output in {})",
+        file.display(),
+        on_host.ending,
+        kept.display()
+    )))
+}
+
+/// Whether xtask itself runs as root (the effective ID on the `Uid:` line of its status).
+fn host_is_root() -> Result<bool> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let effective = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|ids| ids.split_whitespace().nth(1))
+        .ok_or("no Uid: line in /proc/self/status")?;
+    Ok(effective == "0")
+}
+
+/// Runs `program` on the host (as root through `sudo -n` if `sudo`).
+fn run_on_host(program: &userspace::Program, sudo: bool) -> Result<Outcome> {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 
-    let output = std::process::Command::new(&program.file)
-        .arg0(&program.path)
-        .env_clear()
+    let mut command = if sudo {
+        // `env -i`: an empty environment for the program, whatever sudo sets.
+        let mut command = std::process::Command::new("sudo");
+        command.args(["-n", "--", "env", "-i"]).arg(&program.file);
+        command
+    } else {
+        let mut command = std::process::Command::new(&program.file);
+        command.arg0(&program.path).env_clear();
+        command
+    };
+    let output = command
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()?;
@@ -835,4 +992,35 @@ fn strip_ansi(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CASES, parse};
+
+    fn arguments(text: &str) -> Vec<String> {
+        text.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn no_arguments_run_every_case_once() {
+        let selection = parse(&[]).expect("valid");
+        assert_eq!(selection.cases.len(), CASES.len());
+        assert_eq!(selection.repeat, 1);
+    }
+
+    #[test]
+    fn named_cases_and_repeat() {
+        let selection = parse(&arguments("onecpu boot --repeat 3 onecpu")).expect("valid");
+        let names: Vec<&str> = selection.cases.iter().map(|case| case.name).collect();
+        assert_eq!(names, ["onecpu", "boot"]);
+        assert_eq!(selection.repeat, 3);
+    }
+
+    #[test]
+    fn bad_arguments_are_refused() {
+        for bad in ["nope", "--repeat", "--repeat 0", "--repeat many", "boot --repeat -1"] {
+            assert!(parse(&arguments(bad)).is_err(), "{bad:?} was accepted");
+        }
+    }
 }
