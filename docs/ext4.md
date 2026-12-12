@@ -7,7 +7,8 @@ Algorithms" document. e2fsprogs (`mkfs.ext4`, `debugfs`, `e2fsck`) is the indepe
 of everything the driver writes.
 
 Status: plan accepted 2026-12-12 (decisions in `docs/decisions.md`); P4a (reading) done,
-see "As built in P4a"; P4b next.
+see "As built in P4a"; P4b1 (writing in the crate) done, see "As built in P4b1"; P4b2 (the
+kernel side of writing) next.
 
 ## Shape
 
@@ -117,9 +118,10 @@ with `largedir`) that hides inside blocks which look like empty directory entrie
   - A bad index is reported as corruption (and logged). The lookup then falls back to
     scanning the leaves, so a broken index never hides a file.
   - `getdents64` reads the directory in block order, as already planned in `docs/vfs.md`.
-- **Writing** (decided: clear the index). The first change to an indexed directory clears
-  its index flag and rewrites every index block as an empty leaf block with its checksum
-  tail. A bare index block read as a leaf has no tail, and `e2fsck` would report "directory
+- **Writing** (decided: clear the index). The first name added to an indexed directory
+  (or a change of its "..") clears its index flag and rewrites every index block as an
+  empty leaf block with its checksum tail; removing a name keeps the index (see "As built
+  in P4b1"). A bare index block read as a leaf has no tail, and `e2fsck` would report "directory
   has no checksum". Lookups in that directory are then a scan until `e2fsck -D` rebuilds
   the index. New directories never get an index; full htree writes come later.
 - **Tests.**
@@ -225,6 +227,118 @@ Reading works; writing (P4b) does not exist yet, so every mount is read-only.
   - Runs with debug assertions, so an arithmetic overflow is a crash.
   - Before P4a: 10 minutes per target, no crash found.
 
+## As built in P4b1
+
+The crate writes ext2, ext3 and ext4; the kernel does not use it yet (P4b2), so every
+mount is still read-only.
+
+- **Turning writes on** (`filesystem`): `enable_writes` checks the features (below),
+  clears the "clean" state, counts the mount and writes the superblock; `sync` writes the
+  superblock with the current free counts; `finish_writes` restores the state the
+  filesystem had (a clean unmount); `mark_error` records an error and stops writing.
+  Nothing is written before `enable_writes`, nothing outside the filesystem's blocks, and
+  the superblock only by its own encoder.
+- **Features.** Written: `filetype`, `extent`, `64bit`, `flex_bg`, `metadata_csum_seed`;
+  read-only compatible `sparse_super`, `large_file`, `dir_index`'s `btree_dir`,
+  `huge_file`, `gdt_csum`, `dir_nlink`, `extra_isize`, `metadata_csum`. Read-only (`EROFS`):
+  a journal that needs recovery, `largedir`, quotas, `bigalloc`, the read-only flag,
+  project quotas, `verity`, an orphan file in use. Anything unknown is not mounted.
+- **Encoders.** Superblock, group descriptor and inode are written back from the bytes
+  read, with the fields the driver keeps put in and the checksum computed (crc32c, or crc16
+  with `gdt_csum`), so fields the driver does not know survive.
+- **Allocation** (`allocation`):
+  - Bitmaps are checked before use: their checksum, and their free count against the
+    descriptor's. A group whose bitmap was never written (`BLOCK_UNINIT`,
+    `INODE_UNINIT`) gets one made as `ext4_init_block_bitmap` makes it, marking every
+    block of fixed metadata in the group.
+  - Blocks: the first run of free blocks from a goal (after the file's previous block, or
+    its inode's group), then the following groups. Users leave the blocks kept for root
+    and, with extents, Linux's metadata reserve (2 %, at most 4096 blocks); extent and map
+    blocks may use everything.
+  - A block the bitmap calls free but that holds fixed metadata (superblock copies,
+    descriptors, bitmaps, inode tables) is never handed out: that bitmap is corrupt.
+    Freeing a free block or inode is corruption too.
+  - Inodes: a directory goes to the group with most free blocks among those with at least
+    the average of free inodes (a simple form of Linux's Orlov allocator), anything else to
+    its parent's group or the next with room. `bg_itable_unused` and the directory counts
+    follow; an inode in the used part of the table must look free before it is handed out.
+- **Extent trees** (`extent_tree`): an insert joins neighbours that continue it on the
+  disk (up to 32 768 blocks, 32 767 unwritten); a full node splits in halves, a full root
+  moves into a new block and the tree grows (up to depth 5); an empty node is freed;
+  index keys always equal the first key of their child, as `e2fsck` checks. Unwritten
+  extents become written by splitting into up to three. Truncation works leaf by leaf from
+  the end.
+- **Block maps** (`indirect`): map blocks are zeroed before anything points at them;
+  truncation frees whole subtrees and zeroes the cut-off pointers of the rest.
+- **Data** (`file`):
+  - A block is never readable before it holds the file's data: data goes into new blocks
+    before they are mapped, and the rest of a new block is zeros.
+  - `reserve` (what `write()` will do in P4b2) gives a range blocks ahead of its data:
+    unwritten extents, or zeroed blocks with a block map. `write_data` (the page cache's
+    writeback) writes into them and marks them written; it writes nothing past the size.
+  - `write` is both at once. Running out of space part way is a short write, as on Linux:
+    the size covers what was written, and the error comes only when nothing fit.
+  - Truncation zeroes the rest of the last block, so the file reads zeros if it grows
+    again; growing past the end does the same for the old last block.
+  - Sizes are limited as Linux limits them: what the map can address, 2 TiB without
+    `huge_file`, 2 GiB without `large_file` (`EFBIG`).
+- **Directories** (`directory_write`): a name goes into the first gap large enough (the
+  last block first), or a new block; removal merges an entry into the one before it, or
+  sets the inode to 0 for the first in a block (`ext4_generic_delete_entry`). Holes in a
+  directory are skipped whole. Every block written gets its checksum tail.
+  - **Difference from the plan:** removing a name keeps a directory's index; only adding a
+    name or changing ".." drops it. A removal does not move any name, so the index still
+    says where every remaining name is, and Linux, too, keeps the index on removal. The
+    host tests look names up through the kept index after removals.
+- **Operations** (`ops`), by inode number, reading inodes from the disk and writing back
+  every one they change: `create` (files, directories, fast and slow symlinks, device
+  nodes, FIFOs, sockets), `link`, `unlink`, `rmdir`, `rename` (replacing a file or an
+  empty directory, refusing to move a directory into itself), `write`, `reserve`,
+  `write_data`, `truncate`, `set_attributes`, and `release`, which frees an inode with no
+  links (its blocks, its xattr block or its share of one, then the inode) when the kernel
+  says it is no longer open. Link counts follow Linux: a directory counts "." and its
+  subdirectories' "..", and an inode with no names keeps its blocks until `release`.
+  New inodes inherit their directory's flags as `ext4_mask_flags` says.
+- **Differences from Linux:**
+  - New inodes' generation numbers come from a simple sequence seeded by the UUID and the
+    last write time, not from a random number generator (any value works; it only has to
+    change when a number is reused).
+  - A directory with 65 000 links refuses a new subdirectory (`EMLINK`). Linux lets an
+    indexed directory with `dir_nlink` go on (its count becomes 1); here a new name drops
+    the index anyway.
+  - No orphan list: a file unlinked while open has no links and its blocks until
+    `release`, and `e2fsck` reports it as damage until then (as with Linux on a
+    filesystem without a journal).
+  - Errors map to Linux's: `EROFS`, `ENOSPC`, `EEXIST`, `ENOENT`, `ENOTEMPTY`, `EMLINK`,
+    `EFBIG`, `EINVAL`, `ENAMETOOLONG`, `EISDIR`, `ENOTDIR` (`kernel/src/fs/ext4.rs`).
+- **Tests** (`fs/ext4/tests/writes.rs`):
+  - Five variants made by `mke2fs` (ext2 1 KiB with block maps, ext3 4 KiB with a
+    journal, ext4 4 KiB with `metadata_csum`, 64 bit and an orphan file, ext4 1 KiB with
+    `metadata_csum_seed`, ext4 2 KiB with crc16 descriptors; three with uninitialised
+    groups), each with an indexed directory of 400 files and an xattr block.
+  - 300 random steps on each: create, mkdir, symlinks, device nodes, FIFOs, sockets,
+    writes (also far past the end), reserve and write-back in random order, truncate,
+    link, unlink (half the files stay open, are written and truncated, and are released
+    later), rmdir, rename (onto existing names too, with the errors Linux gives), adding
+    to and removing from the indexed directory.
+  - After every step the crate's whole tree must equal a model in memory (names, types,
+    contents, link counts, ".." of every directory), and `e2fsck -fn` must find nothing,
+    except while an unlinked file is open (it takes those for damage, above). At the end
+    the filesystem is finished, must be clean for `dumpe2fs`, is reopened and compared
+    again, and `debugfs rdump` must give back the model.
+  - Targeted tests: an extent tree two index levels deep, built back to front, with
+    unwritten extents split in three and cut back leaf by leaf; a block map up to triple
+    indirect blocks and back; running out of blocks (users, then root) and inodes, with
+    `e2fsck` at each point and every count back where it started at the end; an xattr
+    block shared by two files; `set_attributes` changing only what it should.
+  - `images.rs` compares contents piece by piece: its ext3 image has a sparse file over
+    4 GiB, and two copies of it in memory once used up the machine's memory and swap when
+    all the tests ran at once.
+- **Fuzzing.** A third target, `writes`: patches to the base image, then the changes above
+  on whatever the patches left, then the reading walk over the result. The regression
+  tests replay every kept image through the changes as well. Three minutes before
+  P4b1: no crash (about 2000 runs; the write path is slower to fuzz than reading).
+
 ## Not in P4
 
 - The journal (replaying it or writing through it). Until then OchraOS writes only to QEMU's
@@ -242,7 +356,8 @@ Reading works; writing (P4b) does not exist yet, so every mount is read-only.
   - fuzz targets and the CI fuzz job;
   - the VFS `SuperBlock`, `mount` and `umount2` (read-only);
   - ext2 and ext4 test images, the htree test directories.
-- **P4b**: writing:
+- **P4b** (two pitstops, decided 2026-12-12: P4b1 is the crate and its host tests, P4b2 the
+  kernel, writeback and the QEMU and CI tests): writing:
   - allocation (bitmaps, flex_bg), creating and removing inodes;
   - extents (insert, split, truncate), directories (with the htree decision);
   - rename, link, symlink, setattr;
@@ -261,4 +376,7 @@ Reading works; writing (P4b) does not exist yet, so every mount is read-only.
    there; the tool `cargo-fuzz`.
 2. htree writes: clear the index flag (above).
 3. Errors as Linux: `EBADMSG`, `EUCLEAN`, `EIO`.
-4. The crate lives in `fs/ext4/`; three pitstops P4a, P4b, P4c.
+4. The crate lives in `fs/ext4/`; three pitstops P4a, P4b, P4c (P4b later split into P4b1
+   and P4b2).
+5. Writing (P4b): one lock per volume; blocks allocated at `write()` as unwritten extents
+   until written back; ext2/ext3 written with block maps.

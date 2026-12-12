@@ -96,7 +96,7 @@ window to stop it.
 | `cargo xtask test` | boots in QEMU without a window, many times, and checks the log (self-tests, crash reports, Linux ABI comparison) |
 | `cargo xtask test boot --repeat 5` | only the named test cases, each booted N times |
 | `cargo xtask check-unsafe` | fails if `unsafe` appears outside `frame/`, and checks the rules of the crates in `fs/` |
-| `cargo xtask fuzz --time 600` | fuzzes the ext4 parser (needs `cargo-fuzz`; see below) |
+| `cargo xtask fuzz --time 600` | fuzzes the ext4 crate, reading and writing (needs `cargo-fuzz`; see below) |
 
 Fuzzing needs the nightly compiler pinned in `fs/ext4/fuzz/rust-toolchain.toml` (rustup
 installs it there by itself) and `cargo install cargo-fuzz --version 0.13.2 --locked`.

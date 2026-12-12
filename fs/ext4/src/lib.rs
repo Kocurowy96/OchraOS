@@ -26,15 +26,21 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod allocation;
 mod bytes;
 mod checksum;
 mod directory;
+mod directory_write;
 mod error;
+mod extent_tree;
+mod file;
 mod filesystem;
 mod group;
 mod hash;
+mod indirect;
 mod inode;
 mod map;
+mod ops;
 mod superblock;
 mod xattr;
 
@@ -43,6 +49,7 @@ pub use directory::DirectoryEntry;
 pub use error::{Error, Problem};
 pub use filesystem::{Filesystem, ROOT, Statfs};
 pub use inode::{FileType, Inode, Time};
+pub use ops::{Context, Created, LINK_MAX, NewInode, Removed, Renamed};
 pub use superblock::Superblock;
 pub use xattr::Xattr;
 
@@ -54,6 +61,12 @@ pub trait Device {
     /// Fills `buffer` with the bytes at `offset`. The range is always inside [`size`]
     /// (`Self::size`); a failure is [`Error::Io`].
     fn read(&self, offset: u64, buffer: &mut [u8]) -> Result<(), Error>;
+
+    /// Writes `data` at `offset` (inside [`size`](Self::size)). A device that cannot be
+    /// written keeps the default, which refuses.
+    fn write(&self, _offset: u64, _data: &[u8]) -> Result<(), Error> {
+        Err(Error::ReadOnly("the device cannot be written"))
+    }
 
     /// Hears about a problem the crate worked around (a corrupt directory index that a
     /// lookup scanned past): the kernel logs it. Does nothing by default.
@@ -85,6 +98,28 @@ impl Device for alloc::vec::Vec<u8> {
     }
 }
 
+/// An image in memory that can be written (tests and fuzzing): the crate only ever holds
+/// a shared reference to its device, as the kernel's block cache is shared too.
+impl Device for core::cell::RefCell<alloc::vec::Vec<u8>> {
+    fn size(&self) -> u64 {
+        self.borrow().size()
+    }
+
+    fn read(&self, offset: u64, buffer: &mut [u8]) -> Result<(), Error> {
+        self.borrow().read(offset, buffer)
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
+        let start = usize::try_from(offset).map_err(|_| Error::Io)?;
+        let end = start.checked_add(data.len()).ok_or(Error::Io)?;
+        self.borrow_mut()
+            .get_mut(start..end)
+            .ok_or(Error::Io)?
+            .copy_from_slice(data);
+        Ok(())
+    }
+}
+
 impl<D: Device + ?Sized> Device for &D {
     fn size(&self) -> u64 {
         (**self).size()
@@ -92,6 +127,10 @@ impl<D: Device + ?Sized> Device for &D {
 
     fn read(&self, offset: u64, buffer: &mut [u8]) -> Result<(), Error> {
         (**self).read(offset, buffer)
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
+        (**self).write(offset, data)
     }
 
     fn report(&self, problem: &Error) {

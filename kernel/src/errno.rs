@@ -36,6 +36,8 @@ pub const ENOSPC: Errno = 28;
 pub const ESPIPE: Errno = 29;
 /// A change on a filesystem mounted read-only.
 pub const EROFS: Errno = 30;
+/// Too many hard links to one file (Linux's `EXT4_LINK_MAX` is 65000).
+pub const EMLINK: Errno = 31;
 pub const EPIPE: Errno = 32;
 pub const ERANGE: Errno = 34;
 pub const ENAMETOOLONG: Errno = 36;

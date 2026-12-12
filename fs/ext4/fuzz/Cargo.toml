@@ -37,6 +37,14 @@ test = false
 doc = false
 bench = false
 
+# The same patches, then the image is changed: written, renamed, removed.
+[[bin]]
+name = "writes"
+path = "fuzz_targets/writes.rs"
+test = false
+doc = false
+bench = false
+
 # Turns a crash into a regression test (`cargo xtask fuzz --regression`).
 [[bin]]
 name = "to-regression"

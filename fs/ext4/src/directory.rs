@@ -28,16 +28,16 @@ use crate::{Device, Error};
 
 /// The fixed part of an entry: inode (4 bytes), rec_len (2), name length (1), file type
 /// (1).
-const ENTRY_HEADER: usize = 8;
-const RECORD_LENGTH: usize = 4;
-const NAME_LENGTH: usize = 6;
-const TYPE: usize = 7;
+pub(crate) const ENTRY_HEADER: usize = 8;
+pub(crate) const RECORD_LENGTH: usize = 4;
+pub(crate) const NAME_LENGTH: usize = 6;
+pub(crate) const TYPE: usize = 7;
 /// The smallest entry (a name of up to 4 bytes).
-const MIN_ENTRY: usize = 12;
-const MAX_NAME: usize = 255;
+pub(crate) const MIN_ENTRY: usize = 12;
+pub(crate) const MAX_NAME: usize = 255;
 /// The checksum tail: an entry with inode 0, rec_len 12, no name and this file type.
-const TAIL_SIZE: usize = 12;
-const TAIL_FILE_TYPE: u8 = 0xde;
+pub(crate) const TAIL_SIZE: usize = 12;
+pub(crate) const TAIL_FILE_TYPE: u8 = 0xde;
 /// In block 0 of an indexed directory: "." (12 bytes), ".." (12 bytes), then the root info.
 const ROOT_INFO: usize = 24;
 const ROOT_INFO_LENGTH: u8 = 8;
@@ -386,7 +386,7 @@ impl<D: Device> Filesystem<D> {
     /// the block, inode, name and type) until it returns `false`; returns whether it went
     /// to the end. Checks every entry as Linux's `__ext4_check_dir_entry`, and the block's
     /// checksum tail.
-    fn for_each_entry<'a>(
+    pub(crate) fn for_each_entry<'a>(
         &self,
         directory: &Inode,
         number: u32,
@@ -466,7 +466,12 @@ impl<D: Device> Filesystem<D> {
 
     /// Whether block `number` of an indexed directory is an index block: block 0, or one
     /// that is a single empty entry spanning the block (Linux's `is_dx_internal_node`).
-    fn is_index_block(&self, directory: &Inode, number: u32, block: &[u8]) -> Result<bool, Error> {
+    pub(crate) fn is_index_block(
+        &self,
+        directory: &Inode,
+        number: u32,
+        block: &[u8],
+    ) -> Result<bool, Error> {
         if !self.is_indexed(directory) {
             return Ok(false);
         }
@@ -477,7 +482,7 @@ impl<D: Device> Filesystem<D> {
     /// An entry's `rec_len`. Blocks of 64 KiB cannot store their size in 16 bits, so there
     /// 0 and 65535 mean the whole block and the low two bits are bits 16–17
     /// (`ext4_rec_len_from_disk`).
-    fn record_length(&self, block: &[u8], at: usize) -> Result<usize, Error> {
+    pub(crate) fn record_length(&self, block: &[u8], at: usize) -> Result<usize, Error> {
         let stored = usize::from(u16_at(block, at.saturating_add(RECORD_LENGTH))?);
         if self.block_len() < 65536 {
             return Ok(stored);
@@ -491,7 +496,7 @@ impl<D: Device> Filesystem<D> {
 
     /// Reads block `number` of the directory into `block`; returns how many blocks to skip
     /// if it is a hole.
-    fn read_directory_block(
+    pub(crate) fn read_directory_block(
         &self,
         directory: &Inode,
         number: u32,
@@ -502,7 +507,7 @@ impl<D: Device> Filesystem<D> {
                 self.read_block(start, block)?;
                 Ok(None)
             }
-            Run::Zeros { length } => Ok(Some(length.max(1))),
+            Run::Zeros { length } | Run::Unwritten { length, .. } => Ok(Some(length.max(1))),
         }
     }
 
@@ -540,15 +545,15 @@ impl<D: Device> Filesystem<D> {
     }
 
     /// Linux's `is_dx`: the index counts only if the filesystem has `dir_index`.
-    fn is_indexed(&self, directory: &Inode) -> bool {
+    pub(crate) fn is_indexed(&self, directory: &Inode) -> bool {
         directory.has_index() && self.superblock.has_compat(compat::DIR_INDEX)
     }
 
-    fn directory_blocks(&self, directory: &Inode) -> u64 {
+    pub(crate) fn directory_blocks(&self, directory: &Inode) -> u64 {
         directory.size.div_ceil(self.superblock.block_bytes())
     }
 
-    fn check_directory(&self, directory: &Inode) -> Result<(), Error> {
+    pub(crate) fn check_directory(&self, directory: &Inode) -> Result<(), Error> {
         if directory.is_directory() {
             Ok(())
         } else {
@@ -558,7 +563,7 @@ impl<D: Device> Filesystem<D> {
 }
 
 /// The room an entry with a name of `name_length` bytes needs (`ext4_dir_rec_len`).
-fn entry_size(name_length: usize) -> usize {
+pub(crate) fn entry_size(name_length: usize) -> usize {
     name_length.saturating_add(ENTRY_HEADER).saturating_add(3) & !3
 }
 

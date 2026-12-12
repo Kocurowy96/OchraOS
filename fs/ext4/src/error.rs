@@ -17,8 +17,34 @@ pub enum Error {
     BadChecksum(Problem),
     /// A directory entry names an inode that is not in use (Linux: `ESTALE`).
     Stale(u32),
-    /// The device could not be read (`EIO`).
+    /// The device could not be read or written (`EIO`).
     Io,
+    /// A change on a filesystem (or device) that may only be read: not opened for
+    /// writing, or with a feature this driver can only read (`EROFS`).
+    ReadOnly(&'static str),
+    /// No free block or inode left (`ENOSPC`).
+    NoSpace,
+    /// A name that is already in the directory (`EEXIST`).
+    Exists,
+    /// A name that is not in the directory (`ENOENT`).
+    NotFound,
+    /// A directory that still holds entries (`ENOTEMPTY`).
+    NotEmpty,
+    /// A file with as many links as it may have (`EMLINK`).
+    TooManyLinks,
+    /// Past the largest file this filesystem can hold (`EFBIG`).
+    FileTooLarge,
+    /// A name that is empty, too long, "." or "..", or holds `/` or a zero byte; or a
+    /// directory moved into itself (`EINVAL`; the VFS checks both before, so this only
+    /// guards the crate's own callers).
+    BadName,
+    /// A name longer than 255 bytes, or a symlink target longer than a block
+    /// (`ENAMETOOLONG`).
+    NameTooLong,
+    /// A directory where the change needs something else (`EISDIR`).
+    IsDirectory,
+    /// Something else where the change needs a directory (`ENOTDIR`).
+    NotDirectory,
 }
 
 /// Where a problem was found, for the log.
@@ -92,6 +118,17 @@ impl fmt::Display for Error {
             Self::BadChecksum(problem) => write!(f, "bad checksum: {problem}"),
             Self::Stale(inode) => write!(f, "inode {inode} is not in use"),
             Self::Io => f.write_str("I/O error"),
+            Self::ReadOnly(why) => write!(f, "read-only: {why}"),
+            Self::NoSpace => f.write_str("no space left"),
+            Self::Exists => f.write_str("the name exists"),
+            Self::NotFound => f.write_str("no such name"),
+            Self::NotEmpty => f.write_str("the directory is not empty"),
+            Self::TooManyLinks => f.write_str("too many links"),
+            Self::FileTooLarge => f.write_str("file too large"),
+            Self::BadName => f.write_str("not a valid name"),
+            Self::NameTooLong => f.write_str("name too long"),
+            Self::IsDirectory => f.write_str("is a directory"),
+            Self::NotDirectory => f.write_str("not a directory"),
         }
     }
 }

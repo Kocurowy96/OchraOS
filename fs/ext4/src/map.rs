@@ -21,21 +21,24 @@ use crate::filesystem::Filesystem;
 use crate::inode::Inode;
 use crate::{Device, Error};
 
-const EXTENT_MAGIC: u16 = 0xf30a;
-const HEADER_SIZE: usize = 12;
-const ENTRY_SIZE: usize = 12;
+pub(crate) const EXTENT_MAGIC: u16 = 0xf30a;
+pub(crate) const HEADER_SIZE: usize = 12;
+pub(crate) const ENTRY_SIZE: usize = 12;
 /// Linux's `EXT4_MAX_EXTENT_DEPTH`.
-const MAX_DEPTH: u16 = 5;
+pub(crate) const MAX_DEPTH: u16 = 5;
 /// An extent longer than this is "unwritten": allocated, but reads as zeros.
-const MAX_INITIALIZED_LENGTH: u16 = 32768;
+pub(crate) const MAX_INITIALIZED_LENGTH: u16 = 32768;
 
 /// What a run of a file's blocks is, from the block asked for on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Run {
     /// `length` blocks at disk block `start`.
     Data { start: u64, length: u32 },
-    /// `length` blocks that read as zeros (a hole, or an unwritten extent).
+    /// `length` blocks that read as zeros: a hole.
     Zeros { length: u32 },
+    /// `length` blocks at disk block `start` that are allocated but read as zeros (an
+    /// unwritten extent).
+    Unwritten { start: u64, length: u32 },
 }
 
 impl<D: Device> Filesystem<D> {
@@ -94,7 +97,7 @@ impl<D: Device> Filesystem<D> {
     /// pointing inside the filesystem. `depth` is what the level above expects. (The
     /// checksum comes after this, as in Linux: a node that is malformed is corrupted,
     /// whatever its checksum.)
-    fn check_extent_node(
+    pub(crate) fn check_extent_node(
         &self,
         node: &[u8],
         is_root: bool,
@@ -208,15 +211,15 @@ impl<D: Device> Filesystem<D> {
 }
 
 /// An extent node's header, checked.
-struct Header {
-    entries: u16,
-    depth: u16,
+pub(crate) struct Header {
+    pub(crate) entries: u16,
+    pub(crate) depth: u16,
 }
 
 impl Header {
     /// The magic, entries within the room the node has, the room what a node of this size
     /// can hold, and a depth within the limit.
-    fn parse(node: &[u8], is_root: bool, block_size: u32) -> Result<Self, Error> {
+    pub(crate) fn parse(node: &[u8], is_root: bool, block_size: u32) -> Result<Self, Error> {
         if u16_at(node, 0)? != EXTENT_MAGIC {
             return Err(Error::corrupted("no extent header"));
         }
@@ -240,7 +243,7 @@ impl Header {
     }
 }
 
-fn entry_offset(index: u16) -> Result<usize, Error> {
+pub(crate) fn entry_offset(index: u16) -> Result<usize, Error> {
     usize::from(index)
         .checked_mul(ENTRY_SIZE)
         .and_then(|offset| offset.checked_add(HEADER_SIZE))
@@ -249,15 +252,16 @@ fn entry_offset(index: u16) -> Result<usize, Error> {
 
 /// A leaf entry: the file's blocks from `first` on are at `start`; an unwritten extent
 /// reads as zeros.
-struct Extent {
-    first: u32,
-    length: u16,
-    start: u64,
-    unwritten: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Extent {
+    pub(crate) first: u32,
+    pub(crate) length: u16,
+    pub(crate) start: u64,
+    pub(crate) unwritten: bool,
 }
 
 impl Extent {
-    fn parse(node: &[u8], at: usize) -> Result<Self, Error> {
+    pub(crate) fn parse(node: &[u8], at: usize) -> Result<Self, Error> {
         let stored = u16_at(node, at.saturating_add(4))?;
         let unwritten = stored > MAX_INITIALIZED_LENGTH;
         let length = if unwritten {
@@ -281,7 +285,7 @@ impl Extent {
 }
 
 /// The block an index entry points to.
-fn index_child(node: &[u8], at: usize) -> Result<u64, Error> {
+pub(crate) fn index_child(node: &[u8], at: usize) -> Result<u64, Error> {
     Ok(join(
         u32_at(node, at.saturating_add(4))?,
         u32::from(u16_at(node, at.saturating_add(8))?),
@@ -301,13 +305,11 @@ fn search_leaf(node: &[u8], header: &Header, logical: u32, end: Option<u32>) -> 
         let offset = logical.saturating_sub(extent.first);
         if offset < u32::from(extent.length) {
             let length = u32::from(extent.length).saturating_sub(offset);
+            let start = extent.start.saturating_add(u64::from(offset));
             return Ok(if extent.unwritten {
-                Run::Zeros { length }
+                Run::Unwritten { start, length }
             } else {
-                Run::Data {
-                    start: extent.start.saturating_add(u64::from(offset)),
-                    length,
-                }
+                Run::Data { start, length }
             });
         }
     }
@@ -349,7 +351,7 @@ fn search_index(
 
 /// An extent block ends with crc32c from the inode's seed over the header and all the room
 /// for entries (Linux's `ext4_extent_block_csum`).
-fn verify_extent_block(block: &[u8], seed: u32) -> Result<(), Error> {
+pub(crate) fn verify_extent_block(block: &[u8], seed: u32) -> Result<(), Error> {
     let room = usize::from(u16_at(block, 4)?);
     let tail = room
         .checked_mul(ENTRY_SIZE)

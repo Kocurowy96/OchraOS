@@ -36,6 +36,35 @@ pub fn u32_at(bytes: &[u8], offset: usize) -> Result<u32, Error> {
     Ok(u32::from_le_bytes(value))
 }
 
+/// `bytes` at `offset` of `target`; a field that does not fit is an error.
+pub fn put(target: &mut [u8], offset: usize, bytes: &[u8]) -> Result<(), Error> {
+    let end = offset
+        .checked_add(bytes.len())
+        .ok_or(Error::corrupted("field out of range"))?;
+    target
+        .get_mut(offset..end)
+        .ok_or(Error::corrupted("field out of range"))?
+        .copy_from_slice(bytes);
+    Ok(())
+}
+
+pub fn put_u8(target: &mut [u8], offset: usize, value: u8) -> Result<(), Error> {
+    put(target, offset, &[value])
+}
+
+pub fn put_u16(target: &mut [u8], offset: usize, value: u16) -> Result<(), Error> {
+    put(target, offset, &value.to_le_bytes())
+}
+
+pub fn put_u32(target: &mut [u8], offset: usize, value: u32) -> Result<(), Error> {
+    put(target, offset, &value.to_le_bytes())
+}
+
+/// The low and high 32-bit halves of `value`, for fields stored as two.
+pub fn halves(value: u64) -> (u32, u32) {
+    ((value & 0xffff_ffff) as u32, (value >> 32) as u32)
+}
+
 /// A 64-bit number stored as two 32-bit halves at different places (`*_lo`, `*_hi`).
 pub fn join(low: u32, high: u32) -> u64 {
     u64::from(low) | (u64::from(high) << 32)
@@ -55,5 +84,16 @@ mod tests {
         assert!(u8_at(&bytes, 5).is_err());
         assert!(slice(&bytes, usize::MAX, 2).is_err());
         assert_eq!(join(1, 2), 0x2_0000_0001);
+    }
+
+    #[test]
+    fn fields_are_written_in_place() {
+        let mut bytes = [0; 6];
+        assert_eq!(put_u16(&mut bytes, 0, 0x0201), Ok(()));
+        assert_eq!(put_u32(&mut bytes, 2, 0x0605_0403), Ok(()));
+        assert_eq!(bytes, [1, 2, 3, 4, 5, 6]);
+        assert!(put_u32(&mut bytes, 3, 0).is_err());
+        assert!(put(&mut bytes, usize::MAX, &[1]).is_err());
+        assert_eq!(halves(0x2_0000_0001), (1, 2));
     }
 }

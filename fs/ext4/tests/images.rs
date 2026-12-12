@@ -301,7 +301,7 @@ struct Built {
 
 /// Makes the files, the filesystem from them, and checks it with `e2fsck`.
 fn build(variant: &Variant) -> Built {
-    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join(variant.name);
+    let work = work_root().join(variant.name);
     if work.exists() {
         fs::remove_dir_all(&work).unwrap();
     }
@@ -630,22 +630,33 @@ fn check_metadata(inode: &Inode, metadata: &fs::Metadata, path: &Path) {
     }
 }
 
-/// Reads the file in pieces of several sizes and compares it with the source.
+/// Reads the file in pieces of several sizes and compares each with the same bytes of the
+/// source. Piece by piece, never the whole file: `sparse.bin` is over 4 GiB (mostly a hole),
+/// and two copies of it in memory once took the whole machine's memory and swap.
 fn check_contents(filesystem: &Filesystem<&Image>, inode: &Inode, path: &Path) {
-    let expected = fs::read(path).unwrap();
+    let source = File::open(path).unwrap();
+    let size = source.metadata().unwrap().len();
+    assert_eq!(inode.size, size, "{}", path.display());
     for piece in [7000, 65536] {
-        let mut contents = Vec::new();
         let mut buffer = vec![0xaa; piece];
+        let mut expected = vec![0; piece];
+        let mut offset = 0u64;
         loop {
-            let count = filesystem
-                .read(inode, contents.len() as u64, &mut buffer)
-                .unwrap();
+            let count = filesystem.read(inode, offset, &mut buffer).unwrap();
             if count == 0 {
                 break;
             }
-            contents.extend_from_slice(&buffer[..count]);
+            source
+                .read_exact_at(&mut expected[..count], offset)
+                .unwrap();
+            assert!(
+                buffer[..count] == expected[..count],
+                "{} differs at {offset}",
+                path.display()
+            );
+            offset += count as u64;
         }
-        assert!(contents == expected, "{} differs", path.display());
+        assert_eq!(offset, size, "{} ends early", path.display());
     }
 }
 
@@ -1018,6 +1029,14 @@ fn debugfs(work: &Path, image: &Path, commands: &str) {
         output.status.success() && errors.is_empty(),
         "debugfs: {errors:?}"
     );
+}
+
+/// Where the tests make their files and images: `build/ext4-tests/` in the repository, as
+/// every image the project makes (CLAUDE.md: never in /tmp, which is memory).
+fn work_root() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/ext4-tests");
+    fs::create_dir_all(&root).unwrap();
+    root
 }
 
 fn e2fsprogs(program: &str) -> Command {

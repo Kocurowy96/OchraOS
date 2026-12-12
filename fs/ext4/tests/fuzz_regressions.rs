@@ -23,6 +23,9 @@ fn crashes_found_by_the_fuzzer_stay_fixed() {
         let image = walk::from_text(&std::fs::read_to_string(&file).unwrap());
         eprintln!("replaying {}", file.display());
         walk::exercise(&image);
+        // Every image also goes through the changes: a crash found by reading can hide
+        // one in writing.
+        walk::exercise_writes(&image);
     }
 }
 

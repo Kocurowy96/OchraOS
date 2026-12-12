@@ -11,7 +11,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::bytes::{slice, u8_at, u16_at, u32_at};
+use crate::bytes::{put_u32, slice, u8_at, u16_at, u32_at};
 use crate::checksum::crc32c;
 use crate::filesystem::Filesystem;
 use crate::inode::Inode;
@@ -70,25 +70,60 @@ impl<D: Device> Filesystem<D> {
     }
 
     fn parse_block(&self, block: &[u8], number: u64, found: &mut Vec<Xattr>) -> Result<(), Error> {
-        if u32_at(block, 0)? != MAGIC || u32_at(block, 8)? != 1 {
-            return Err(Error::corrupted("no xattr block header"));
-        }
-        if self.superblock.metadata_csum() {
-            // crc32c from the filesystem's seed over the block number, then the block with
-            // its checksum field as zeros (Linux's `ext4_xattr_block_csum`).
-            let stored = u32_at(block, BLOCK_CHECKSUM_OFFSET)?;
-            let crc = crc32c(self.superblock.checksum_seed, &number.to_le_bytes());
-            let crc = crc32c(crc, slice(block, 0, BLOCK_CHECKSUM_OFFSET)?);
-            let crc = crc32c(crc, &[0; 4]);
-            let after = BLOCK_CHECKSUM_OFFSET.saturating_add(4);
-            let crc = crc32c(crc, block.get(after..).unwrap_or(&[]));
-            if crc != stored {
-                return Err(Error::bad_checksum("xattr block"));
-            }
-        }
+        self.check_block(block, number)?;
         // Value offsets count from the start of the block.
         parse_entries(block, BLOCK_HEADER_SIZE, 0, found)
     }
+
+    /// The header, and with `metadata_csum` the checksum: crc32c from the filesystem's
+    /// seed over the block number, then the block with its checksum field as zeros
+    /// (Linux's `ext4_xattr_block_csum`).
+    fn check_block(&self, block: &[u8], number: u64) -> Result<(), Error> {
+        if u32_at(block, 0)? != MAGIC || u32_at(block, 8)? != 1 {
+            return Err(Error::corrupted("no xattr block header"));
+        }
+        if self.superblock.metadata_csum()
+            && block_checksum(block, number, self.superblock.checksum_seed)?
+                != u32_at(block, BLOCK_CHECKSUM_OFFSET)?
+        {
+            return Err(Error::bad_checksum("xattr block"));
+        }
+        Ok(())
+    }
+
+    /// Lets go of `inode`'s xattr block, which identical files may share: one reference
+    /// fewer, and the block is freed with the last (Linux's `ext4_xattr_release_block`).
+    pub(crate) fn release_xattr_block(&mut self, inode: &mut Inode) -> Result<(), Error> {
+        let number = inode.xattr_block;
+        let mut block = vec![0; self.block_len()];
+        self.read_block(number, &mut block)?;
+        self.check_block(&block, number)
+            .map_err(|error| error.in_inode(inode.number).in_block(number))?;
+        let references = u32_at(&block, 4)?;
+        if references <= 1 {
+            self.free_file_blocks(inode, number, 1)?;
+        } else {
+            put_u32(&mut block, 4, references.saturating_sub(1))?;
+            if self.superblock.metadata_csum() {
+                let crc = block_checksum(&block, number, self.superblock.checksum_seed)?;
+                put_u32(&mut block, BLOCK_CHECKSUM_OFFSET, crc)?;
+            }
+            self.write_block(number, &block)?;
+            // The block counts in each sharer's blocks.
+            let sectors = self.superblock.block_bytes() / 512;
+            inode.sectors = inode.sectors.saturating_sub(sectors);
+        }
+        inode.xattr_block = 0;
+        Ok(())
+    }
+}
+
+fn block_checksum(block: &[u8], number: u64, seed: u32) -> Result<u32, Error> {
+    let crc = crc32c(seed, &number.to_le_bytes());
+    let crc = crc32c(crc, slice(block, 0, BLOCK_CHECKSUM_OFFSET)?);
+    let crc = crc32c(crc, &[0; 4]);
+    let after = BLOCK_CHECKSUM_OFFSET.saturating_add(4);
+    Ok(crc32c(crc, block.get(after..).unwrap_or(&[])))
 }
 
 /// The space after the inode's extra part: if it starts with the magic, a list of entries

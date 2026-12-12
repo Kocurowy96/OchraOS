@@ -7,8 +7,10 @@
 //! not know can still be read and written; one with an unknown `ro_compat` feature only
 //! read; one with an unknown `incompat` feature not even read.
 
+use alloc::vec::Vec;
+
 use crate::Error;
-use crate::bytes::{join, slice, u8_at, u16_at, u32_at};
+use crate::bytes::{halves, join, put_u8, put_u16, put_u32, slice, u8_at, u16_at, u32_at};
 use crate::checksum::crc32c;
 
 pub const OFFSET: u64 = 1024;
@@ -21,6 +23,14 @@ pub mod compat {
     pub const DIR_INDEX: u32 = 0x20;
     /// Backups of the superblock in at most two groups, named in `s_backup_bgs`.
     pub const SPARSE_SUPER2: u32 = 0x200;
+}
+
+/// `s_state`.
+pub mod state {
+    /// Unmounted cleanly: nothing was being changed.
+    pub const VALID: u16 = 0x1;
+    /// Errors were found; `e2fsck` should check it.
+    pub const ERROR: u16 = 0x2;
 }
 
 /// `incompat` features.
@@ -51,10 +61,50 @@ pub mod incompat {
 pub mod ro_compat {
     /// Backups of the superblock only in groups 0, 1 and powers of 3, 5 and 7.
     pub const SPARSE_SUPER: u32 = 0x1;
+    pub const LARGE_FILE: u32 = 0x2;
+    pub const BTREE_DIR: u32 = 0x4;
     pub const HUGE_FILE: u32 = 0x8;
     pub const GDT_CSUM: u32 = 0x10;
+    /// A directory may have more than 65 000 subdirectories (its link count is then 1).
+    pub const DIR_NLINK: u32 = 0x20;
+    pub const EXTRA_ISIZE: u32 = 0x40;
+    pub const QUOTA: u32 = 0x100;
     pub const BIGALLOC: u32 = 0x200;
     pub const METADATA_CSUM: u32 = 0x400;
+    /// Only to be mounted read-only.
+    pub const READONLY: u32 = 0x1000;
+    pub const PROJECT: u32 = 0x2000;
+    pub const VERITY: u32 = 0x8000;
+    /// The orphan file holds inodes to be freed (after a crash).
+    pub const ORPHAN_PRESENT: u32 = 0x1_0000;
+
+    /// What this driver writes.
+    pub const WRITABLE: u32 = SPARSE_SUPER
+        | LARGE_FILE
+        | BTREE_DIR
+        | HUGE_FILE
+        | GDT_CSUM
+        | DIR_NLINK
+        | EXTRA_ISIZE
+        | METADATA_CSUM;
+    /// What Linux knows (`EXT4_FEATURE_RO_COMPAT_SUPP`), with `readonly`: a filesystem with
+    /// one of these is still read; one with any other cannot be mounted for writing.
+    pub const KNOWN: u32 =
+        WRITABLE | QUOTA | BIGALLOC | READONLY | PROJECT | VERITY | ORPHAN_PRESENT;
+}
+
+/// Where fields the driver changes are (`struct ext4_super_block`).
+mod field {
+    pub const FREE_BLOCKS: usize = 12;
+    pub const FREE_INODES: usize = 16;
+    pub const MOUNT_TIME: usize = 44;
+    pub const WRITE_TIME: usize = 48;
+    pub const MOUNT_COUNT: usize = 52;
+    pub const STATE: usize = 58;
+    pub const FREE_BLOCKS_HIGH: usize = 344;
+    pub const WRITE_TIME_HIGH: usize = 0x274;
+    pub const MOUNT_TIME_HIGH: usize = 0x275;
+    pub const CHECKSUM: usize = 1020;
 }
 
 /// `s_flags`: which variant of the directory hashes is in use (`char` signed or not on the
@@ -97,6 +147,12 @@ pub struct Superblock {
     pub journal_inode: u32,
     /// With `sparse_super2`: the groups with a backup superblock.
     pub backup_groups: [u32; 2],
+    pub mount_count: u16,
+    /// Seconds since 1970 of the last mount and the last write.
+    pub mount_time: u64,
+    pub write_time: u64,
+    /// The bytes as read, so fields the driver does not know are written back unchanged.
+    pub(crate) raw: Vec<u8>,
 }
 
 impl Superblock {
@@ -249,7 +305,70 @@ impl Superblock {
             reserved_descriptor_blocks: u16_at(bytes, 206)?,
             journal_inode: u32_at(bytes, 224)?,
             backup_groups: [u32_at(bytes, 0x24c)?, u32_at(bytes, 0x250)?],
+            mount_count: u16_at(bytes, field::MOUNT_COUNT)?,
+            mount_time: join(
+                u32_at(bytes, field::MOUNT_TIME)?,
+                u32::from(u8_at(bytes, field::MOUNT_TIME_HIGH)?),
+            ),
+            write_time: join(
+                u32_at(bytes, field::WRITE_TIME)?,
+                u32::from(u8_at(bytes, field::WRITE_TIME_HIGH)?),
+            ),
+            raw: slice(bytes, 0, SIZE)?.to_vec(),
         })
+    }
+
+    /// The superblock's bytes with the fields the driver changes, and its checksum.
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut bytes = self.raw.clone();
+        let (blocks_low, blocks_high) = halves(self.free_blocks);
+        put_u32(&mut bytes, field::FREE_BLOCKS, blocks_low)?;
+        if self.has_incompat(incompat::BIT64) {
+            put_u32(&mut bytes, field::FREE_BLOCKS_HIGH, blocks_high)?;
+        }
+        put_u32(&mut bytes, field::FREE_INODES, self.free_inodes)?;
+        put_u16(&mut bytes, field::STATE, self.state)?;
+        put_u16(&mut bytes, field::MOUNT_COUNT, self.mount_count)?;
+        // Times: the low 32 bits, and the next 8 in a byte of their own.
+        let (low, high) = halves(self.mount_time);
+        put_u32(&mut bytes, field::MOUNT_TIME, low)?;
+        put_u8(&mut bytes, field::MOUNT_TIME_HIGH, (high & 0xff) as u8)?;
+        let (low, high) = halves(self.write_time);
+        put_u32(&mut bytes, field::WRITE_TIME, low)?;
+        put_u8(&mut bytes, field::WRITE_TIME_HIGH, (high & 0xff) as u8)?;
+        if self.metadata_csum() {
+            let checksum = crc32c(!0, slice(&bytes, 0, field::CHECKSUM)?);
+            put_u32(&mut bytes, field::CHECKSUM, checksum)?;
+        }
+        Ok(bytes)
+    }
+
+    /// Whether this driver may write the filesystem. A feature it can only read gives
+    /// [`Error::ReadOnly`] (the kernel answers `EROFS`, so `mount` tries read-only); one
+    /// Linux does not know either gives [`Error::Unsupported`], as Linux refuses it.
+    pub fn check_writable(&self) -> Result<(), Error> {
+        let incompat_writable = incompat::FILETYPE
+            | incompat::EXTENTS
+            | incompat::BIT64
+            | incompat::FLEX_BG
+            | incompat::CSUM_SEED;
+        if self.needs_recovery() {
+            return Err(Error::ReadOnly("the journal needs recovery"));
+        }
+        if self.incompat & !incompat_writable != 0 {
+            return Err(Error::ReadOnly(
+                "a feature this driver only reads (largedir)",
+            ));
+        }
+        if self.ro_compat & !ro_compat::KNOWN != 0 {
+            return Err(Error::Unsupported("an unknown read-only feature"));
+        }
+        if self.ro_compat & !ro_compat::WRITABLE != 0 {
+            return Err(Error::ReadOnly(
+                "a feature this driver only reads (quota, project, verity, orphans…)",
+            ));
+        }
+        Ok(())
     }
 
     pub fn has_incompat(&self, feature: u32) -> bool {

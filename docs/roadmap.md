@@ -133,6 +133,10 @@ Checklist:
   - [ ] P4b: writing, with every metadata checksum computed on every change; htree
         directories kept valid on writes; a test directory with thousands of files; host
         operation sequences and CI images checked by `e2fsck -fn` and `debugfs`
+    - [x] P4b1: writing in the `ochra-ext4` crate (ext2, ext3, ext4), random operation
+          sequences on the host checked by `e2fsck -fn`
+    - [ ] P4b2: the kernel (page writeback, writable mounts, open unlinked files), write
+          tests in QEMU, `e2fsck -fn` and `debugfs` on the images in CI
   - [ ] P4c: `root=` on NVMe and SATA, init from the ext4 root, stage 3 "Done when" test
 - [ ] P5: EROFS (read-only)
 

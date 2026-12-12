@@ -62,11 +62,26 @@ cargo xtask run      # boot in QEMU (UEFI via OVMF), 4 cores, serial in the term
 cargo xtask test     # boot in QEMU headless and check the serial log
 cargo xtask test onecpu --repeat 20  # only the named cases, each N times (flaky hunts)
 cargo xtask check-unsafe  # fail if `unsafe` appears in code outside frame/
-cargo xtask fuzz --time 600  # fuzz the ext4 parser (pinned nightly + cargo-fuzz 0.13.2)
+cargo xtask fuzz --time 600  # fuzz the ext4 crate, reading and writing (pinned nightly + cargo-fuzz 0.13.2)
 cargo test -p ochra-ext4  # host tests of the ext4 crate (images from mkfs, regressions)
 ```
 
 The owner's machine is Garuda Linux (Arch-based). OVMF lives in `/usr/share/edk2/x64/`.
+
+### Heavy commands (after the laptop froze on 2026-12-12)
+
+A `cargo test -p ochra-ext4` once used up all memory and swap; even the OOM killer hung and
+the machine needed a reboot. On the owner's machine:
+
+- Run heavy commands (`cargo xtask test`, `cargo test` of crates with disk images, fuzzing)
+  inside a memory limit, with no swap:
+  `systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 <command>` (raise the
+  limit only as far as the command needs).
+- `cargo fuzz` always runs with `-rss_limit_mb` and `-max_total_time` (`cargo xtask fuzz`
+  passes both).
+- Images and test files go under `build/`, never `/tmp` (a tmpfs, so files there are
+  memory).
+- Tests never read a large file whole: they read and compare it piece by piece.
 
 ## Hard rules
 

@@ -8,8 +8,8 @@
 //! `fs/ext4/fuzz/rust-toolchain.toml`). Any panic is a crash, saved as a file.
 //!
 //! This command makes the seeds (small filesystems from `mkfs.ext4`, so the fuzzer starts
-//! from valid images) and the base image of the `patches` target, then runs each target for
-//! a while. A crash becomes a regression test of the ordinary `cargo test` with
+//! from valid images) and the base image of the `patches` and `writes` targets, then runs
+//! each target for a while. A crash becomes a regression test of the ordinary `cargo test` with
 //! `--regression`.
 
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use crate::ext4::{check, debugfs, e2fsprogs};
 use crate::{Result, build_dir, root, step};
 
 /// The fuzz targets (`fs/ext4/fuzz/fuzz_targets/`).
-const TARGETS: &[&str] = &["image", "patches"];
+const TARGETS: &[&str] = &["image", "patches", "writes"];
 /// The `image` target's images are at most this large, seeds included.
 const MAX_LEN: u64 = 512 * 1024;
 const DEFAULT_SECONDS: u64 = 60;
@@ -398,7 +398,7 @@ mod tests {
     #[test]
     fn requests_are_parsed() {
         let all = Request::Run {
-            targets: strings(&["image", "patches"]),
+            targets: strings(&["image", "patches", "writes"]),
             seconds: DEFAULT_SECONDS,
         };
         assert_eq!(parse(&[]).unwrap(), all);

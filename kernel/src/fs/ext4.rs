@@ -20,7 +20,10 @@ use ochra_frame::mm::frames::Frame;
 use ochra_frame::sync::IrqMutex;
 
 use crate::block::Node;
-use crate::errno::{EBADMSG, EINVAL, EIO, ENOENT, EROFS, ESTALE, EUCLEAN, Errno};
+use crate::errno::{
+    EBADMSG, EEXIST, EFBIG, EINVAL, EIO, EISDIR, EMLINK, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR,
+    ENOTEMPTY, EROFS, ESTALE, EUCLEAN, Errno,
+};
 use crate::file;
 use crate::vfs::{
     DirectoryEntry, Inode, InodeRef, Metadata, NewNode, PageCache, SuperBlock, Timestamp, mode,
@@ -174,6 +177,17 @@ fn errno(name: &str, problem: Error) -> Errno {
         }
         Error::Stale(_) => ESTALE,
         Error::Io => EIO,
+        Error::ReadOnly(_) => EROFS,
+        Error::NoSpace => ENOSPC,
+        Error::Exists => EEXIST,
+        Error::NotFound => ENOENT,
+        Error::NotEmpty => ENOTEMPTY,
+        Error::TooManyLinks => EMLINK,
+        Error::FileTooLarge => EFBIG,
+        Error::BadName => EINVAL,
+        Error::NameTooLong => ENAMETOOLONG,
+        Error::IsDirectory => EISDIR,
+        Error::NotDirectory => ENOTDIR,
     }
 }
 

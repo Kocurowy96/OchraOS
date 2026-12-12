@@ -39,7 +39,7 @@ commands:
   check-unsafe       fail if `unsafe` appears in code outside frame/, and check the
                      no-panic rules of the crates in fs/
   fuzz [target…] [--time SECONDS]
-                     fuzz the ext4 parser (targets: image, patches; 60 s each by
+                     fuzz the ext4 crate (targets: image, patches, writes; 60 s each by
                      default) with the nightly pinned in fs/ext4/fuzz/
   fuzz --regression <target> <crash file>
                      keep a crash the fuzzer found as a regression test

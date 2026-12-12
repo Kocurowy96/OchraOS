@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! A mounted filesystem: the checked superblock, and reading inodes, files, symlinks and
-//! the numbers `statfs` reports.
+//! A mounted filesystem: the checked superblock and group descriptors, reading inodes,
+//! files, symlinks and the numbers `statfs` reports, and the plumbing of writing: turning
+//! writes on and off and writing the superblock, descriptors and inodes back.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::group::{Group, descriptor_blocks};
-use crate::inode::{FileType, Inode};
+use crate::inode::{FileType, Inode, Time};
 use crate::map::Run;
-use crate::superblock::{self, Superblock, compat, incompat};
+use crate::superblock::{self, Superblock, compat, incompat, state};
 use crate::{Device, Error};
 
 /// The root directory's inode.
@@ -39,7 +40,22 @@ pub struct Statfs {
 pub struct Filesystem<D> {
     pub(crate) device: D,
     pub(crate) superblock: Superblock,
-    statfs: Statfs,
+    /// Every group descriptor, checked at open and kept up to date by every change (as
+    /// Linux keeps them in memory).
+    pub(crate) groups: Vec<Group>,
+    /// Blocks `statfs` leaves out (metadata and journal), and those kept back from users.
+    overhead: u64,
+    kept: u64,
+    /// Whether [`enable_writes`](Self::enable_writes) succeeded; nothing is written before.
+    writable: bool,
+    /// `s_state` as it was at the start of writing, restored by a clean finish.
+    state_at_start: u16,
+    /// Every block of fixed metadata (superblocks, descriptors, bitmaps, inode tables), as
+    /// sorted (start, count) runs: allocation never hands one out, whatever a bitmap says.
+    /// Made at the first allocation.
+    pub(crate) fixed_metadata: Option<Vec<(u64, u64)>>,
+    /// The last generation number handed out (see `ops.rs`).
+    pub(crate) generation: u32,
 }
 
 impl<D: Device> Filesystem<D> {
@@ -53,18 +69,95 @@ impl<D: Device> Filesystem<D> {
         let mut bytes = vec![0; superblock::SIZE];
         device.read(superblock::OFFSET, &mut bytes)?;
         let superblock = Superblock::parse(&bytes, device.size())?;
+        let state_at_start = superblock.state;
         let mut filesystem = Self {
             device,
             superblock,
-            statfs: Statfs::default(),
+            groups: Vec::new(),
+            overhead: 0,
+            kept: 0,
+            writable: false,
+            state_at_start,
+            fixed_metadata: None,
+            generation: 0,
         };
-        let (free_blocks, free_inodes) = filesystem.check_groups()?;
+        // A different start on every filesystem and every write.
+        filesystem.generation = crate::crc32c(!0, &filesystem.superblock.uuid)
+            ^ (filesystem.superblock.write_time as u32);
+        filesystem.groups = filesystem.read_groups()?;
         let root = filesystem.read_inode(ROOT)?;
         if !root.is_directory() || root.sectors == 0 || root.size == 0 {
             return Err(Error::corrupted("the root is not a directory").in_inode(ROOT));
         }
-        filesystem.statfs = filesystem.compute_statfs(free_blocks, free_inodes)?;
+        (filesystem.overhead, filesystem.kept) = filesystem.compute_overhead()?;
+        // The free counts are the groups', as Linux sums them at mount; the superblock's
+        // may be behind after a crash.
+        let (free_blocks, free_inodes) =
+            filesystem.groups.iter().fold((0u64, 0u32), |sum, group| {
+                (
+                    sum.0.saturating_add(u64::from(group.free_blocks)),
+                    sum.1.saturating_add(group.free_inodes),
+                )
+            });
+        filesystem.superblock.free_blocks = free_blocks.min(filesystem.superblock.blocks_count);
+        filesystem.superblock.free_inodes = free_inodes.min(filesystem.superblock.inodes_count);
         Ok(filesystem)
+    }
+
+    /// Starts writing: checks that the driver can write every feature the filesystem has,
+    /// marks it "not clean" (there is no journal to replay, so until a clean
+    /// [`finish_writes`](Self::finish_writes) `e2fsck` must check it, as Linux does without
+    /// a journal), counts the mount and records its time.
+    pub fn enable_writes(&mut self, now: Time) -> Result<(), Error> {
+        self.superblock.check_writable()?;
+        if self.writable {
+            return Ok(());
+        }
+        self.state_at_start = self.superblock.state;
+        self.superblock.state &= !state::VALID;
+        self.superblock.mount_count = self.superblock.mount_count.saturating_add(1);
+        self.superblock.mount_time = seconds(now);
+        self.writable = true;
+        self.write_superblock(now)
+    }
+
+    /// Whether writes are on.
+    pub fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    /// Writes the superblock with the current free counts (Linux writes them when it
+    /// commits, not with every change).
+    pub fn sync(&mut self, now: Time) -> Result<(), Error> {
+        if !self.writable {
+            return Ok(());
+        }
+        self.write_superblock(now)
+    }
+
+    /// Ends writing: the filesystem is clean again if it was when writing started (a
+    /// clean unmount), and nothing more is written.
+    pub fn finish_writes(&mut self, now: Time) -> Result<(), Error> {
+        if !self.writable {
+            return Ok(());
+        }
+        self.superblock.state = self.state_at_start;
+        self.write_superblock(now)?;
+        self.writable = false;
+        Ok(())
+    }
+
+    /// Records that the filesystem has errors, so `e2fsck` checks it (Linux's
+    /// `ext4_handle_error`), and stops writing anything else.
+    pub fn mark_error(&mut self, now: Time) -> Result<(), Error> {
+        if !self.writable {
+            return Ok(());
+        }
+        self.superblock.state |= state::ERROR;
+        self.state_at_start |= state::ERROR;
+        self.write_superblock(now)?;
+        self.writable = false;
+        Ok(())
     }
 
     pub fn superblock(&self) -> &Superblock {
@@ -75,8 +168,30 @@ impl<D: Device> Filesystem<D> {
         &self.device
     }
 
+    /// What `statfs` reports now.
     pub fn statfs(&self) -> Statfs {
-        self.statfs
+        let sb = &self.superblock;
+        let uuid_half = |offset: usize| {
+            let mut bytes = [0; 8];
+            bytes.copy_from_slice(
+                sb.uuid
+                    .get(offset..offset.saturating_add(8))
+                    .unwrap_or(&[0; 8]),
+            );
+            u64::from_le_bytes(bytes)
+        };
+        let fsid = uuid_half(0) ^ uuid_half(8);
+        Statfs {
+            filesystem_type: MAGIC,
+            block_size: sb.block_size,
+            blocks: sb.blocks_count.saturating_sub(self.overhead),
+            free_blocks: sb.free_blocks,
+            available_blocks: sb.free_blocks.saturating_sub(self.kept),
+            files: u64::from(sb.inodes_count),
+            free_files: u64::from(sb.free_inodes),
+            name_length: MAX_NAME,
+            fsid: [(fsid & 0xffff_ffff) as u32, (fsid >> 32) as u32],
+        }
     }
 
     /// The root directory.
@@ -118,7 +233,7 @@ impl<D: Device> Filesystem<D> {
             };
             let (start, blocks) = match run {
                 Run::Data { start, length } => (Some(start), length),
-                Run::Zeros { length } => (None, length),
+                Run::Zeros { length } | Run::Unwritten { length, .. } => (None, length),
             };
             let run_bytes = u64::from(blocks)
                 .saturating_mul(block_bytes)
@@ -154,7 +269,7 @@ impl<D: Device> Filesystem<D> {
         let mut block = vec![0; self.block_len()];
         match self.map(inode, 0)? {
             Run::Data { start, .. } => self.read_block(start, &mut block)?,
-            Run::Zeros { .. } => {
+            Run::Zeros { .. } | Run::Unwritten { .. } => {
                 return Err(Error::corrupted("symlink without a block").in_inode(inode.number));
             }
         }
@@ -169,25 +284,45 @@ impl<D: Device> Filesystem<D> {
         Ok(target.get(..end).unwrap_or(&[]).to_vec())
     }
 
+    /// Inode `number` for a change: like [`read_inode`](Self::read_inode), but it may have
+    /// no links left (a file still open after its last name went).
+    pub fn read_inode_for_change(&self, number: u32) -> Result<Inode, Error> {
+        if number != ROOT && number < self.superblock.first_inode {
+            return Err(Error::corrupted("reserved inode number").in_inode(number));
+        }
+        let offset = self.inode_offset(number)?;
+        let mut bytes = vec![0; usize::try_from(self.superblock.inode_size).unwrap_or(0)];
+        self.read_bytes(offset, &mut bytes)?;
+        let inode = Inode::parse_unlinked(&bytes, number, &self.superblock)?;
+        self.check_inode(&inode)
+            .map_err(|error| error.in_inode(number))?;
+        Ok(inode)
+    }
+
     /// Any inode, including the filesystem's own (`EXT4_IGET_SPECIAL`).
     fn read_any_inode(&self, number: u32) -> Result<Inode, Error> {
-        if number == 0 || number > self.superblock.inodes_count {
-            return Err(Error::corrupted("inode number out of range").in_inode(number));
-        }
-        let index = number.saturating_sub(1);
-        // The superblock checks that there is at least one inode per group.
-        let per_group = self.superblock.inodes_per_group;
-        let group = self.group(index.checked_div(per_group).unwrap_or(0))?;
-        let within = index.checked_rem(per_group).unwrap_or(0);
-        let offset = group
-            .inode_table
-            .saturating_mul(self.superblock.block_bytes())
-            .saturating_add(
-                u64::from(within).saturating_mul(u64::from(self.superblock.inode_size)),
-            );
+        let offset = self.inode_offset(number)?;
         let mut bytes = vec![0; usize::try_from(self.superblock.inode_size).unwrap_or(0)];
         self.read_bytes(offset, &mut bytes)?;
         Inode::parse(&bytes, number, &self.superblock)
+    }
+
+    /// Whether inode `number`'s bytes in the table are those of a free inode (no links), as
+    /// they must be before the number is handed out again.
+    pub(crate) fn inode_is_free(&self, number: u32) -> Result<bool, Error> {
+        // An inode table that was zeroed and never used since: free (e2fsprogs, too,
+        // takes an inode of zeros as valid, whatever its checksum).
+        let offset = self.inode_offset(number)?;
+        let mut bytes = vec![0; usize::try_from(self.superblock.inode_size).unwrap_or(0)];
+        self.read_bytes(offset, &mut bytes)?;
+        if bytes.iter().all(|byte| *byte == 0) {
+            return Ok(true);
+        }
+        match Inode::parse(&bytes, number, &self.superblock) {
+            Ok(_) => Ok(false),
+            Err(Error::Stale(_)) => Ok(true),
+            Err(other) => Err(other),
+        }
     }
 
     /// What `ext4_iget` checks beyond the inode itself: the xattr block inside the
@@ -240,41 +375,44 @@ impl<D: Device> Filesystem<D> {
         inode.file_type == FileType::Symlink && inode.sectors.checked_sub(xattr_sectors) == Some(0)
     }
 
-    /// Group descriptor `number`, checked.
-    pub(crate) fn group(&self, number: u32) -> Result<Group, Error> {
-        if number >= self.superblock.groups {
-            return Err(Error::corrupted("group number out of range"));
-        }
-        let size = self.superblock.descriptor_size;
-        let offset = self
-            .descriptors_start()
-            .saturating_add(u64::from(number).saturating_mul(u64::from(size)));
-        let mut bytes = vec![0; usize::try_from(size).unwrap_or(0)];
-        self.read_bytes(offset, &mut bytes)?;
-        Group::parse(&bytes, number, &self.superblock)
+    /// Group descriptor `number`.
+    pub(crate) fn group(&self, number: u32) -> Result<&Group, Error> {
+        usize::try_from(number)
+            .ok()
+            .and_then(|index| self.groups.get(index))
+            .ok_or(Error::corrupted("group number out of range"))
     }
 
-    /// Checks every group descriptor; returns the free blocks and inodes they count.
-    fn check_groups(&self) -> Result<(u64, u64), Error> {
+    /// Reads and checks every group descriptor.
+    fn read_groups(&self) -> Result<Vec<Group>, Error> {
         let end = u64::from(self.superblock.first_data_block)
             .saturating_add(1)
             .saturating_add(descriptor_blocks(&self.superblock));
         if end > self.superblock.blocks_count {
             return Err(Error::corrupted("group descriptors past the end"));
         }
-        let (mut free_blocks, mut free_inodes) = (0u64, 0u64);
-        for number in 0..self.superblock.groups {
-            let group = self.group(number)?;
-            free_blocks = free_blocks.saturating_add(u64::from(group.free_blocks));
-            free_inodes = free_inodes.saturating_add(u64::from(group.free_inodes));
+        // Their bytes, all at once: they are consecutive. The superblock check bounds the
+        // count by the device size.
+        let size = usize::try_from(self.superblock.descriptor_size).unwrap_or(0);
+        let all = usize::try_from(self.superblock.groups)
+            .ok()
+            .and_then(|groups| groups.checked_mul(size))
+            .ok_or(Error::corrupted("too many groups"))?;
+        let mut bytes = vec![0; all];
+        self.read_bytes(self.descriptors_start(), &mut bytes)?;
+        let mut groups = Vec::new();
+        for (number, descriptor) in (0..self.superblock.groups).zip(bytes.chunks_exact(size.max(1)))
+        {
+            groups.push(Group::parse(descriptor, number, &self.superblock)?);
         }
-        Ok((free_blocks, free_inodes))
+        Ok(groups)
     }
 
-    /// Linux's `ext4_statfs`, with the overhead from `ext4_calculate_overhead`: the blocks
-    /// before the first group, in each group its superblock backup, descriptors, reserved
-    /// descriptor blocks, bitmaps and inode table, and the journal.
-    fn compute_statfs(&self, free_blocks: u64, free_inodes: u64) -> Result<Statfs, Error> {
+    /// Linux's `ext4_statfs` overhead (`ext4_calculate_overhead`): the blocks before the
+    /// first group, in each group its superblock backup, descriptors, reserved descriptor
+    /// blocks, bitmaps and inode table, and the journal. Also the blocks kept back from
+    /// users. Returns (overhead, kept).
+    fn compute_overhead(&self) -> Result<(u64, u64), Error> {
         let sb = &self.superblock;
         let descriptors = descriptor_blocks(sb);
         let mut overhead = u64::from(sb.first_data_block);
@@ -305,28 +443,99 @@ impl<D: Device> Filesystem<D> {
         } else {
             0
         };
-        let kept = sb.reserved_blocks.saturating_add(reserved);
-        let uuid_half = |offset: usize| {
-            let mut bytes = [0; 8];
-            bytes.copy_from_slice(
-                sb.uuid
-                    .get(offset..offset.saturating_add(8))
-                    .unwrap_or(&[0; 8]),
-            );
-            u64::from_le_bytes(bytes)
-        };
-        let fsid = uuid_half(0) ^ uuid_half(8);
-        Ok(Statfs {
-            filesystem_type: MAGIC,
-            block_size: sb.block_size,
-            blocks: sb.blocks_count.saturating_sub(overhead),
-            free_blocks,
-            available_blocks: free_blocks.saturating_sub(kept),
-            files: u64::from(sb.inodes_count),
-            free_files: free_inodes,
-            name_length: MAX_NAME,
-            fsid: [(fsid & 0xffff_ffff) as u32, (fsid >> 32) as u32],
-        })
+        Ok((overhead, sb.reserved_blocks.saturating_add(reserved)))
+    }
+
+    /// The blocks Linux keeps for metadata with extents (`s_resv_clusters`: 2%, at most
+    /// 4096): data allocations leave them.
+    pub(crate) fn metadata_reserve(&self) -> u64 {
+        if self.superblock.has_incompat(incompat::EXTENTS) {
+            (self.superblock.blocks_count / 50).min(4096)
+        } else {
+            0
+        }
+    }
+
+    /// Writes the superblock (with `now` as the time of the last write).
+    fn write_superblock(&mut self, now: Time) -> Result<(), Error> {
+        self.check_writing()?;
+        self.superblock.write_time = seconds(now);
+        let bytes = self.superblock.encode()?;
+        self.superblock.raw.clone_from(&bytes);
+        self.device.write(superblock::OFFSET, &bytes)
+    }
+
+    /// Writes group descriptor `number` (with its checksum) to the primary table. Linux,
+    /// too, leaves the backups as they were made.
+    pub(crate) fn write_group(&mut self, number: u32) -> Result<(), Error> {
+        let bytes = self.group(number)?.encode(number, &self.superblock)?;
+        let offset = self.descriptors_start().saturating_add(
+            u64::from(number).saturating_mul(u64::from(self.superblock.descriptor_size)),
+        );
+        self.write_bytes(offset, &bytes)
+    }
+
+    /// Writes `inode` (with its checksum) to the inode table.
+    pub fn write_inode(&mut self, inode: &Inode) -> Result<(), Error> {
+        let bytes = inode.encode(&self.superblock)?;
+        let offset = self.inode_offset(inode.number)?;
+        self.write_bytes(offset, &bytes)
+    }
+
+    /// Where inode `number` is in the inode table.
+    fn inode_offset(&self, number: u32) -> Result<u64, Error> {
+        if number == 0 || number > self.superblock.inodes_count {
+            return Err(Error::corrupted("inode number out of range").in_inode(number));
+        }
+        let index = number.saturating_sub(1);
+        // The superblock checks that there is at least one inode per group.
+        let per_group = self.superblock.inodes_per_group;
+        let group = self.group(index.checked_div(per_group).unwrap_or(0))?;
+        let within = index.checked_rem(per_group).unwrap_or(0);
+        Ok(group
+            .inode_table
+            .saturating_mul(self.superblock.block_bytes())
+            .saturating_add(
+                u64::from(within).saturating_mul(u64::from(self.superblock.inode_size)),
+            ))
+    }
+
+    /// Writes filesystem block `block` (one block of `data`).
+    pub(crate) fn write_block(&mut self, block: u64, data: &[u8]) -> Result<(), Error> {
+        let offset = block.saturating_mul(self.superblock.block_bytes());
+        self.write_bytes(offset, data)
+            .map_err(|error| error.in_block(block))
+    }
+
+    /// Writes bytes of the filesystem; they must be inside its blocks, past the superblock's
+    /// block (which only [`write_superblock`](Self::write_superblock) writes).
+    pub(crate) fn write_bytes(&mut self, offset: u64, data: &[u8]) -> Result<(), Error> {
+        self.check_writing()?;
+        let end = offset.checked_add(data.len() as u64);
+        let size = self
+            .superblock
+            .blocks_count
+            .saturating_mul(self.superblock.block_bytes());
+        let first = u64::from(self.superblock.first_data_block)
+            .saturating_add(1)
+            .saturating_mul(self.superblock.block_bytes());
+        if offset < first || !end.is_some_and(|end| end <= size) {
+            return Err(Error::corrupted("write outside the filesystem's blocks"));
+        }
+        self.device.write(offset, data)
+    }
+
+    fn check_writing(&self) -> Result<(), Error> {
+        if self.writable {
+            Ok(())
+        } else {
+            Err(Error::ReadOnly("writes are not enabled"))
+        }
+    }
+
+    /// Whether `inode` is a fast symlink: its target in `i_block`.
+    pub(crate) fn symlink_is_fast(&self, inode: &Inode) -> bool {
+        self.is_fast_symlink(inode)
     }
 
     /// The descriptors start in the block after the superblock's.
@@ -359,4 +568,9 @@ impl<D: Device> Filesystem<D> {
         }
         self.device.read(offset, buffer)
     }
+}
+
+/// A time as the superblock's unsigned seconds (times before 1970 become 0).
+fn seconds(time: Time) -> u64 {
+    u64::try_from(time.seconds).unwrap_or(0)
 }

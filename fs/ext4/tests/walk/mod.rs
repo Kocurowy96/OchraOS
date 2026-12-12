@@ -8,8 +8,12 @@
 //! The walk is bounded, so a valid but huge structure (a directory whose entries all point
 //! back at it) ends quickly instead of looking like a hang.
 //!
-//! Also the two formats around it: patches applied to a base image (the `patches` target),
-//! and the text form of a crash kept as a regression test.
+//! [`exercise_writes`] then changes the image (the `writes` target): files written,
+//! reserved, truncated, created, linked, renamed and removed, wherever the image allows,
+//! and the result read again.
+//!
+//! Also the two formats around it: patches applied to a base image (the `patches` and
+//! `writes` targets), and the text form of a crash kept as a regression test.
 
 #![allow(
     dead_code,
@@ -20,7 +24,9 @@
     clippy::panic
 )]
 
-use ochra_ext4::{FileType, Filesystem, Inode};
+use std::cell::RefCell;
+
+use ochra_ext4::{Context, FileType, Filesystem, Inode, NewInode, Time};
 
 /// Directory entries visited in all.
 const MAX_ENTRIES: usize = 20_000;
@@ -122,6 +128,185 @@ fn read_file(filesystem: &Filesystem<&[u8]>, inode: &Inode, budget: &mut Budget)
     for part in 1..=16 {
         let offset = inode.size / 16 * part;
         let _ = filesystem.read(inode, offset.saturating_sub(1), &mut buffer[..1]);
+    }
+}
+
+/// Inodes the change phase picks up: directories and files to change.
+const CHANGED_DIRECTORIES: usize = 6;
+const CHANGED_FILES: usize = 6;
+
+/// Mounts `image` for writing, changes it in every way the crate can, then goes through the
+/// result as [`exercise`] does. A refused change is fine (the image is random); a panic is
+/// a bug, and so is a free count larger than the filesystem.
+pub fn exercise_writes(image: &[u8]) {
+    let device = RefCell::new(image.to_vec());
+    let Ok(mut filesystem) = Filesystem::open(&device) else {
+        return;
+    };
+    let context = Context {
+        now: Time {
+            seconds: 1_700_000_000,
+            nanoseconds: 0,
+        },
+        privileged: false,
+    };
+    if filesystem.enable_writes(context.now).is_err() {
+        return;
+    }
+    let Ok(root) = filesystem.root() else {
+        return;
+    };
+    let mut directories = vec![root.number];
+    let mut files = Vec::new();
+    collect(&filesystem, &root, &mut directories, &mut files);
+
+    for (index, file) in files.iter().copied().enumerate() {
+        let block = u64::from(filesystem.superblock().block_size);
+        let data = vec![index as u8 ^ 0x5a; 5000];
+        let _ = filesystem.write(file, 0, &data, context);
+        let size = filesystem
+            .read_inode_for_change(file)
+            .map_or(0, |inode| inode.size);
+        let _ = filesystem.write(file, size + 3 * block + 7, &data[..100], context);
+        let _ = filesystem.reserve(file, size / 2, 4 * block, context);
+        let _ = filesystem.write_data(file, size / 2 + 10, &data[..3000], context);
+        let _ = filesystem.truncate(file, size / 3, context);
+    }
+    for (index, directory) in directories.iter().copied().enumerate() {
+        let name = |what: &str| format!("{what}-{index}").into_bytes();
+        let new = |file_type| NewInode {
+            file_type,
+            permissions: 0o644,
+            uid: 0,
+            gid: 0,
+            device: 0x0103,
+        };
+        let _ = filesystem.create(
+            directory,
+            &name("file"),
+            new(FileType::Regular),
+            b"",
+            context,
+        );
+        let _ = filesystem.create(
+            directory,
+            &name("dir"),
+            new(FileType::Directory),
+            b"",
+            context,
+        );
+        let _ = filesystem.create(
+            directory,
+            &name("fast"),
+            new(FileType::Symlink),
+            b"target",
+            context,
+        );
+        let _ = filesystem.create(
+            directory,
+            &name("slow"),
+            new(FileType::Symlink),
+            &[b'x'; 300],
+            context,
+        );
+        let _ = filesystem.create(
+            directory,
+            &name("node"),
+            new(FileType::CharacterDevice),
+            b"",
+            context,
+        );
+        if let Some(file) = files.get(index) {
+            let _ = filesystem.link(*file, directory, &name("link"), context);
+        }
+        let _ = filesystem.rename(
+            directory,
+            &name("file"),
+            root.number,
+            &name("moved"),
+            context,
+        );
+        let _ = filesystem.rename(directory, &name("dir"), root.number, &name("fast"), context);
+        if let Some(other) = directories.get(index + 1) {
+            let _ = filesystem.rename(directory, &name("dir"), *other, b"into", context);
+            let _ = filesystem.rename(root.number, &name("moved"), *other, &name("slow"), context);
+        }
+        for victim in ["slow", "node", "link"] {
+            if let Ok(removed) = filesystem.unlink(directory, &name(victim), context) {
+                let _ = filesystem.release(removed.inode.number, context);
+            }
+        }
+        if let Ok(removed) = filesystem.rmdir(directory, &name("dir"), context) {
+            let _ = filesystem.release(removed.inode.number, context);
+        }
+    }
+    // Names the image had: removed, files released.
+    let mut entries = Vec::new();
+    let _ = filesystem.read_dir(&root, 0, |entry| {
+        if entries.len() < 8 && entry.name != b"." && entry.name != b".." {
+            entries.push((entry.name.to_vec(), entry.file_type));
+        }
+        true
+    });
+    for (name, kind) in entries {
+        let removed = if kind == Some(FileType::Directory) {
+            filesystem.rmdir(root.number, &name, context)
+        } else {
+            filesystem.unlink(root.number, &name, context)
+        };
+        if let Ok(removed) = removed {
+            let _ = filesystem.release(removed.inode.number, context);
+        }
+    }
+
+    let statfs = filesystem.statfs();
+    let superblock = filesystem.superblock();
+    assert!(statfs.free_blocks <= superblock.blocks_count);
+    assert!(statfs.free_files <= u64::from(superblock.inodes_count));
+    let _ = filesystem.finish_writes(context.now);
+    drop(filesystem);
+    exercise(&device.into_inner());
+}
+
+/// Up to a few directories and regular files below `directory`, breadth first.
+fn collect(
+    filesystem: &Filesystem<&RefCell<Vec<u8>>>,
+    directory: &Inode,
+    directories: &mut Vec<u32>,
+    files: &mut Vec<u32>,
+) {
+    let mut queue = vec![directory.clone()];
+    let mut visited = 0;
+    while let Some(current) = queue.pop() {
+        visited += 1;
+        if visited > 64 {
+            return;
+        }
+        let mut entries = Vec::new();
+        let _ = filesystem.read_dir(&current, 0, |entry| {
+            if entry.name != b"." && entry.name != b".." {
+                entries.push(entry.inode);
+            }
+            entries.len() < 256
+        });
+        for number in entries {
+            let Ok(inode) = filesystem.read_inode(number) else {
+                continue;
+            };
+            match inode.file_type {
+                FileType::Directory
+                    if directories.len() < CHANGED_DIRECTORIES
+                        && !directories.contains(&number) =>
+                {
+                    directories.push(number);
+                    queue.push(inode);
+                }
+                FileType::Regular if files.len() < CHANGED_FILES && !files.contains(&number) => {
+                    files.push(number)
+                }
+                _ => {}
+            }
+        }
     }
 }
 
