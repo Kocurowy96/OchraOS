@@ -28,6 +28,8 @@ sudo pacman -S --needed qemu-system-x86 edk2-ovmf gcc make nasm mtools curl util
 
 - `cargo fmt` and `cargo clippy -- -D warnings` must be clean.
 - Small pull requests, each with a test.
+- A change someone using OchraOS would notice gets a line in `CHANGELOG.md` under
+  **Unreleased**, in plain words; security fixes go under **Security**.
 - Every `unsafe` block has a `// SAFETY:` comment.
 - SPDX licence header at the top of every source file.
 

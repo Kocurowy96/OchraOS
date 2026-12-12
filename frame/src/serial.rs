@@ -69,7 +69,7 @@ impl SerialPort {
     /// Configures the port for 115200 baud, 8 data bits, no parity, 1 stop bit ("8N1"),
     /// and checks that a UART is really there.
     pub fn init(&mut self) -> Result<(), NoSerialPort> {
-        self.write_reg(INTERRUPT_ENABLE, 0x00); // we poll; no interrupts
+        self.write_reg(INTERRUPT_ENABLE, 0x00); // no interrupts until the kernel asks
         // Baud rate = 115200 / divisor. Setting DLAB exposes the two divisor registers.
         self.write_reg(LINE_CONTROL, 0x80); // DLAB = 1
         self.write_reg(DATA, 1); // divisor low byte: 1 -> 115200 baud
@@ -112,8 +112,15 @@ impl SerialPort {
         }
     }
 
-    /// A byte that has arrived, if any (never waits). Without interrupts from the UART the
-    /// kernel polls this (decisions.md); its receive buffer holds 16 bytes.
+    /// Makes the UART interrupt when bytes have arrived: when its receive FIFO reaches the
+    /// threshold (14 bytes), or when fewer bytes have waited for four characters' time. The
+    /// interrupt reaches the CPU through the I/O APIC (OUT2, set in `init`, connects the
+    /// UART's interrupt line on PCs).
+    pub fn enable_receive_interrupt(&mut self) {
+        self.write_reg(INTERRUPT_ENABLE, 0x01);
+    }
+
+    /// A byte that has arrived, if any (never waits). Its receive buffer holds 16 bytes.
     pub fn receive(&mut self) -> Option<u8> {
         /// Line status bit 0: a received byte is waiting in the data register.
         const DATA_READY: u8 = 1;

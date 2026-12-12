@@ -40,12 +40,86 @@ start=34816, size=16384, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, uuid=4F43485
 start=51200, size=77824, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, uuid=4F434852-4100-4000-8000-000000000003, name=\"ochra-root\"
 ";
 
-/// The two test disks.
+/// Partition 2, "ochra-scratch": the kernel's write test writes [`written`] here.
+const SCRATCH_START: u64 = 34816;
+
+/// The blocks of the scratch partition the kernel's write test writes, as (first block,
+/// blocks); `kernel/src/selftest/storage.rs` has the same list.
+const WRITES: [(u64, u64); 6] = [(0, 1), (8, 2), (20, 1), (100, 16), (1000, 1200), (16383, 1)];
+
+/// The test disks.
 pub struct Disks {
-    /// The disk as `sfdisk` wrote it.
-    pub good: PathBuf,
-    /// The same disk with a damaged primary GPT header, so the kernel must use the backup.
+    /// The disk as `sfdisk` wrote it, never given to QEMU.
+    template: PathBuf,
+    /// A fresh, writable copy of the template for each boot ([`Disks::refresh`]).
+    pub boot: PathBuf,
+    /// The disk with a damaged primary GPT header, so the kernel must use the backup.
+    /// Always read-only (see `qemu.rs`).
     pub damaged: PathBuf,
+}
+
+impl Disks {
+    /// Replaces the boot disk with a fresh copy of the template, so boots do not depend on
+    /// each other.
+    pub fn refresh(&self) -> Result<()> {
+        std::fs::copy(&self.template, &self.boot)?;
+        Ok(())
+    }
+
+    /// Checks, after a boot whose write test ran, that the boot disk differs from the
+    /// template in exactly the blocks the kernel wrote, and that those hold [`written`]: an
+    /// independent check of what reached the disk, from the host.
+    pub fn check_writes(&self) -> std::result::Result<(), String> {
+        let mut expected = std::fs::read(&self.template).map_err(|error| error.to_string())?;
+        for (lba, blocks) in WRITES {
+            let start = (SCRATCH_START + lba) * SECTOR;
+            for offset in (start..start + blocks * SECTOR).step_by(8) {
+                let at = offset as usize;
+                expected[at..at + 8].copy_from_slice(&written(offset).to_le_bytes());
+            }
+        }
+        let actual = std::fs::read(&self.boot).map_err(|error| error.to_string())?;
+        if actual.len() != expected.len() {
+            return Err(format!(
+                "the disk is {} bytes, not {}",
+                actual.len(),
+                expected.len()
+            ));
+        }
+        match actual.iter().zip(&expected).position(|(a, b)| a != b) {
+            None => Ok(()),
+            Some(offset) => Err(format!(
+                "byte {offset} (block {}) of the disk is {:#04x}, expected {:#04x}",
+                offset as u64 / SECTOR,
+                actual[offset],
+                expected[offset]
+            )),
+        }
+    }
+
+    /// The SHA-256 of the pattern partition in the template, as hex, from the host's
+    /// `sha256sum` (coreutils): what the kernel must give when the partition is read whole
+    /// through `/dev` (`userspace/init.sh`).
+    pub fn pattern_sha256(&self) -> Result<String> {
+        let image = std::fs::read(&self.template)?;
+        let start = (PATTERN_START * SECTOR) as usize;
+        let partition = &image[start..start + (PATTERN_SECTORS * SECTOR) as usize];
+        let mut sha256sum = Command::new("sha256sum")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        sha256sum
+            .stdin
+            .take()
+            .ok_or("sha256sum has no input")?
+            .write_all(partition)?;
+        let output = sha256sum.wait_with_output()?;
+        let text = String::from_utf8(output.stdout)?;
+        match text.split_whitespace().next() {
+            Some(sum) if output.status.success() && sum.len() == 64 => Ok(sum.to_string()),
+            _ => Err(format!("sha256sum gave {text:?}").into()),
+        }
+    }
 }
 
 /// The 64-bit word at byte `offset` (a multiple of 8) of the pattern partition, stored
@@ -55,14 +129,20 @@ pub fn pattern(offset: u64) -> u64 {
     (offset ^ 0x4f43_4852_4100_0000).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
-/// Builds both disks in `dir`.
+/// What the kernel's write test puts at byte `offset` (a multiple of 8) of the scratch
+/// partition: unlike [`pattern`], so a write that lands in the wrong partition is noticed.
+pub fn written(offset: u64) -> u64 {
+    pattern(offset) ^ 0x5343_5241_5443_4821
+}
+
+/// Builds the disks in `dir`.
 pub fn build(dir: &Path) -> Result<Disks> {
     step("creating the test disks");
-    let good = dir.join("disk.img");
-    create(&good)?;
+    let template = dir.join("disk.img");
+    create(&template)?;
 
     let damaged = dir.join("disk-damaged-gpt.img");
-    std::fs::copy(&good, &damaged)?;
+    std::fs::copy(&template, &damaged)?;
     // Flip one byte of the disk GUID in the primary header (LBA 1, offset 56): its CRC32 no
     // longer matches. The backup header at the last LBA is untouched.
     let mut file = OpenOptions::new().read(true).write(true).open(&damaged)?;
@@ -72,7 +152,14 @@ pub fn build(dir: &Path) -> Result<Disks> {
     file.read_exact(&mut byte)?;
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(&[byte[0] ^ 0xff])?;
-    Ok(Disks { good, damaged })
+
+    let disks = Disks {
+        template,
+        boot: dir.join("disk-boot.img"),
+        damaged,
+    };
+    disks.refresh()?;
+    Ok(disks)
 }
 
 fn create(path: &Path) -> Result<()> {

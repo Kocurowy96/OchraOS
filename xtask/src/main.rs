@@ -53,6 +53,7 @@ fn main() -> ExitCode {
     let result = match command {
         Some("build") => build(profile).map(|_| ()),
         Some("run") => build(profile).and_then(|image| {
+            // Fresh disks for every run (`disk::build` copies the template).
             let disks = disk::build(&build_dir()?)?;
             qemu::run(&image, &disks)
         }),

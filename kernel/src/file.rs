@@ -105,6 +105,13 @@ pub trait File: Send + Sync {
     fn truncate(&self, _size: u64) -> Result<(), Errno> {
         Err(EINVAL)
     }
+
+    /// Writes what was written to the file to its disk (`fsync`, `fdatasync`). As on
+    /// Linux, files that have no such operation (pipes, terminals, `/dev/null`) give
+    /// `EINVAL`; files that live only in memory and do have it simply return.
+    fn sync(&self) -> Result<(), Errno> {
+        Err(EINVAL)
+    }
 }
 
 /// `poll` events (`include/uapi/asm-generic/poll.h`).

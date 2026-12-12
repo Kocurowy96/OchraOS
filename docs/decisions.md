@@ -4,6 +4,14 @@ Short record of what was decided and why. Newest first.
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| 2026-12-12 | A waiting task marks itself sleeping before it registers in wait queues | a registration used up by a wake-up before the task slept lost the wake-up when the condition could be taken back (locks) |
+| 2026-12-12 | A disk is writable only if it is QEMU's (vendor `1b36`) and its NSATTR does not say write-protected; the second test controller claims to be Intel's (`use-intel-id=on`) | QEMU's `readonly=on` does not set NSATTR; an Intel ID lets the tests prove that a "real" disk is never written |
+| 2026-12-12 | Every boot gets a fresh copy of the test disk, and xtask compares the whole image with the expected one afterwards | boots stay independent, and what reached the disk is checked from outside the kernel |
+| 2026-12-12 | Block cache: per disk, 4 KiB pages, a lock per page, at most 8 MiB, dropped down to 7/8 when full; writeback every 5 s | disk and partitions share pages; one slow page never blocks others; a whole-disk `dd` cannot fill memory |
+| 2026-12-12 | `fsync` gives `EINVAL` for files Linux has no `fsync` for (pipes, terminals, `/dev/null`, `/dev/urandom`, procfs) | rule 2; checked against the host by `/tests/sync` |
+| 2026-12-12 | `read`, `pread64` and `pwrite64` move the whole count (up to `MAX_RW_COUNT`); after a full 64 KiB piece the next one does not block | Linux does; programs and tests count on one call reading a whole file or disk range |
+| 2026-12-12 | Tests that need the test disks are user programs in `/checks` that check their own results, run by `/init`; not compared with the host | the host has no such disks; the kernel self-tests cannot cover the user-space side |
+| 2026-12-12 | `dd` and `sha256sum` added to BusyBox | a partition read whole through `/dev` is checked against the host's sum of the image |
 | 2026-12-12 | Stage 3 storage in three pitstops: P3a ACPI, PCI, NVMe with polling, block layer, GPT; P3b MSI-X and the I/O APIC, writes, block cache, block device files; P3c AHCI, the ext4 image, final tests (`docs/storage.md`) | small enough steps to review; reading works and is tested before anything writes |
 | 2026-12-12 | Device interrupts only through MSI/MSI-X; the I/O APIC (P3b) only for legacy devices such as COM1 | INTx routing needs AML (`_PRT`), and the kernel has no AML interpreter; every NVMe and AHCI controller has MSI |
 | 2026-12-12 | The kernel writes only to QEMU's disks (NVMe vendor `1b36`, ATA model "QEMU HARDDISK"); every other disk is read-only, with no command-line switch to change it | until ext4 has a journal a bug can corrupt a real disk; a switch would be one typo away from that |

@@ -2,8 +2,11 @@
 
 //! The serial port COM1 as a terminal: `/dev/ttyS0`, also `/dev/console`.
 //!
-//! The UART does not interrupt us (decisions.md): the boot CPU takes what arrived on every
-//! timer tick ([`poll`]) and gives it to the line discipline. Output shares the port with
+//! Input: the UART interrupts when bytes arrive (through the I/O APIC, see
+//! [`enable_input_interrupt`]), and the handler gives them to the line discipline. The boot
+//! CPU's timer tick also looks ([`poll`]): a byte left in the UART because the port was busy
+//! sending raises no new interrupt, and a machine without an I/O APIC still gets its input,
+//! a tick later. Output shares the port with
 //! the kernel's own log: once tasks run, both go into `ochra_frame::serial`'s buffer, and the
 //! `console` task sends it ([`start_output_task`]), so neither waits for the slow port.
 
@@ -75,11 +78,41 @@ pub fn poll() {
     if serial::pending() {
         OUTPUT.wake_all();
     }
+    receive();
+}
+
+/// Lets the UART interrupt when input arrives: ISA IRQ 4, through the I/O APIC, to the boot
+/// CPU. Call once, on the boot CPU, after `ioapic::init`.
+pub fn enable_input_interrupt() {
+    let handler = alloc::sync::Arc::new(|| {
+        if !FIRST_INTERRUPT.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            log::info!("ttyS0: first input interrupt");
+        }
+        receive();
+    });
+    let Some(vector) = crate::irq::allocate(String::from("ttyS0"), handler) else {
+        log::warn!("ttyS0: no free interrupt vector; input is polled");
+        return;
+    };
+    let apic_id = ochra_frame::cpu_local::apic_id();
+    match crate::ioapic::route_isa(4, vector, apic_id) {
+        Some(gsi) => {
+            serial::COM1.lock().enable_receive_interrupt();
+            log::info!("ttyS0: input by interrupt (IRQ 4, GSI {gsi}, vector {vector:#x})");
+        }
+        None => log::warn!("ttyS0: no I/O APIC input for IRQ 4; input is polled"),
+    }
+}
+
+static FIRST_INTERRUPT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Gives every byte waiting in the UART to the console terminal.
+fn receive() {
     let Some(console) = CONSOLE.lock().clone() else {
         return;
     };
     // One byte at a time, so the port is not locked against printing for long. While the
-    // `console` task sends, the bytes wait in the UART for the next tick.
+    // `console` task sends, the bytes wait in the UART for the next tick (or interrupt).
     while let Some(byte) = serial::COM1.try_lock().and_then(|mut port| port.receive()) {
         // A full raw buffer drops the byte, as a UART overrun would.
         console.receive(&[byte]);

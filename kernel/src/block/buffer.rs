@@ -67,13 +67,6 @@ impl DmaBuffer {
     }
 
     /// Copies `data` into the buffer at `at`. Panics if it does not fit.
-    #[cfg_attr(
-        not(feature = "selftest"),
-        expect(
-            dead_code,
-            reason = "only the self-tests write buffers until disks are written (P3b)"
-        )
-    )]
     pub fn write(&mut self, at: usize, data: &[u8]) {
         let mut done = 0;
         for (frame, in_page, piece) in self.locate(at, data.len()) {

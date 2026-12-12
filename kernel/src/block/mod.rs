@@ -7,7 +7,9 @@
 //! GPT partition is another one, a window onto its disk.
 
 pub mod buffer;
+pub mod cache;
 pub mod crc32;
+pub mod file;
 pub mod gpt;
 
 use alloc::string::String;
@@ -18,6 +20,7 @@ use log::{info, warn};
 use ochra_frame::sync::IrqMutex;
 
 pub use buffer::DmaBuffer;
+use cache::Cache;
 
 use crate::errno::{EINVAL, EIO, Errno};
 
@@ -32,19 +35,21 @@ pub trait BlockDevice: Send + Sync {
     fn blocks(&self) -> u64;
 
     /// Whether writing is allowed (only on virtual disks, see `docs/security.md`).
-    #[cfg_attr(
-        not(feature = "selftest"),
-        expect(
-            dead_code,
-            reason = "only the self-tests ask until writing comes (P3b)"
-        )
-    )]
     fn writable(&self) -> bool;
 
     /// Reads `buffer.len() / block_size()` blocks, starting at block `lba`, into `buffer`.
     /// The length must be a multiple of the block size (else `EINVAL`), and every block must
     /// be on the device (else `EIO`, as Linux answers a request past the end of a disk).
     fn read(&self, lba: u64, buffer: &mut DmaBuffer) -> Result<(), Errno>;
+
+    /// Writes `buffer.len() / block_size()` blocks from `buffer`, starting at block `lba`.
+    /// Checked as [`read`](Self::read); on a device that is not [`writable`](Self::writable)
+    /// it fails with `EPERM`, as Linux's writes to a read-only block device. The data may
+    /// stay in the device's volatile cache until [`flush`](Self::flush).
+    fn write(&self, lba: u64, buffer: &mut DmaBuffer) -> Result<(), Errno>;
+
+    /// Makes every completed write durable. Does nothing on a read-only device.
+    fn flush(&self) -> Result<(), Errno>;
 
     /// Size in bytes.
     fn size(&self) -> u64 {
@@ -110,35 +115,102 @@ impl BlockDevice for Partition {
         // the partition lies on the disk.
         self.disk.read(self.start + lba, buffer)
     }
+
+    fn write(&self, lba: u64, buffer: &mut DmaBuffer) -> Result<(), Errno> {
+        blocks_in(self, lba, buffer)?;
+        // Cannot wrap, as in `read`.
+        self.disk.write(self.start + lba, buffer)
+    }
+
+    fn flush(&self) -> Result<(), Errno> {
+        self.disk.flush()
+    }
 }
 
+/// A disk or partition as the rest of the kernel sees it: the device, its device number,
+/// and its disk's cache with where the device starts in it.
+pub struct Node {
+    pub device: Arc<dyn BlockDevice>,
+    pub cache: Arc<Cache>,
+    /// Byte offset of the device's first byte on its disk (0 for a whole disk).
+    pub start: u64,
+    pub major: u32,
+    pub minor: u32,
+}
+
+/// Linux's major number for block devices numbered as they are found (NVMe disks and
+/// their partitions: `nvme0n1` 259:0, `nvme0n1p1` 259:1…).
+const EXTENDED_MAJOR: u32 = 259;
+
 /// Every disk and partition, in the order found.
-static DEVICES: IrqMutex<Vec<Arc<dyn BlockDevice>>> = IrqMutex::new(Vec::new());
+static NODES: IrqMutex<Vec<Arc<Node>>> = IrqMutex::new(Vec::new());
 
 /// The device named `name` (as in `/dev`).
 #[cfg_attr(
     not(feature = "selftest"),
     expect(
         dead_code,
-        reason = "only the self-tests look devices up until /dev has them (P3b)"
+        reason = "only the self-tests look devices up by name for now"
     )
 )]
 pub fn find(name: &str) -> Option<Arc<dyn BlockDevice>> {
-    DEVICES
+    find_node(name).map(|node| node.device.clone())
+}
+
+/// The node of the device named `name`.
+#[cfg_attr(
+    not(feature = "selftest"),
+    expect(
+        dead_code,
+        reason = "only the self-tests look devices up by name for now"
+    )
+)]
+pub fn find_node(name: &str) -> Option<Arc<Node>> {
+    NODES
         .lock()
         .iter()
-        .find(|device| device.name() == name)
+        .find(|node| node.device.name() == name)
+        .cloned()
+}
+
+/// The node with this device number.
+pub fn find_number(major: u32, minor: u32) -> Option<Arc<Node>> {
+    NODES
+        .lock()
+        .iter()
+        .find(|node| (node.major, node.minor) == (major, minor))
         .cloned()
 }
 
 /// Every device, disks before their partitions.
 pub fn devices() -> Vec<Arc<dyn BlockDevice>> {
-    DEVICES.lock().clone()
+    nodes().iter().map(|node| node.device.clone()).collect()
+}
+
+/// Every node, disks before their partitions.
+pub fn nodes() -> Vec<Arc<Node>> {
+    NODES.lock().clone()
+}
+
+fn add_node(device: Arc<dyn BlockDevice>, cache: Arc<Cache>, start: u64) {
+    let mut nodes = NODES.lock();
+    let minor = nodes
+        .iter()
+        .filter(|node| node.major == EXTENDED_MAJOR)
+        .count() as u32;
+    nodes.push(Arc::new(Node {
+        device,
+        cache,
+        start,
+        major: EXTENDED_MAJOR,
+        minor,
+    }));
 }
 
 /// Adds a disk, reads its GPT, and adds its partitions.
 pub fn add_disk(disk: Arc<dyn BlockDevice>) {
-    DEVICES.lock().push(disk.clone());
+    let cache = Cache::new(disk.clone());
+    add_node(disk.clone(), cache.clone(), 0);
     let table = match gpt::read(&*disk) {
         Ok(table) => table,
         Err(problem) => {
@@ -167,7 +239,8 @@ pub fn add_disk(disk: Arc<dyn BlockDevice>) {
             partition.label,
             partition.size() / 1024
         ));
-        DEVICES.lock().push(Arc::new(partition));
+        let start = partition.start * u64::from(disk.block_size());
+        add_node(Arc::new(partition), cache.clone(), start);
     }
     info!(
         "{}: GPT ({} header), {} partitions: {}",
@@ -180,6 +253,37 @@ pub fn add_disk(disk: Arc<dyn BlockDevice>) {
         names.len(),
         names.join(", ")
     );
+}
+
+/// Writes back every disk's cache (`sync`). Returns the first error.
+pub fn sync_all() -> Result<(), Errno> {
+    let mut caches: Vec<Arc<Cache>> = Vec::new();
+    for node in nodes() {
+        if !caches.iter().any(|cache| Arc::ptr_eq(cache, &node.cache)) {
+            caches.push(node.cache.clone());
+        }
+    }
+    caches
+        .iter()
+        .map(|cache| cache.write_back())
+        .fold(Ok(()), Result::and)
+}
+
+/// How often the `writeback` task writes dirty pages to the disks.
+const WRITEBACK_INTERVAL_NS: u64 = 5 * crate::time::NANOSECONDS_PER_SECOND;
+
+/// Starts the `writeback` task: every 5 seconds it writes every cache back, so changes
+/// reach the disks without `sync` too.
+pub fn start_writeback_task() {
+    fn writeback() -> ! {
+        loop {
+            let deadline = crate::time::monotonic() + WRITEBACK_INTERVAL_NS;
+            // A kernel task gets no signals, so the sleep is never cut short.
+            let _ = crate::time::sleep_until(deadline);
+            let _ = sync_all();
+        }
+    }
+    crate::sched::spawn("writeback", writeback);
 }
 
 /// Linux's partition names: a `p` goes between a disk name that ends in a digit and the

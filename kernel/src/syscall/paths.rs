@@ -164,6 +164,10 @@ pub fn openat(dirfd: i32, path: u64, open_flags: u64, permissions: u64) -> Sysca
                 let device = file::open_device(metadata.rdev, open_flags)?;
                 Arc::new(DeviceNode::new(found, device, access_mode))
             }
+            mode::BLOCK_DEVICE => {
+                let device = crate::block::file::open(metadata.rdev, access_mode)?;
+                Arc::new(DeviceNode::new(found, device, access_mode))
+            }
             mode::REGULAR | mode::DIRECTORY => {
                 if metadata.is_regular() && open_flags & O_TRUNC != 0 && metadata.size != 0 {
                     vfs::truncate(&found, 0)?;

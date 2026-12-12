@@ -121,6 +121,8 @@ pub enum NewNode {
     Symlink(String),
     /// A character device node with this device number.
     CharacterDevice(u64),
+    /// A block device node with this device number.
+    BlockDevice(u64),
 }
 
 /// One entry from [`Inode::read_directory`].
@@ -218,5 +220,12 @@ pub trait Inode: Send + Sync {
     fn read_page(&self, _index: u64, frame: &mut Frame) -> Result<(), Errno> {
         frame.zero();
         Ok(())
+    }
+
+    /// `fsync` of an open file or directory: writes its changes to the disk. A filesystem
+    /// that does not support it gives `EINVAL`, as Linux does for one without an `fsync`
+    /// operation (procfs); one that lives only in memory has nothing to do.
+    fn sync(&self) -> Result<(), Errno> {
+        Err(EINVAL)
     }
 }

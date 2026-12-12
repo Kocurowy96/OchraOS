@@ -256,6 +256,10 @@ impl File for VfsFile {
         }
         truncate(&self.path, size)
     }
+
+    fn sync(&self) -> Result<(), Errno> {
+        self.path.inode().sync()
+    }
 }
 
 /// Sets the size of the regular file at `path` (`truncate`, `ftruncate`, `O_TRUNC`); the
@@ -339,5 +343,23 @@ impl File for DeviceNode {
 
     fn seek(&self, offset: i64, whence: u32) -> Result<u64, Errno> {
         self.device.seek(offset, whence)
+    }
+
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> Result<usize, Errno> {
+        if self.access_mode == flags::O_WRONLY {
+            return Err(EBADF);
+        }
+        self.device.read_at(buffer, offset)
+    }
+
+    fn write_at(&self, data: &[u8], offset: u64) -> Result<usize, Errno> {
+        if self.access_mode == flags::O_RDONLY {
+            return Err(EBADF);
+        }
+        self.device.write_at(data, offset)
+    }
+
+    fn sync(&self) -> Result<(), Errno> {
+        self.device.sync()
     }
 }

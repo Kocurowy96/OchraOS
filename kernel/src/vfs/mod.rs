@@ -91,5 +91,12 @@ pub fn init(initramfs: &'static [u8]) {
     mount_at("sys", crate::fs::sysfs::root(), "sysfs");
 }
 
+/// The `/dev` directory (mounted by [`init`]).
+pub fn dev() -> Path {
+    root()
+        .walk("dev", Walk::Follow, &Credentials::root())
+        .expect("/dev is mounted at boot")
+}
+
 /// An inode behind an `Arc`.
 pub type InodeRef = Arc<dyn Inode>;

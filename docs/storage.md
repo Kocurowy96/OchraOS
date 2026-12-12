@@ -70,8 +70,8 @@ address with the vector as data, so no I/O APIC and no AML (needed for legacy IN
 are involved. Vectors 0x50–0xEF are handed out by the kernel; a vector's handler finds its
 device through a table. Messages go to the boot CPU for now.
 
-The I/O APIC comes in P3b for the serial port: COM1's receive interrupt replaces polling on
-the timer tick.
+The I/O APIC is used for the serial port only: COM1's receive interrupt (P3b), with the
+timer tick still polling as a backstop.
 
 ## NVMe
 
@@ -186,7 +186,7 @@ partial block is read, changed and written back), as on Linux without `O_DIRECT`
 - `read`/`pread` at or past the end return 0; a read is cut at the end;
 - `write`/`pwrite` past the end fail with `ENOSPC`; a write that reaches the end is cut;
 - `lseek` with `SEEK_END` uses the device size;
-- on a read-only disk, writing fails as on Linux for a read-only block device;
+- on a read-only disk, writing fails with `EPERM` (even an empty write), as on Linux;
 - ioctls: `BLKGETSIZE64` (bytes), `BLKGETSIZE` (512-byte sectors), `BLKSSZGET` (logical block
   size), `BLKPBSZGET` (physical block size), `BLKROGET` (read-only), `BLKFLSBUF` (write back).
 
@@ -256,6 +256,56 @@ SATA disk get their own copies.
   `lba + count` check, a shifted PRP list, a partition without its own bounds check): each
   one made them fail.
 - The MADT is read with the I/O APIC (P3b).
+
+## As built in P3b
+
+- Interrupt vectors: `kernel/src/irq.rs` hands out 0x50–0xEF, each with a handler and a
+  counter (named as in `/proc/interrupts`: `nvme0q1`, `ttyS0`). MSI messages go to the boot
+  CPU's local APIC (`ochra_frame::arch::apic::msi_message`).
+- I/O APIC: `kernel/src/ioapic.rs` maps every I/O APIC from the MADT and masks all inputs;
+  interrupt source overrides give an ISA IRQ's GSI, polarity and trigger mode. Only COM1 is
+  routed (IRQ 4, vector 0x50): typed bytes arrive by interrupt, and the timer tick still
+  polls as a backstop. ACPI setup moved to `kernel/src/acpi.rs`.
+- NVMe: MSI-X entry 0 for the admin queue, 1 for the I/O queue (created with interrupts
+  enabled). A task waits on the controller's wait queue and the tick, so a lost interrupt
+  costs a tick, never a hang; before the scheduler starts, commands are polled as in P3a.
+  Writes (`NVM_WRITE`) and flushes (`NVM_FLUSH`) use the same paths and splitting as reads.
+- Writing only to QEMU's disks: a namespace is writable only on vendor `1b36` and when its
+  NSATTR does not say write-protected. The test machine's second controller claims to be
+  Intel's (`use-intel-id=on`, 8086:5845), so it is the "real disk" the kernel must never
+  write: every write to it gives `EPERM` before anything reaches the controller. (QEMU's
+  `readonly=on` alone does not set NSATTR, so a write would only fail at the device.)
+- Test disks: every boot gets a fresh writable copy of the template (`disk-boot.img`); after
+  a boot whose disk self-test ran, xtask compares the whole image with the template plus
+  exactly the blocks the self-test wrote. The damaged disk stays read-only, because OVMF
+  repairs a bad primary GPT header on a disk it can write.
+- Block cache (`kernel/src/block/cache.rs`): one per disk, at most 2048 pages (8 MiB); when
+  full it drops pages used longest ago down to 7/8 of that, so the sort is not paid for
+  every new page. A page has its own lock and an atomic dirty flag; the `writeback` task
+  runs every 5 seconds.
+- Block device files (`kernel/src/block/file.rs`): root's nodes in `/dev` with mode 0660,
+  numbers 259:N in the order found; `read`, `write`, `pread`, `pwrite`, `lseek` (also
+  `SEEK_DATA`/`SEEK_HOLE`), the six ioctls and `fsync`, with Linux's errors (`blkdev_*` in
+  `block/fops.c`, `block/ioctl.c`). Root may also `mknod` block device nodes.
+- `fsync` and `fdatasync` write a block device's cache back; tmpfs files and directories
+  accept them and do nothing; files with no `fsync` operation on Linux (pipes, terminals,
+  `/dev/null`, `/dev/urandom`, procfs) give `EINVAL`. `syncfs` only checks the descriptor
+  (every filesystem is in memory; a block device node lives in the `/dev` tmpfs, whose
+  `syncfs` does not touch disks, as on Linux). `sync` writes back every disk.
+- `read`, `pread64` and `pwrite64` now move the whole count (up to Linux's `MAX_RW_COUNT`)
+  instead of at most 64 KiB per call; a read stops early only on a pipe or terminal that has
+  no more bytes yet, as on Linux. Found by the block device test.
+- Tests: kernel self-tests of writes in every shape (inside a page, across pages, PRP lists,
+  over nvme0's limit, the last block) with read-back, refused writes (past the end,
+  overflowing, the read-only disk); MSI-X interrupts counted after the reader tasks; the
+  cache (byte reads across pages, a 16 MiB read through an 8 MiB cache, a write that
+  reaches the disk only on writeback, `drop_pages`). `/checks/blockdev` (62 checks, run by
+  `/init`) covers the block device files from user space; `/init` prints
+  `/proc/partitions` and the SHA-256 of both pattern partitions read with `dd`, which xtask
+  compares with the image. `/tests/sync` and `/tests/transfers` are compared with the host.
+- Not yet: `pwritev2`/`preadv2` (musl's `pwrite` tries `pwritev2` first and falls back on
+  `ENOSYS`); `setuid` and friends, so the checks for a user who is not root (`EACCES` when
+  opening a node, for `BLKFLSBUF`) wait for them.
 
 ## Not in P3
 

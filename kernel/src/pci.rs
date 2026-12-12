@@ -18,7 +18,12 @@
 
 use alloc::vec::Vec;
 
+use alloc::format;
+use alloc::string::String;
+
 use log::{debug, info};
+use ochra_frame::mm::PhysAddr;
+use ochra_frame::mm::mmio::Mmio;
 use ochra_frame::pci::{self, Address, Function};
 use ochra_frame::sync::IrqMutex;
 
@@ -49,13 +54,6 @@ const STATUS_CAPABILITIES: u16 = 1 << 4;
     )
 )]
 pub const CAPABILITY_MSI: u8 = 0x05;
-#[cfg_attr(
-    not(feature = "selftest"),
-    expect(
-        dead_code,
-        reason = "MSI-X comes in P3b; until then only the self-tests look"
-    )
-)]
 pub const CAPABILITY_MSIX: u8 = 0x11;
 
 /// One PCI function.
@@ -104,18 +102,42 @@ impl Device {
         );
     }
 
-    #[cfg_attr(
-        not(feature = "selftest"),
-        expect(
-            dead_code,
-            reason = "MSI and MSI-X come in P3b; until then only the self-tests look"
-        )
-    )]
     pub fn capability(&self, id: u8) -> Option<u8> {
         self.capabilities
             .iter()
             .find(|(capability, _)| *capability == id)
             .map(|(_, offset)| *offset)
+    }
+
+    /// The function's MSI-X table, mapped; `None` if it has no MSI-X capability.
+    pub fn msix(&self) -> Option<Result<Msix, String>> {
+        let capability = self.capability(CAPABILITY_MSIX)?;
+        let control = self.function.read_u16(u16::from(capability) + 2);
+        let entries = (control & 0x7ff) + 1;
+        let location = self.function.read_u32(u16::from(capability) + 4);
+        let bar = (location & 0b111) as usize;
+        let offset = u64::from(location & !0b111);
+        let table = self
+            .bars
+            .get(bar)
+            .copied()
+            .flatten()
+            .filter(|bar| bar.kind != BarKind::Io)
+            .ok_or_else(|| format!("the MSI-X table is in BAR {bar}, which is not memory"))
+            .and_then(|bar| {
+                let length = u64::from(entries) * 16;
+                if offset.checked_add(length).is_none_or(|end| end > bar.size) {
+                    return Err(String::from("the MSI-X table is outside its BAR"));
+                }
+                Mmio::map(PhysAddr(bar.address + offset), length)
+                    .map_err(|problem| format!("cannot map the MSI-X table: {problem:?}"))
+            });
+        Some(table.map(|table| Msix {
+            function: self.function,
+            capability,
+            table,
+            entries,
+        }))
     }
 
     /// What the class code means, for the log (only classes we meet so far).
@@ -367,4 +389,53 @@ fn read_capabilities(function: Function) -> Vec<(u8, u8)> {
         offset = function.read_u8(u16::from(offset) + 1) & 0xfc;
     }
     capabilities
+}
+
+/// A function's MSI-X table: one entry per interrupt the device can send, each with the
+/// message (address and data) to write for it and a mask bit.
+///
+/// ```text
+/// capability + 2   message control: table size - 1 (bits 0–10), function mask (14), enable (15)
+/// capability + 4   table offset in its BAR (bits 3–31) and BAR number (bits 0–2)
+/// table entry      address low, address high, data, vector control (bit 0: masked)
+/// ```
+pub struct Msix {
+    function: Function,
+    capability: u8,
+    table: Mmio,
+    entries: u16,
+}
+
+const MSIX_ENABLE: u16 = 1 << 15;
+const MSIX_FUNCTION_MASK: u16 = 1 << 14;
+
+impl Msix {
+    pub fn entries(&self) -> u16 {
+        self.entries
+    }
+
+    /// Makes entry `index` send `vector` to the CPU with local APIC ID `apic_id`, and
+    /// unmasks it. Panics if the table has no such entry.
+    pub fn set(&self, index: u16, apic_id: u32, vector: u8) {
+        assert!(
+            index < self.entries,
+            "MSI-X entry {index} is not in the table"
+        );
+        let (address, data) = ochra_frame::arch::apic::msi_message(apic_id, vector);
+        let entry = u64::from(index) * 16;
+        // Masked while it changes, so the device never sends half an update.
+        self.table.write_u32(entry + 12, 1);
+        self.table.write_u32(entry, address as u32);
+        self.table.write_u32(entry + 4, (address >> 32) as u32);
+        self.table.write_u32(entry + 8, data);
+        self.table.write_u32(entry + 12, 0);
+    }
+
+    /// Turns MSI-X on: the device sends its interrupts through the table from now on.
+    pub fn enable(&self) {
+        let control = u16::from(self.capability) + 2;
+        let value = self.function.read_u16(control);
+        self.function
+            .write_u16(control, (value | MSIX_ENABLE) & !MSIX_FUNCTION_MASK);
+    }
 }

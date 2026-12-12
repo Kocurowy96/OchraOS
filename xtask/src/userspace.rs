@@ -16,6 +16,8 @@
 //! /bin/busybox    BusyBox (see `busybox`), with a symbolic link per applet: /bin/sh, /bin/cat…
 //! /bin/<name>     userspace/<name>.c
 //! /tests/<name>   userspace/tests/<name>.c (syscall tests, compared with the host Linux)
+//! /checks/<name>  userspace/checks/<name>.c (tests of what the host does not have, such as
+//!                 the test disks: they check their own results; /init runs them)
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -41,7 +43,11 @@ pub fn build() -> Result<(PathBuf, Vec<Program>)> {
     std::fs::create_dir_all(&out)?;
 
     let mut programs = Vec::new();
-    for (dir, prefix) in [("userspace", "/bin"), ("userspace/tests", "/tests")] {
+    for (dir, prefix) in [
+        ("userspace", "/bin"),
+        ("userspace/tests", "/tests"),
+        ("userspace/checks", "/checks"),
+    ] {
         for source in c_files(&root().join(dir))? {
             let name = source
                 .file_stem()
@@ -69,6 +75,7 @@ pub fn build() -> Result<(PathBuf, Vec<Program>)> {
     archive.directory("dev");
     archive.directory("tmp");
     archive.directory("tests");
+    archive.directory("checks");
     archive.file(
         "init",
         0o755,

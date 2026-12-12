@@ -15,6 +15,7 @@
 // `Box`, `Vec`, `String`…: the heap part of the standard library, backed by `ochra_frame::mm::heap`.
 extern crate alloc;
 
+mod acpi;
 mod banner;
 mod block;
 mod elf;
@@ -22,6 +23,8 @@ mod errno;
 mod file;
 mod fs;
 mod initramfs;
+mod ioapic;
+mod irq;
 mod logger;
 mod memory;
 mod nvme;
@@ -115,9 +118,13 @@ fn main(boot: &'static BootInfo) -> ! {
     tty::init();
     vfs::init(boot.initramfs().unwrap_or(&[]));
     interrupts::enable();
-    // The disk drivers time their commands with the clocks; they poll, so they do not need
-    // the other CPUs or the scheduler.
-    storage::init(boot);
+    if acpi::init(boot) && ioapic::init() > 0 {
+        tty::enable_serial_interrupt();
+    }
+    // The disk drivers time their commands with the clocks; until tasks run they poll, so
+    // they need neither the other CPUs nor the scheduler.
+    storage::init();
+    block::file::create_device_nodes(&vfs::dev());
 
     // The other CPUs set up their own local APIC and timer, which needs the boot CPU's done.
     let others = smp::start_other_cpus(ap_main);
@@ -145,6 +152,7 @@ fn main(boot: &'static BootInfo) -> ! {
         start_init(command_line);
     }
     tty::start_output_task();
+    block::start_writeback_task();
     sched::spawn_idle_tasks(idle);
     sched::start(true);
 }

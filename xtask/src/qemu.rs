@@ -65,21 +65,27 @@ pub fn command(image: &Path, disks: &Disks) -> Result<Command> {
         .arg(format!("format=raw,file={}", image.display()))
         // A triple fault resets the machine; stop instead of looping through boot forever.
         .arg("-no-reboot");
-    // The test disks as two NVMe controllers (QEMU's own, vendor 1b36). The second one
-    // allows only 16 KiB per command (`mdts=2`: 2^2 pages), so the kernel's splitting of
-    // larger reads is tested too. Both are read-only until the kernel writes (P3b). The
-    // damaged one stays read-only for good: the firmware (OVMF) repairs a damaged primary
-    // GPT header from the backup when it can write, before the kernel ever sees it. Its
-    // failed attempt shows up as "aio failed" on QEMU's error output.
-    for (index, disk, extra) in [(0, &disks.good, ""), (1, &disks.damaged, ",mdts=2")] {
+    // The test disks as two NVMe controllers. The first is QEMU's own (vendor 1b36) and
+    // gets the fresh, writable copy for this boot. The second says it is Intel's
+    // (`use-intel-id`), so the kernel must treat it as a real disk and never write to it
+    // (`docs/security.md`). It allows only 16 KiB per command (`mdts=2`: 2^2 pages), so the
+    // kernel's splitting of larger transfers is tested too. It is read-only for good: the
+    // firmware (OVMF) repairs a damaged primary GPT header from the backup when it can
+    // write, before the kernel ever sees it; its failed attempt shows up as "aio failed" on
+    // QEMU's error output.
+    let drives = [
+        (0, &disks.boot, "", ""),
+        (1, &disks.damaged, ",readonly=on", ",mdts=2,use-intel-id=on"),
+    ];
+    for (index, disk, drive_options, device_options) in drives {
         qemu.arg("-drive")
             .arg(format!(
-                "if=none,id=nvme{index},format=raw,readonly=on,file={}",
+                "if=none,id=nvme{index},format=raw{drive_options},file={}",
                 disk.display()
             ))
             .arg("-device")
             .arg(format!(
-                "nvme,serial=OCHRA-DISK-{index},drive=nvme{index}{extra}"
+                "nvme,serial=OCHRA-DISK-{index},drive=nvme{index}{device_options}"
             ));
     }
     Ok(qemu)

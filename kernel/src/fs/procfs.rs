@@ -80,6 +80,7 @@ const SYSTEM: &[(&str, Maker)] = &[
     ("filesystems", || system_file(4, filesystems)),
     ("meminfo", || system_file(5, meminfo)),
     ("mounts", || system_file(6, mounts_file)),
+    ("partitions", || system_file(9, partitions)),
     ("uptime", || system_file(7, uptime)),
     ("version", || system_file(8, version)),
 ];
@@ -665,6 +666,11 @@ fn uptime() -> Result<String, Errno> {
         hundredths / 100,
         hundredths % 100
     ))
+}
+
+/// `/proc/partitions`: the disks and their partitions.
+fn partitions() -> Result<String, Errno> {
+    Ok(crate::block::file::partitions())
 }
 
 /// `/proc/version`: the release `uname -r` gives, then what really runs.

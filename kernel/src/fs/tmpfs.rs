@@ -107,7 +107,9 @@ impl TmpInode {
                 let size = target.len() as u64;
                 (Contents::Symlink(target), 1, size, 0)
             }
-            NewNode::CharacterDevice(rdev) => (Contents::Device, 1, 0, rdev),
+            NewNode::CharacterDevice(rdev) | NewNode::BlockDevice(rdev) => {
+                (Contents::Device, 1, 0, rdev)
+            }
         };
         Arc::new(Self {
             filesystem: filesystem.clone(),
@@ -161,6 +163,7 @@ fn mode_of(node: &NewNode, permissions: u32) -> u32 {
         NewNode::Directory => mode::DIRECTORY,
         NewNode::Symlink(_) => mode::SYMLINK,
         NewNode::CharacterDevice(_) => mode::CHARACTER_DEVICE,
+        NewNode::BlockDevice(_) => mode::BLOCK_DEVICE,
     };
     kind | (permissions & mode::CHANGEABLE)
 }
@@ -184,6 +187,11 @@ impl Inode for TmpInode {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    /// Everything is in memory: nothing to write (Linux's `noop_fsync`).
+    fn sync(&self) -> Result<(), Errno> {
+        Ok(())
     }
 
     fn lookup(&self, name: &str) -> Result<InodeRef, Errno> {

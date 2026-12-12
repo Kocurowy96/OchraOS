@@ -1,0 +1,124 @@
+# Changelog
+
+What changed in OchraOS, written for people who use it rather than for developers. The
+technical details are in the commit history, `docs/decisions.md` and the journal.
+
+- Newest changes first. Each change is filed under one of: **Added** (something new you can
+  use), **Changed**, **Fixed** (a bug you could have run into), **Security** (anything that
+  affects how safe the system is; a fixed vulnerability is named with its CVE ID and
+  advisory once it has one), **Removed**.
+- Changes that are not released yet go under **Unreleased**. There are no releases yet: until
+  the first one, the history is grouped by development stage (`docs/roadmap.md`), each ending
+  at its Git tag. Releases will be named as in `docs/releases.md` (`2027.1.3`…).
+- A change that makes no difference to someone using the system (a refactoring, a test, a
+  build script) is not listed.
+
+## Unreleased
+
+Stage 3, files and disks (in progress).
+
+### Added
+
+- OchraOS writes to disks, and keeps recently used parts of them in memory so they are read
+  only once. Changes reach the disk within 5 seconds, or at once with `sync` or `fsync`.
+- Disks and partitions appear in `/dev` (`/dev/nvme0n1`, `/dev/nvme0n1p1`…) and can be read
+  and written with ordinary tools such as `dd`; `/proc/partitions` lists them.
+- Disks tell the system when they have finished (interrupts) instead of being asked again
+  and again, and keys typed on the serial console arrive the same way.
+- OchraOS finds NVMe disks and reads them, including their GPT partition table. If the main
+  copy of the table is damaged, it uses the backup copy at the end of the disk, as Linux
+  does.
+- The hardware description from the firmware (ACPI tables) and the PCI devices are read at
+  boot and listed in the log.
+- Terminals work as on Linux: line editing, Ctrl+C, Ctrl+Z, `jobs` and `fg` in the shell,
+  and pseudo-terminals (`/dev/ptmx`) for terminal programs.
+- A first `/proc` and `/sys`, with basic information about processes and the system.
+- Files and folders in memory: create, write, rename and delete them, list folders; the clock
+  (date and time from the computer's clock, timers, `sleep`).
+- `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/console`,
+  `/dev/tty`.
+
+### Changed
+
+- Programs that wait for each other (pipes, `poll`, a parent waiting for its child) react in
+  microseconds instead of up to 10 milliseconds, and the system log no longer slows programs
+  down.
+
+### Fixed
+
+- A program or kernel task waiting for a lock could, rarely, sleep forever after the lock
+  was freed (seen as a hang in about one boot in three on a single processor).
+- Reading or writing more than 64 KiB in one call gave only the first 64 KiB, unlike Linux.
+- `fsync` on a pipe, a terminal or `/dev/null` reported success; it now fails as on Linux.
+- A shell job continued with `fg` or `bg` could miss the "continue" signal when several
+  processors were busy, and stay stopped.
+- A program could, rarely, sleep forever although what it waited for had already happened
+  (seen as a hang about once in eight boots under load).
+
+### Security
+
+- The kernel writes only to virtual disks (those of the QEMU emulator), never to a real disk,
+  until its ext4 support has a journal. There is no option to change this.
+- Disks and other devices use memory in a way that does not let a slow or broken device
+  overwrite memory that is already used for something else.
+- The terminal refuses `TIOCSTI` (typing into another program's terminal), a common way for
+  one program to take over another's shell.
+
+## Stage 2: Linux programs — 2026-11-23
+
+Tag `stage-2`.
+
+### Added
+
+- Unchanged Linux programs run on OchraOS: programs built with the musl C library, and
+  BusyBox, whose shell is the first program the system starts.
+- Processes: starting programs, `fork`, waiting for children, pipes between programs, signals
+  (Ctrl+C, `kill`, `trap` in scripts), environment variables, shell scripts.
+- System calls are checked by test programs, which must give the same results on OchraOS
+  as on Linux.
+
+### Security
+
+- Programs run in their own protected memory, and a program that tries to touch the kernel's
+  memory, or to run privileged instructions, is stopped without harming the system.
+
+## Stage 1.5: several processors — 2026-11-22
+
+Tag `stage-1.5`.
+
+### Added
+
+- OchraOS uses every processor core, not only the first one.
+
+### Security
+
+- When the kernel crashes, it stops all cores at once and prints a report, so a crash on one
+  core cannot keep running on the others.
+
+## Stage 1: the kernel's core — 2026-11-22
+
+Tag `stage-1`.
+
+### Added
+
+- Memory management, a timer and task switching: the kernel can run several things at once.
+- Readable crash reports that say what went wrong and where.
+
+### Security
+
+- The kernel's address in memory is random at every boot (KASLR), which makes attacks harder.
+- The processor's protections are on: the kernel cannot run or read programs' memory by
+  accident (SMEP, SMAP), and no memory is both writable and executable (W^X).
+- Every kernel stack has an empty guard page below it, so an overflow stops the system
+  instead of silently overwriting other memory.
+- The low-level code that the compiler cannot check for memory safety is kept in one small,
+  separate part of the kernel; everything else is checked by the compiler.
+
+## Stage 0: first boot — 2026-11-22
+
+Tag `stage-0`.
+
+### Added
+
+- OchraOS boots in the QEMU emulator with UEFI firmware, through the Limine bootloader, and
+  says hello on the serial console.

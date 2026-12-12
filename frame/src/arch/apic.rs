@@ -60,6 +60,20 @@ const DIVIDE_BY_16: u32 = 0b0011;
 /// Vector of the local APIC timer interrupt.
 pub const TIMER_VECTOR: u8 = 0x30;
 
+/// The message a device sends for an MSI or MSI-X interrupt: `vector` to the CPU whose
+/// local APIC has ID `apic_id`, fixed delivery, edge-triggered. The device writes `data` to
+/// `address`; that write never reaches memory, the local APICs pick it up.
+///
+/// The destination field has 8 bits, so `apic_id` must be below 256 (more needs interrupt
+/// remapping, which comes with the IOMMU).
+pub fn msi_message(apic_id: u32, vector: u8) -> (u64, u32) {
+    assert!(
+        apic_id < 256,
+        "MSI destinations above APIC ID 255 need interrupt remapping"
+    );
+    (0xFEE0_0000 | u64::from(apic_id) << 12, u32::from(vector))
+}
+
 /// How this core's local APIC is reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

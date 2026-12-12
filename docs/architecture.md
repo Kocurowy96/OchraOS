@@ -90,6 +90,27 @@ larger because it carries the whole desktop; EROFS compression keeps that reason
 The installer arrives at stage 7 (it needs the GUI). Before that, OchraOS boots from an image
 in QEMU, or on real hardware from a USB stick written with `dd`, without installation.
 
+### Boot picker (`ochra-boot`, idea for stage 7)
+
+The own bootloader should be pleasant to look at and quick to use, not a text menu:
+
+- **Look:** a full-screen themed menu in the style of Ventoy's (background artwork, the
+  OchraOS colours and mascots, a clear list of what can boot), only the look, not Ventoy's
+  way of booting ISO files.
+- **Choosing:** like the macOS startup picker or OpenCore's OpenCanopy: one large icon per
+  system (OchraOS slots A and B, Windows, recovery, a USB stick), picked with the arrow keys
+  or the mouse; the last choice is remembered and boots after a short timeout.
+- It stays a Limine-protocol bootloader (see [Kernel](#kernel)), so the kernel does not
+  change; it must also work with a keyboard only and on a plain framebuffer.
+
+### Custom images (`ochra-forge`, idea for stage 7 or later)
+
+A tool to build a custom OchraOS ISO, in the spirit of NTLite for Windows: start from a
+release image, then add or remove packages and Flatpaks, preset settings (language,
+keyboard, theme, accounts), add drivers and files, pre-answer the installer for an
+unattended install, and write a new ISO, signed with the user's own key. Needs the
+installer, A/B images and the package recipes first; the name is a working title.
+
 ## OS identification
 
 `/etc/os-release` identifies the system to tools such as fastfetch:
@@ -196,7 +217,7 @@ Write our own only what gives OchraOS its character; reuse proven pieces.
 | System services | `ochra-init`, `ochra-journal`, libsystemd compatibility, `ochra-logind`, `ochra-guard`, `ochra-portal`, `ochra-update`, `ochra-box`, `kocur-link` |
 | Desktop | OchraWM, `ochra-shell`, `ochra-greeter` |
 | Applications | installer, Ochra Welcome, Settings, file manager, terminal, task manager, OchraStore (optional), Windows apps manager, text editor, `ochra-crash`, recovery mode |
-| Developer tools | `xtask`, syscall tests, RAM budget check, `ochra-build`, release script, Ochra SDK, recipe format, docs (mdBook) |
+| Developer tools | `xtask`, syscall tests, RAM budget check, `ochra-build`, release script, Ochra SDK, recipe format, docs (mdBook), `ochra-forge` (custom ISOs, idea) |
 
 Reused: NetworkManager or iwd, PipeWire, greetd, `sudo-rs`, polkit, Flatpak, Wine, Proton,
 FreeRDP, QEMU, mpv, Firefox or Chromium, Smithay, iced.

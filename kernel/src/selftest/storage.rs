@@ -8,11 +8,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::block::gpt;
 use crate::block::{self, BlockDevice, DmaBuffer, crc32::crc32};
-use crate::errno::{EINVAL, EIO};
+use crate::errno::{EINVAL, EIO, EPERM};
 use crate::pci::{self, BarKind};
 
 /// The test disks' layout (`xtask/src/disk.rs`).
@@ -31,6 +31,29 @@ const PARTITIONS: [(&str, u64, u64); 3] = [
 fn pattern(offset: u64) -> u64 {
     (offset ^ 0x4f43_4852_4100_0000).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
+
+/// What the write test puts at byte `offset` of the scratch partition (`disk::written` in
+/// xtask): unlike the pattern, so a write that lands in the wrong partition is noticed.
+fn written(offset: u64) -> u64 {
+    pattern(offset) ^ 0x5343_5241_5443_4821
+}
+
+/// Partition 2, "ochra-scratch".
+const SCRATCH_START: u64 = 34_816;
+const SCRATCH_BLOCKS: u64 = 16_384;
+
+/// The writes, as (offset of the data in the buffer's first page, first block of the
+/// partition, blocks): inside a page, across a page boundary, ending 4 bytes past one, a PRP
+/// list, larger than nvme0's limit per command, the partition's last block. `xtask` checks
+/// afterwards, in the image file, that exactly these blocks changed (`disk::WRITES`).
+const WRITES: [(usize, u64, u64); 6] = [
+    (0, 0, 1),
+    (3584, 8, 2),
+    (4092, 20, 1),
+    (512, 100, 16),
+    (1024, 1000, 1200),
+    (0, SCRATCH_BLOCKS - 1, 1),
+];
 
 /// ACPI: the tables QEMU always has, every checksum right.
 pub fn check_acpi() {
@@ -59,7 +82,8 @@ pub fn check_pci() {
         (0x01, 0, 0x1234, 0x1111, (0x03, 0x00, 0x00)),
         (0x02, 0, 0x8086, 0x10d3, (0x02, 0x00, 0x00)),
         (0x03, 0, 0x1b36, 0x0010, (0x01, 0x08, 0x02)),
-        (0x04, 0, 0x1b36, 0x0010, (0x01, 0x08, 0x02)),
+        // QEMU's NVMe with `use-intel-id`: a disk the kernel must not write.
+        (0x04, 0, 0x8086, 0x5845, (0x01, 0x08, 0x02)),
         (0x1f, 0, 0x8086, 0x2918, (0x06, 0x01, 0x00)),
         (0x1f, 2, 0x8086, 0x2922, (0x01, 0x06, 0x01)),
         (0x1f, 3, 0x8086, 0x2930, (0x0c, 0x05, 0x00)),
@@ -175,9 +199,11 @@ pub fn check_disks() {
     for (disk_name, from_backup) in [("nvme0n1", false), ("nvme1n1", true)] {
         let disk = device(disk_name);
         assert_eq!((disk.blocks(), disk.block_size()), (DISK_BLOCKS, 512));
-        assert!(
+        // nvme1 claims to be Intel's: not a QEMU disk, so never written.
+        assert_eq!(
             disk.writable(),
-            "self-test disks: {disk_name} is a QEMU disk"
+            !from_backup,
+            "self-test disks: {disk_name} writable"
         );
         let table = gpt::read(&*disk).expect("self-test disks: no GPT");
         assert_eq!(table.primary_problem.is_some(), from_backup, "{disk_name}");
@@ -206,6 +232,7 @@ pub fn check_disks() {
         check_reads(name);
         check_bounds(name);
     }
+    check_writes();
     // Reading allocates frames for buffers and PRP lists; all of them must come back.
     let free = ochra_frame::mm::frames::stats().free;
     check_reads("nvme1n1");
@@ -214,6 +241,7 @@ pub fn check_disks() {
         free,
         "self-test disks: reading leaked frames"
     );
+    check_cache();
     log::info!("self-test disks: ok");
 }
 
@@ -272,9 +300,159 @@ fn check_bounds(disk: &str) {
     assert_eq!(whole.read(0, &mut odd), Err(EINVAL));
 }
 
+/// Writes to the scratch partition of nvme0 in every shape the driver handles, flushes, and
+/// reads it all back; writes outside the partition and to the read-only disk are refused.
+fn check_writes() {
+    let scratch = device("nvme0n1p2");
+    assert_eq!(scratch.blocks(), SCRATCH_BLOCKS);
+    for (offset, lba, blocks) in WRITES {
+        let length = blocks as usize * 512;
+        let mut buffer = DmaBuffer::new(offset, length).expect("out of memory");
+        let start = (SCRATCH_START + lba) * 512;
+        let data: Vec<u8> = (start..start + length as u64)
+            .step_by(8)
+            .flat_map(|offset| written(offset).to_le_bytes())
+            .collect();
+        buffer.write(0, &data);
+        scratch.write(lba, &mut buffer).unwrap_or_else(|errno| {
+            panic!("self-test disks: writing {blocks} blocks at {lba} failed (errno {errno})")
+        });
+    }
+    assert_eq!(scratch.flush(), Ok(()));
+    for (offset, lba, blocks) in WRITES {
+        let bytes = read(&*scratch, offset, lba, blocks);
+        for (index, word) in bytes.as_chunks::<8>().0.iter().enumerate() {
+            let at = (SCRATCH_START + lba) * 512 + 8 * index as u64;
+            assert_eq!(
+                u64::from_le_bytes(*word),
+                written(at),
+                "self-test disks: wrong data read back at byte {at}"
+            );
+        }
+    }
+
+    let write = |device: &dyn BlockDevice, lba: u64, blocks: usize| {
+        let mut buffer = DmaBuffer::new(0, blocks * 512).expect("out of memory");
+        device.write(lba, &mut buffer)
+    };
+    // Past the end of the partition (into partition 3 on the disk), and overflowing.
+    assert_eq!(write(&*scratch, SCRATCH_BLOCKS - 1, 2), Err(EIO));
+    assert_eq!(write(&*scratch, u64::MAX, 2), Err(EIO));
+    assert_eq!(write(&*device("nvme0n1"), DISK_BLOCKS, 1), Err(EIO));
+    // A disk that is not QEMU's refuses before anything reaches the controller.
+    assert_eq!(write(&*device("nvme1n1p2"), 0, 1), Err(EPERM));
+    assert_eq!(device("nvme1n1").flush(), Ok(()));
+}
+
+/// The block cache, through the nodes `/dev` uses: reads at any byte offset, a read larger
+/// than the cache, and a write that reaches the disk only on `write_back`. Runs before the
+/// scheduler, so the `writeback` task cannot write anything back in between.
+fn check_cache() {
+    let pattern_node = block::find_node("nvme0n1p1").expect("self-test cache: no nvme0n1p1");
+    let cache = &pattern_node.cache;
+    let free = ochra_frame::mm::frames::stats().free;
+    assert_eq!(cache.pages(), 0, "self-test cache: pages before any use");
+
+    // Within a page, ending exactly at a page boundary, across one, across several, and
+    // one byte (each relative to the partition's start, which is not page-aligned on the
+    // disk: 2048 blocks of 512 bytes is 256 pages).
+    for (offset, length) in [(5, 3), (4090, 6), (4093, 10), (12_345, 20_000), (1, 1)] {
+        let mut bytes = alloc::vec![0; length];
+        cache
+            .read(pattern_node.start + offset, &mut bytes)
+            .expect("self-test cache: read failed");
+        check_pattern_bytes(&bytes, PATTERN_START * 512 + offset, "nvme0n1p1");
+    }
+
+    // The whole partition, 16 MiB, in 64 KiB pieces: twice what the cache keeps.
+    let mut piece = alloc::vec![0; 65_536];
+    for at in (0..PATTERN_BLOCKS * 512).step_by(piece.len()) {
+        cache
+            .read(pattern_node.start + at, &mut piece)
+            .expect("self-test cache: read failed");
+        check_pattern_bytes(&piece, PATTERN_START * 512 + at, "nvme0n1p1");
+    }
+    assert!(
+        cache.pages() <= block::cache::MAX_PAGES,
+        "self-test cache: {} pages kept",
+        cache.pages()
+    );
+
+    // A write goes to the cache only. Inside the fifth of `WRITES`, so the bytes it leaves
+    // there in the end are `written` again (xtask checks the image afterwards).
+    let scratch_node = block::find_node("nvme0n1p2").expect("self-test cache: no nvme0n1p2");
+    assert!(
+        Arc::ptr_eq(&scratch_node.cache, cache),
+        "one cache per disk"
+    );
+    let (offset, length) = (1500 * 512 + 100, 9000);
+    let at = (SCRATCH_START * 512) + offset;
+    let words = |change: u64| -> Vec<u8> {
+        (at & !7..at + length + 8)
+            .step_by(8)
+            .flat_map(|word| (written(word) ^ change).to_le_bytes())
+            .skip((at % 8) as usize)
+            .take(length as usize)
+            .collect()
+    };
+    let (old, new) = (words(0), words(u64::MAX));
+    let on_disk = || {
+        let first = offset / 512;
+        let blocks = (offset + length).div_ceil(512) - first;
+        let bytes = read(&*device("nvme0n1p2"), 0, first, blocks);
+        let skip = (offset - first * 512) as usize;
+        bytes[skip..skip + length as usize].to_vec()
+    };
+    cache
+        .write(scratch_node.start + offset, &new)
+        .expect("self-test cache: write failed");
+    let mut back = alloc::vec![0; length as usize];
+    cache
+        .read(scratch_node.start + offset, &mut back)
+        .expect("self-test cache: read failed");
+    assert!(
+        back == new,
+        "self-test cache: the written bytes are not read back"
+    );
+    assert!(
+        on_disk() == old,
+        "self-test cache: the write reached the disk at once"
+    );
+    assert_eq!(cache.write_back(), Ok(()));
+    assert!(
+        on_disk() == new,
+        "self-test cache: write_back did not write"
+    );
+    // And back to what xtask expects in the image.
+    cache
+        .write(scratch_node.start + offset, &old)
+        .expect("self-test cache: write failed");
+    assert_eq!(cache.write_back(), Ok(()));
+    assert!(
+        on_disk() == old,
+        "self-test cache: write_back did not write"
+    );
+
+    // `BLKFLSBUF`: nothing is in use, so every page goes, with its frame.
+    assert_eq!(cache.drop_pages(), Ok(()));
+    assert_eq!(
+        cache.pages(),
+        0,
+        "self-test cache: pages left after drop_pages"
+    );
+    assert_eq!(
+        ochra_frame::mm::frames::stats().free,
+        free,
+        "self-test cache: dropped pages kept their frames"
+    );
+    log::info!("self-test block cache: ok");
+}
+
 /// How many of the reader tasks are done; see [`spawn_readers`].
 static READERS_DONE: AtomicU32 = AtomicU32::new(0);
-pub const READERS: u32 = 3;
+/// Set once every reader is done and the interrupts are checked.
+static READERS_CHECKED: AtomicBool = AtomicBool::new(false);
+const READERS: u32 = 3;
 
 /// Several tasks read both disks at once, at offsets that differ per task and round: they
 /// share each controller's I/O queue, and every one must get its own data.
@@ -292,7 +470,11 @@ pub fn spawn_readers() {
             check_pattern(&bytes, (PATTERN_START + mix) * 512, disk);
         }
         log::info!("self-test disk reader {number}: {ROUNDS} reads checked");
-        READERS_DONE.fetch_add(1, Ordering::Release);
+        // The last reader checks the interrupts, then reports all of them done.
+        if READERS_DONE.fetch_add(1, Ordering::AcqRel) + 1 == READERS {
+            check_interrupts();
+            READERS_CHECKED.store(true, Ordering::Release);
+        }
         crate::sched::exit_current()
     }
     fn reader_1() -> ! {
@@ -309,8 +491,25 @@ pub fn spawn_readers() {
     crate::sched::spawn("reader 3", reader_3);
 }
 
+/// The readers ran as tasks, so their commands completed by MSI-X interrupt, not by polling
+/// (a lost interrupt would only show as slowness: the tick wakes the waiting task too).
+fn check_interrupts() {
+    let sources = crate::irq::sources();
+    let mut counts = Vec::new();
+    for name in ["nvme0q1", "nvme1q1"] {
+        let count = sources
+            .iter()
+            .find(|(_, source, _)| source == name)
+            .map(|(_, _, count)| *count)
+            .unwrap_or_else(|| panic!("self-test disks: no interrupt vector for {name}"));
+        assert!(count > 0, "self-test disks: no interrupts from {name}");
+        counts.push(format!("{name} {count}"));
+    }
+    log::info!("self-test disk interrupts: ok ({})", counts.join(", "));
+}
+
 pub fn readers_finished() -> bool {
-    READERS_DONE.load(Ordering::Acquire) == READERS
+    READERS_CHECKED.load(Ordering::Acquire)
 }
 
 fn device(name: &str) -> Arc<dyn BlockDevice> {
@@ -342,6 +541,20 @@ fn check_pattern(bytes: &[u8], start: u64, disk: &str) {
             u64::from_le_bytes(*word),
             pattern(offset),
             "self-test disks: wrong data at byte {offset} of {disk}"
+        );
+    }
+}
+
+/// Checks that `bytes`, read from byte `start` of the disk (any byte, not only a word's
+/// first), are the pattern.
+fn check_pattern_bytes(bytes: &[u8], start: u64, disk: &str) {
+    for (index, byte) in bytes.iter().enumerate() {
+        let offset = start + index as u64;
+        let word = pattern(offset & !7).to_le_bytes();
+        assert_eq!(
+            *byte,
+            word[(offset % 8) as usize],
+            "self-test cache: wrong byte at {offset} of {disk}"
         );
     }
 }

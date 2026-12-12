@@ -29,7 +29,7 @@ use ochra_frame::mm::mmio::Mmio;
 use ochra_frame::mm::{FRAME_SIZE, PhysAddr};
 
 use crate::block::{self, BlockDevice, DmaBuffer};
-use crate::errno::{EIO, ENOMEM, Errno};
+use crate::errno::{EIO, ENOMEM, EPERM, Errno};
 use crate::pci::{BarKind, Device};
 use crate::sched;
 
@@ -56,6 +56,8 @@ const ADMIN_CREATE_SQ: u8 = 0x01;
 const ADMIN_CREATE_CQ: u8 = 0x05;
 const ADMIN_IDENTIFY: u8 = 0x06;
 /// NVM commands.
+const NVM_FLUSH: u8 = 0x00;
+const NVM_WRITE: u8 = 0x01;
 const NVM_READ: u8 = 0x02;
 
 /// What Identify returns (the CNS field).
@@ -90,6 +92,10 @@ pub struct Controller {
     failed: AtomicBool,
     /// Whether this is one of QEMU's controllers.
     virtual_disk: bool,
+    /// Whether completions interrupt (MSI-X); otherwise the driver polls.
+    interrupts: AtomicBool,
+    /// Woken by the interrupt handler when a completion queue has new entries.
+    completed: Arc<sched::WaitQueue>,
 }
 
 /// A submission queue and its completion queue.
@@ -193,55 +199,81 @@ impl Controller {
             .write_u32(self.doorbell(queue.id, false), u32::from(queue.tail));
 
         let deadline = crate::time::monotonic() + timeout_ns;
+        let opcode = command.dwords[0] & 0xff;
+        let mut check = || self.check(queue, command_id, opcode, deadline);
+        if self.interrupts.load(Ordering::Acquire) && sched::in_task() {
+            // The interrupt handler wakes `completed`. The tick queue wakes the task too, so
+            // a lost interrupt costs a tick and the deadline is noticed.
+            sched::wait_any(&[&self.completed, crate::time::ticks_queue()], check)
+        } else {
+            loop {
+                if let Some(result) = check() {
+                    return result;
+                }
+                // Let other tasks run meanwhile (before the scheduler starts, this does
+                // nothing).
+                sched::schedule();
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    /// Looks at the completion queue: the result of command `command_id` if it completed,
+    /// a failure if the controller failed or `deadline` passed, `None` if it is still
+    /// running.
+    fn check(
+        &self,
+        queue: &mut Queue,
+        command_id: u16,
+        opcode: u32,
+        deadline: u64,
+    ) -> Option<Result<u32, Failure>> {
         loop {
             let entry = usize::from(queue.head) * 4;
             let status_word = queue.completion.read_u32(entry + 3);
-            if (status_word >> 16) & 1 == u32::from(queue.phase) {
-                // The entry is new; nothing the controller wrote before it may be read
-                // earlier than this.
-                fence(Ordering::Acquire);
-                let result = queue.completion.read_u32(entry);
-                queue.head += 1;
-                if queue.head == queue.entries {
-                    queue.head = 0;
-                    queue.phase = !queue.phase;
-                }
-                self.registers
-                    .write_u32(self.doorbell(queue.id, true), u32::from(queue.head));
-                if status_word & 0xffff != u32::from(command_id) {
-                    // Cannot happen with one command at a time; a confused controller.
-                    warn!(
-                        "{}: completion for unknown command {}",
-                        self.name,
-                        status_word & 0xffff
-                    );
-                    continue;
-                }
-                let status = ((status_word >> 17) & 0x7ff) as u16;
-                return match status {
-                    0 => Ok(result),
-                    status => Err(Failure::Status(status)),
-                };
+            if (status_word >> 16) & 1 != u32::from(queue.phase) {
+                break;
             }
-            if self.registers.read_u32(CSTS) & CSTS_FATAL != 0 {
-                error!("{}: fatal controller error", self.name);
-                self.failed.store(true, Ordering::Release);
-                return Err(Failure::Dead);
+            // The entry is new; nothing the controller wrote before it may be read earlier
+            // than this.
+            fence(Ordering::Acquire);
+            let result = queue.completion.read_u32(entry);
+            queue.head += 1;
+            if queue.head == queue.entries {
+                queue.head = 0;
+                queue.phase = !queue.phase;
             }
-            if crate::time::monotonic() > deadline {
-                error!(
-                    "{}: command {:#04x} on queue {} timed out",
+            self.registers
+                .write_u32(self.doorbell(queue.id, true), u32::from(queue.head));
+            if status_word & 0xffff != u32::from(command_id) {
+                // Cannot happen with one command at a time; a confused controller.
+                warn!(
+                    "{}: completion for unknown command {}",
                     self.name,
-                    command.dwords[0] & 0xff,
-                    queue.id
+                    status_word & 0xffff
                 );
-                self.failed.store(true, Ordering::Release);
-                return Err(Failure::Dead);
+                continue;
             }
-            // Let other tasks run meanwhile (before the scheduler starts, this does nothing).
-            sched::schedule();
-            core::hint::spin_loop();
+            let status = ((status_word >> 17) & 0x7ff) as u16;
+            return Some(match status {
+                0 => Ok(result),
+                status => Err(Failure::Status(status)),
+            });
         }
+        if self.registers.read_u32(CSTS) & CSTS_FATAL != 0 {
+            error!("{}: fatal controller error", self.name);
+            self.failed.store(true, Ordering::Release);
+            return Some(Err(Failure::Dead));
+        }
+        if crate::time::monotonic() > deadline {
+            error!(
+                "{}: command {opcode:#04x} on queue {} timed out",
+                self.name, queue.id
+            );
+            self.failed.store(true, Ordering::Release);
+            return Some(Err(Failure::Dead));
+        }
+        None
     }
 
     /// Runs an admin command without data.
@@ -264,10 +296,17 @@ impl Controller {
         }
     }
 
-    /// Reads `buffer.len()` bytes from `lba` on `namespace`, in commands of at most
-    /// `max_transfer` bytes. On a timeout the buffer is leaked (the controller may still
-    /// write into it).
-    fn read(&self, namespace: &Namespace, lba: u64, buffer: &mut DmaBuffer) -> Result<(), Errno> {
+    /// Moves `buffer.len()` bytes between `buffer` and `namespace`, starting at `lba`
+    /// (`NVM_READ`: into the buffer, `NVM_WRITE`: from it), in commands of at most
+    /// `max_transfer` bytes. On a timeout the buffer is leaked: the controller may still use
+    /// it.
+    fn transfer(
+        &self,
+        namespace: &Namespace,
+        opcode: u8,
+        lba: u64,
+        buffer: &mut DmaBuffer,
+    ) -> Result<(), Errno> {
         let block_size = namespace.block_size as usize;
         let per_command = self.max_transfer / block_size * block_size;
         let mut queue = self.io.lock();
@@ -278,7 +317,7 @@ impl Controller {
             let blocks = (length / block_size) as u64;
             let first_lba = lba + (done / block_size) as u64;
             let (prp1, prp2, list) = describe(buffer, done, length)?;
-            let command = Command::new(NVM_READ, namespace.id).prp(prp1, prp2).args(&[
+            let command = Command::new(opcode, namespace.id).prp(prp1, prp2).args(&[
                 first_lba as u32,
                 (first_lba >> 32) as u32,
                 (blocks - 1) as u32,
@@ -287,8 +326,9 @@ impl Controller {
                 Ok(_) => {}
                 Err(Failure::Status(status)) => {
                     warn!(
-                        "{}: read of {blocks} blocks at {first_lba} failed with status {status:#x}",
-                        namespace.name
+                        "{}: {} of {blocks} blocks at {first_lba} failed with status {status:#x}",
+                        namespace.name,
+                        if opcode == NVM_WRITE { "write" } else { "read" }
                     );
                     return Err(EIO);
                 }
@@ -303,6 +343,21 @@ impl Controller {
             done += length;
         }
         Ok(())
+    }
+
+    /// Makes everything written to `namespace` so far durable (out of the controller's
+    /// volatile write cache, if it has one).
+    fn flush(&self, namespace: &Namespace) -> Result<(), Errno> {
+        let mut queue = self.io.lock();
+        let queue = queue.as_mut().ok_or(EIO)?;
+        match self.run(queue, Command::new(NVM_FLUSH, namespace.id), IO_TIMEOUT_NS) {
+            Ok(_) => Ok(()),
+            Err(Failure::Status(status)) => {
+                warn!("{}: flush failed with status {status:#x}", namespace.name);
+                Err(EIO)
+            }
+            Err(_) => Err(EIO),
+        }
     }
 }
 
@@ -336,6 +391,8 @@ pub struct Namespace {
     name: String,
     block_size: u32,
     blocks: u64,
+    /// The namespace says it is write-protected (QEMU: a read-only drive).
+    write_protected: bool,
 }
 
 impl BlockDevice for Namespace {
@@ -352,12 +409,27 @@ impl BlockDevice for Namespace {
     }
 
     fn writable(&self) -> bool {
-        self.controller.virtual_disk
+        self.controller.virtual_disk && !self.write_protected
     }
 
     fn read(&self, lba: u64, buffer: &mut DmaBuffer) -> Result<(), Errno> {
         block::blocks_in(self, lba, buffer)?;
-        self.controller.read(self, lba, buffer)
+        self.controller.transfer(self, NVM_READ, lba, buffer)
+    }
+
+    fn write(&self, lba: u64, buffer: &mut DmaBuffer) -> Result<(), Errno> {
+        block::blocks_in(self, lba, buffer)?;
+        if !self.writable() {
+            return Err(EPERM);
+        }
+        self.controller.transfer(self, NVM_WRITE, lba, buffer)
+    }
+
+    fn flush(&self) -> Result<(), Errno> {
+        if !self.writable() {
+            return Ok(());
+        }
+        self.controller.flush(self)
     }
 }
 
@@ -418,16 +490,25 @@ fn start(device: &Device, name: &str) -> Result<Vec<Arc<dyn BlockDevice>>, Strin
         max_transfer: MAX_TRANSFER,
         failed: AtomicBool::new(false),
         virtual_disk: device.vendor == QEMU_VENDOR,
+        interrupts: AtomicBool::new(false),
+        completed: Arc::new(sched::WaitQueue::new()),
     };
-    match set_up(&mut controller, ready_timeout_ns, min_page, entries) {
+    match set_up(&mut controller, device, ready_timeout_ns, min_page, entries) {
         Ok(namespace_ids) => {
             let controller = Arc::new(controller);
             let mut disks: Vec<Arc<dyn BlockDevice>> = Vec::new();
             for id in namespace_ids {
                 match identify_namespace(&controller, id) {
                     Ok(Some(namespace)) => {
+                        let access = if namespace.writable() {
+                            "writable"
+                        } else if namespace.write_protected {
+                            "read-only (write-protected)"
+                        } else {
+                            "read-only (not a QEMU disk)"
+                        };
                         info!(
-                            "{}: {} blocks of {} bytes ({} MiB)",
+                            "{}: {} blocks of {} bytes ({} MiB), {access}",
                             namespace.name,
                             namespace.blocks,
                             namespace.block_size,
@@ -454,6 +535,7 @@ fn start(device: &Device, name: &str) -> Result<Vec<Arc<dyn BlockDevice>>, Strin
 /// IDs of the active namespaces.
 fn set_up(
     controller: &mut Controller,
+    device: &Device,
     ready_timeout_ns: u64,
     min_page: u64,
     entries: u16,
@@ -476,24 +558,22 @@ fn set_up(
     let namespace_count = identify.read_u32(516 / 4);
     info!(
         "{name}: {model} (serial {serial}, firmware {firmware}), NVMe {}.{}, \
-         up to {} KiB per command, {}",
+         up to {} KiB per command",
         version >> 16,
         (version >> 8) & 0xff,
-        controller.max_transfer / 1024,
-        if controller.virtual_disk {
-            "writable (QEMU disk)"
-        } else {
-            "read-only (not a QEMU disk)"
-        }
+        controller.max_transfer / 1024
     );
+
+    let interrupts = set_up_interrupts(controller, device);
 
     // The I/O queues: the completion queue first, then the submission queue that uses it.
     let io = Queue::new(1, entries).ok_or("out of memory")?;
     let size = u32::from(entries - 1);
+    // Physically contiguous (bit 0); with interrupts, enabled (bit 1) on MSI-X entry 1.
+    let flags = if interrupts { 1 | 1 << 1 | 1 << 16 } else { 1 };
     let completion_queue = Command::new(ADMIN_CREATE_CQ, 0)
         .prp(io.completion.address(), PhysAddr(0))
-        // Queue 1 of `entries`; physically contiguous (bit 0), no interrupts yet.
-        .args(&[size << 16 | 1, 1]);
+        .args(&[size << 16 | 1, flags]);
     let submission_queue = Command::new(ADMIN_CREATE_SQ, 0)
         .prp(io.submission.address(), PhysAddr(0))
         // Queue 1 of `entries`; its completions go to queue 1, physically contiguous.
@@ -504,6 +584,7 @@ fn set_up(
         return Err(String::from("cannot create the I/O queues"));
     }
     *controller.io.lock() = Some(io);
+    controller.interrupts.store(interrupts, Ordering::Release);
 
     // The active namespaces (a list of up to 1024 IDs, ended by 0).
     let ids = match controller
@@ -518,6 +599,50 @@ fn set_up(
         Err(_) => return Err(String::from("Identify failed")),
     };
     Ok(ids)
+}
+
+/// Points MSI-X entry 0 (the admin queue's, always) and entry 1 (the I/O queue's) at vectors
+/// of their own, on the boot CPU, and enables MSI-X. Returns whether that worked; without,
+/// the driver polls.
+fn set_up_interrupts(controller: &Controller, device: &Device) -> bool {
+    let name = &controller.name;
+    let msix = match device.msix() {
+        Some(Ok(msix)) if msix.entries() >= 2 => msix,
+        Some(Ok(_)) => {
+            warn!("{name}: fewer than 2 MSI-X entries; polling");
+            return false;
+        }
+        Some(Err(problem)) => {
+            warn!("{name}: {problem}; polling");
+            return false;
+        }
+        None => {
+            warn!("{name}: no MSI-X; polling");
+            return false;
+        }
+    };
+    let mut vectors = Vec::new();
+    for queue in 0..2 {
+        let completed = controller.completed.clone();
+        let handler = Arc::new(move || completed.wake_all());
+        match crate::irq::allocate(format!("{name}q{queue}"), handler) {
+            Some(vector) => vectors.push(vector),
+            None => {
+                warn!("{name}: no free interrupt vector; polling");
+                return false;
+            }
+        }
+    }
+    let apic_id = ochra_frame::cpu_local::apic_id();
+    for (entry, vector) in vectors.iter().enumerate() {
+        msix.set(entry as u16, apic_id, *vector);
+    }
+    msix.enable();
+    info!(
+        "{name}: MSI-X, vector {:#x} for the admin queue, {:#x} for I/O",
+        vectors[0], vectors[1]
+    );
+    true
 }
 
 /// Reads a namespace's size and block format. `None` for an inactive namespace.
@@ -543,12 +668,15 @@ fn identify_namespace(controller: &Arc<Controller>, id: u32) -> Result<Option<Na
     if !(9..=12).contains(&block_shift) {
         return Err(format!("blocks of 2^{block_shift} bytes are not supported"));
     }
+    // NSATTR bit 0: write-protected.
+    let write_protected = byte(&page, 99) & 1 != 0;
     Ok(Some(Namespace {
         controller: controller.clone(),
         id,
         name: format!("{}n{id}", controller.name),
         block_size: 1 << block_shift,
         blocks,
+        write_protected,
     }))
 }
 

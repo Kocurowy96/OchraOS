@@ -211,7 +211,7 @@ pub fn mknod(path: u64, file_mode: u64, device: u64) -> SyscallResult {
 }
 
 /// `mknodat(dirfd, pathname, mode, dev)`: a regular file (type 0 too) or, for root, a
-/// character device node. FIFOs, sockets and block devices cannot be made yet.
+/// character or block device node. FIFOs and sockets cannot be made yet.
 pub fn mknodat(dirfd: i32, path: u64, file_mode: u64, device: u64) -> SyscallResult {
     let file_mode = file_mode as u32;
     let path = read_path(path)?;
@@ -220,6 +220,7 @@ pub fn mknodat(dirfd: i32, path: u64, file_mode: u64, device: u64) -> SyscallRes
     let node = match file_mode & mode::TYPE {
         0 | mode::REGULAR => NewNode::Regular,
         mode::CHARACTER_DEVICE if credentials.is_root() => NewNode::CharacterDevice(device),
+        mode::BLOCK_DEVICE if credentials.is_root() => NewNode::BlockDevice(device),
         mode::CHARACTER_DEVICE | mode::BLOCK_DEVICE => return Err(EPERM),
         mode::DIRECTORY | mode::SYMLINK => return Err(EINVAL),
         _ => return Err(crate::errno::EOPNOTSUPP),

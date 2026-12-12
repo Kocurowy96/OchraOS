@@ -13,9 +13,11 @@ use crate::errno::{EBADF, EFAULT, EINVAL, ENOTTY, EPIPE, Errno};
 use crate::file::{self, Descriptor, MAX_DESCRIPTORS, OpenFile, flags};
 use crate::signal::{self, Info, SIGPIPE};
 
-/// Most bytes one `read` or `write` moves; the caller sees a short count and goes on with
-/// the rest, as POSIX allows.
+/// Most bytes copied through the kernel at once. A larger `read` or `write` goes on in more
+/// pieces of this size, so the caller gets all of it, as on Linux (`MAX_RW_COUNT` is 2 GiB).
 const MAX_TRANSFER: usize = 64 * 1024;
+/// Linux's `MAX_RW_COUNT`: one `read` or `write` moves at most this (2 GiB less a page).
+const MAX_RW_COUNT: u64 = 0x7fff_f000;
 /// Linux's `UIO_MAXIOV`: most pieces in one `readv`/`writev`.
 const MAX_PIECES: u64 = 1024;
 
@@ -28,13 +30,29 @@ fn open_file(fd: u64) -> Result<alloc::sync::Arc<OpenFile>, Errno> {
     }
 }
 
-/// `read(fd, buf, count)`.
+/// `read(fd, buf, count)`. Read in pieces of `MAX_TRANSFER`; after a full piece the next
+/// one does not block, so a file or disk gives everything asked for, and a pipe or terminal
+/// what it has now (as on Linux, where a read that got some bytes does not wait for more).
 pub fn read(fd: u64, buffer: u64, count: u64) -> SyscallResult {
     let file = open_file(fd)?;
-    let mut bytes = vec![0; (count as usize).min(MAX_TRANSFER)];
-    let read = file.file.read(&mut bytes, file.nonblocking())?;
-    write_user(buffer, &bytes[..read])?;
-    Ok(read as u64)
+    let count = count.min(MAX_RW_COUNT);
+    let mut done: u64 = 0;
+    loop {
+        let piece = ((count - done) as usize).min(MAX_TRANSFER);
+        let mut bytes = vec![0; piece];
+        let nonblocking = file.nonblocking() || done > 0;
+        let read = match file.file.read(&mut bytes, nonblocking) {
+            Ok(read) => read,
+            // An error after some bytes went through shows on the next call.
+            Err(_) if done > 0 => return Ok(done),
+            Err(error) => return Err(error),
+        };
+        write_user(buffer + done, &bytes[..read])?;
+        done += read as u64;
+        if read < piece || done == count {
+            return Ok(done);
+        }
+    }
 }
 
 /// A write to a pipe that nobody reads fails with `EPIPE` and also sends `SIGPIPE` to the
@@ -60,6 +78,7 @@ pub fn write(fd: u64, buffer: u64, count: u64) -> SyscallResult {
 
 fn write_all(fd: u64, buffer: u64, count: u64) -> SyscallResult {
     let file = open_file(fd)?;
+    let count = count.min(MAX_RW_COUNT);
     let mut done: u64 = 0;
     loop {
         let piece = ((count - done) as usize).min(MAX_TRANSFER);
@@ -158,28 +177,54 @@ pub fn lseek(fd: u64, offset: u64, whence: u64) -> SyscallResult {
     file.file.seek(offset as i64, whence)
 }
 
-/// `pread64(fd, buf, count, offset)`.
+/// `pread64(fd, buf, count, offset)`, in pieces of `MAX_TRANSFER` until a short one.
 pub fn pread64(fd: u64, buffer: u64, count: u64, offset: u64) -> SyscallResult {
     if (offset as i64) < 0 {
         return Err(EINVAL);
     }
     let file = open_file(fd)?;
-    let mut bytes = vec![0; (count as usize).min(MAX_TRANSFER)];
-    let read = file.file.read_at(&mut bytes, offset)?;
-    write_user(buffer, &bytes[..read])?;
-    Ok(read as u64)
+    let count = count.min(MAX_RW_COUNT);
+    let mut done: u64 = 0;
+    loop {
+        let piece = ((count - done) as usize).min(MAX_TRANSFER);
+        let mut bytes = vec![0; piece];
+        let read = match file.file.read_at(&mut bytes, offset + done) {
+            Ok(read) => read,
+            Err(_) if done > 0 => return Ok(done),
+            Err(error) => return Err(error),
+        };
+        write_user(buffer + done, &bytes[..read])?;
+        done += read as u64;
+        if read < piece || done == count {
+            return Ok(done);
+        }
+    }
 }
 
-/// `pwrite64(fd, buf, count, offset)`.
+/// `pwrite64(fd, buf, count, offset)`, in pieces of `MAX_TRANSFER` until a short one.
 pub fn pwrite64(fd: u64, buffer: u64, count: u64, offset: u64) -> SyscallResult {
     if (offset as i64) < 0 {
         return Err(EINVAL);
     }
     let file = open_file(fd)?;
-    let mut bytes = vec![0; (count as usize).min(MAX_TRANSFER)];
-    read_user(&mut bytes, buffer)?;
-    let written = file.file.write_at(&bytes, offset)?;
-    Ok(written as u64)
+    let count = count.min(MAX_RW_COUNT);
+    let mut done: u64 = 0;
+    loop {
+        let piece = ((count - done) as usize).min(MAX_TRANSFER);
+        let mut bytes = vec![0; piece];
+        let result = read_user(&mut bytes, buffer + done)
+            .and_then(|()| file.file.write_at(&bytes, offset + done));
+        match result {
+            Ok(written) => {
+                done += written as u64;
+                if written < piece || done == count {
+                    return Ok(done);
+                }
+            }
+            Err(_) if done > 0 => return Ok(done),
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// `fstat(fd, statbuf)`.
@@ -199,10 +244,25 @@ pub fn ftruncate(fd: u64, length: u64) -> SyscallResult {
     Ok(0)
 }
 
-/// `fsync(fd)`, `fdatasync(fd)` and `syncfs(fd)`: every filesystem is in memory, so there is
-/// nothing to write back yet; only the descriptor is checked.
+/// `fsync(fd)` and `fdatasync(fd)`: the file writes back what was written to it (a block
+/// device its disk's cache; files in memory have nothing to do).
 pub fn fsync(fd: u64) -> SyscallResult {
+    open_file(fd)?.file.sync()?;
+    Ok(0)
+}
+
+/// `syncfs(fd)`: every filesystem is in memory (block device nodes live in the `/dev`
+/// tmpfs, whose `syncfs` does not touch the disks, as on Linux), so only the descriptor is
+/// checked.
+pub fn syncfs(fd: u64) -> SyscallResult {
     open_file(fd)?;
+    Ok(0)
+}
+
+/// `sync()`: every disk's cache is written back. It cannot fail (as on Linux, errors are
+/// only logged).
+pub fn sync() -> SyscallResult {
+    let _ = crate::block::sync_all();
     Ok(0)
 }
 

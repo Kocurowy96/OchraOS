@@ -49,16 +49,21 @@ const BOOT: &[&str] = &[
     "heap:",
     "interrupts: legacy PIC masked, local APIC in",
     "timer: local APIC timer at 100 Hz",
-    // The test disks (`disk.rs`) as two NVMe controllers; the second one's primary GPT
-    // header is damaged.
+    // The test disks (`disk.rs`) as two NVMe controllers; the second one claims to be
+    // Intel's, and its disk's primary GPT header is damaged.
     "acpi: revision 2",
+    "ioapic: GSIs 0..=23 masked",
+    "ttyS0: input by interrupt (IRQ 4, GSI 4",
     "pci: 8 functions on 1 buses",
     "nvme0: QEMU NVMe Ctrl (serial OCHRA-DISK-0",
-    "up to 512 KiB per command, writable (QEMU disk)",
-    "nvme0n1: 131072 blocks of 512 bytes (64 MiB)",
+    "up to 512 KiB per command",
+    "nvme0: MSI-X, vector",
+    "nvme0n1: 131072 blocks of 512 bytes (64 MiB), writable",
     "nvme0n1: GPT (primary header), 3 partitions: nvme0n1p1 \"ochra-pattern\" 16384 KiB",
     "nvme1: QEMU NVMe Ctrl (serial OCHRA-DISK-1",
     "up to 16 KiB per command",
+    "nvme1: MSI-X, vector",
+    "nvme1n1: 131072 blocks of 512 bytes (64 MiB), read-only (not a QEMU disk)",
     "nvme1n1: the primary GPT header is bad (the header CRC32 does not match); using the backup",
     "nvme1n1: GPT (backup header), 3 partitions",
     "storage: 8 block devices",
@@ -73,6 +78,7 @@ const BOOT: &[&str] = &[
     "self-test acpi: ok",
     "self-test pci: ok",
     "self-test block layer: ok",
+    "self-test block cache: ok",
     "self-test disks: ok",
     "breakpoint (int3) at",
 ];
@@ -98,6 +104,20 @@ const CASES: &[Case] = &[
             "init: here-document with 42",
             "init: files ochra tree/branch tree/link note",
             "init: /tmp holds 2 entries again",
+            // The disks: /proc/partitions as Linux formats it, the block device files, and
+            // the pattern partitions read whole (their checksums: `check_partition_sums`).
+            "major minor  #blocks  name",
+            " 259        0      65536 nvme0n1",
+            " 259        1      16384 nvme0n1p1",
+            " 259        2       8192 nvme0n1p2",
+            " 259        3      38912 nvme0n1p3",
+            " 259        4      65536 nvme1n1",
+            " 259        5      16384 nvme1n1p1",
+            " 259        6       8192 nvme1n1p2",
+            " 259        7      38912 nvme1n1p3",
+            "blockdev: all 62 checks passed",
+            "init: nvme0n1p1 sha256 ",
+            "init: nvme1n1p1 sha256 ",
             "init: checks done",
             "init: starting a shell",
             // Job control on the console: Ctrl-C, Ctrl-Z, jobs, fg.
@@ -127,6 +147,9 @@ const CASES: &[Case] = &[
             "self-test disk reader 1: 40 reads checked",
             "self-test disk reader 2: 40 reads checked",
             "self-test disk reader 3: 40 reads checked",
+            "self-test disk interrupts: ok",
+            // The keys typed on the console came by interrupt.
+            "ttyS0: first input interrupt",
             "boot finished, idling",
         ],
     },
@@ -406,6 +429,7 @@ pub fn run() -> Result<()> {
         image::create(&image, &kernel, &bootloader, &initramfs, case.command_line)?;
         step(&format!("test {}: booting", case.name));
         let typing = TYPING.iter().find(|typing| typing.case == case.name);
+        disks.refresh()?;
         let (log, qemu_errors) = boot(&image, &disks, case.qemu_args, typing)?;
         std::fs::write(build_dir()?.join(format!("test-{}.log", case.name)), &log)?;
         kernel_addresses.extend(kernel_virtual_address(&log));
@@ -416,7 +440,13 @@ pub fn run() -> Result<()> {
             _ => {}
         }
 
-        match check(case, &log) {
+        // What the kernel wrote must be on the disk, and nothing else may have changed.
+        let disk = if log.contains("self-test disks: ok") {
+            disks.check_writes()
+        } else {
+            Ok(())
+        };
+        match check(case, &log).and(disk.map_err(|problem| format!("disk image: {problem}"))) {
             Ok(()) => eprintln!("    ok"),
             Err(problem) => {
                 eprintln!("    FAILED: {problem}");
@@ -459,6 +489,16 @@ pub fn run() -> Result<()> {
         }
     }
 
+    // Stage 3: a partition read whole through /dev is what the host sees in the image.
+    step("test disks: partitions read through /dev match the image");
+    match check_partition_sums(&boot_log, &disks.pattern_sha256()?) {
+        Ok(()) => eprintln!("    ok (nvme0n1p1 and nvme1n1p1)"),
+        Err(problem) => {
+            eprintln!("    FAILED: {problem}");
+            failed.push("disks");
+        }
+    }
+
     // Stage 2: Linux programs behave the same on OchraOS as on Linux.
     step("test linux abi: user programs give the same results as on the host");
     let tests: Vec<&userspace::Program> = programs
@@ -489,7 +529,7 @@ pub fn run() -> Result<()> {
     }
 
     if failed.is_empty() {
-        step(&format!("all {} tests passed", CASES.len() + 4));
+        step(&format!("all {} tests passed", CASES.len() + 5));
         Ok(())
     } else {
         Err(format!(
@@ -498,6 +538,23 @@ pub fn run() -> Result<()> {
         )
         .into())
     }
+}
+
+/// The SHA-256 sums `/init` printed for the pattern partitions of both disks (read whole
+/// with `dd`) must be `expected`, the host's sum of that partition in the image.
+fn check_partition_sums(log: &str, expected: &str) -> std::result::Result<(), String> {
+    let log = strip_ansi(log);
+    for partition in ["nvme0n1p1", "nvme1n1p1"] {
+        let prefix = format!("init: {partition} sha256 ");
+        let sum = log
+            .lines()
+            .find_map(|line| line.split_once(&prefix).map(|(_, sum)| sum.trim()))
+            .ok_or(format!("no sum for {partition} in the boot log"))?;
+        if sum != expected {
+            return Err(format!("{partition}: {sum}, the image has {expected}"));
+        }
+    }
+    Ok(())
 }
 
 /// How a test program ended and what it wrote to stdout.

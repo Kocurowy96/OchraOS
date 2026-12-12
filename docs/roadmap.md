@@ -111,9 +111,9 @@ Checklist:
         with polling (reads, PRP lists, splitting by `MDTS`, timeouts); block devices with
         bounds checks that cannot overflow; GPT with CRC32 and the backup header; test disks
         made by `sfdisk` without root
-  - [ ] P3b: MSI-X and the I/O APIC (serial input by interrupt); writing and flushing, on
+  - [x] P3b: MSI-X and the I/O APIC (serial input by interrupt); writing and flushing, on
         QEMU's disks only; block cache with writeback; block device files, their ioctls,
-        `/proc/partitions`
+        `/proc/partitions`; `fsync`, `fdatasync`, `syncfs`, `sync`
   - [ ] P3c: AHCI with MSI; the ext4 partition made by `mkfs.ext4 -d` (every feature given
         with `-O`, fixed UUID, hash seed and time), `e2fsck -fn` in CI; final tests
 - [ ] P4: ext2 (read and write), then ext4 (extents, 64bit, flex_bg, metadata checksums),
@@ -148,7 +148,9 @@ next one, and tests a part of the system OchraWM will need:
 
 ## Stage 7 — Desktop applications
 
-Wine, audio (PipeWire), USB, Arch packages, A/B updates, installer, Ochra Welcome.
+Wine, audio (PipeWire), USB, Arch packages, A/B updates, installer, Ochra Welcome. Ideas
+for this stage or later (`docs/architecture.md`): the `ochra-boot` picker, and
+`ochra-forge` for custom ISOs.
 
 **Done when:** a simple Windows program runs through Wine.
 

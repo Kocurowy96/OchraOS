@@ -24,7 +24,8 @@
 //!
 //! "Sleeping" means: about to block, but still running. A wake-up that comes in that window
 //! (from another CPU, or an interrupt) simply cancels the sleep, so it is never lost; a
-//! timer tick in that window queues the task as if it had been woken. Only a
+//! timer tick in that window queues the task as if it had been woken. A task registers in
+//! wait queues only once it is sleeping, so no wake-up can reach it before then. Only a
 //! "Blocked" task is off the CPU and out of the queue; waking it puts it back in the queue,
 //! and `task::switch_to` makes the next CPU wait until the old one has really left it.
 
@@ -179,6 +180,12 @@ pub fn spawn_fork(
     let task = task::fork_user("user", space, context, Some(Thread::new(Some(process))));
     enqueue(task.clone());
     task
+}
+
+/// Whether the code runs in a task (and so may sleep), rather than on the boot path before
+/// the scheduler starts.
+pub fn in_task() -> bool {
+    task::current().is_some()
 }
 
 /// Set by the boot CPU once the first tasks are queued; the other CPUs wait for it.
@@ -351,9 +358,11 @@ pub fn exit_current() -> ! {
 
 /// Tasks waiting for something (data in a pipe, a child to exit…).
 ///
-/// The waiter checks its condition, registers, marks itself sleeping, and checks again
+/// The waiter checks its condition, marks itself sleeping, registers, and checks again
 /// before it blocks; whoever makes the condition true does so *before* calling
-/// [`WaitQueue::wake_all`]. So a wake-up can never fall between the check and the block.
+/// [`WaitQueue::wake_all`]. So a wake-up can never fall between the check and the block,
+/// and a registration is never used up while the task is not yet sleeping (see
+/// [`wait_any`]).
 pub struct WaitQueue {
     waiters: IrqMutex<Vec<Arc<Task>>>,
 }
@@ -373,8 +382,9 @@ impl WaitQueue {
                 return value;
             }
             let current = task::current().expect("only tasks wait");
-            self.waiters.lock().push(current.clone());
+            // Sleeping *before* registering: see `wait_any`.
             prepare_sleep(&current);
+            self.waiters.lock().push(current.clone());
             if let Some(value) = ready() {
                 cancel_sleep(&current);
                 self.remove(&current);
@@ -422,13 +432,20 @@ impl WaitQueue {
 /// The task is registered in every queue *before* `ready` runs, so an event that comes
 /// while the registration goes on is never lost: either `ready` sees it, or the event's
 /// `wake_all` finds the task in its queue and cancels the sleep.
+///
+/// It is marked sleeping *before* it registers. `wake_all` takes the task out of the queue
+/// whatever its state, and waking a task that is not sleeping does nothing; so a wake-up
+/// that came between registering and `prepare_sleep` (from another CPU, or while the task
+/// was preempted) used the registration up for nothing. Where the condition can be taken
+/// back by someone else before `ready` runs (a lock another task grabs), the task then slept
+/// with no registration left to wake it.
 pub fn wait_any<T>(queues: &[&WaitQueue], mut ready: impl FnMut() -> Option<T>) -> T {
     let current = task::current().expect("only tasks wait");
     loop {
+        prepare_sleep(&current);
         for queue in queues {
             queue.register(&current);
         }
-        prepare_sleep(&current);
         let value = ready();
         if value.is_some() {
             cancel_sleep(&current);

@@ -58,6 +58,18 @@ rm -r tree
 echo "init: /tmp holds $(ls -a /tmp | wc -l) entries again"
 cd /
 
+# Disks, when the test disks of `cargo xtask` are there: the partitions the kernel found, the
+# block device files (/checks/blockdev checks its own results), and the pattern partition of
+# both disks read whole through /dev, whose checksums xtask compares with the disk image.
+if [ -e /dev/nvme0n1p1 ]; then
+    cat /proc/partitions
+    /checks/blockdev
+    for partition in nvme0n1p1 nvme1n1p1; do
+        set -- $(dd if=/dev/$partition bs=65536 2>/dev/null | sha256sum)
+        echo "init: $partition sha256 $1"
+    done
+fi
+
 echo "init: checks done"
 while true; do
     echo "init: starting a shell"

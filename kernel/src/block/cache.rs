@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! The block cache: a disk's contents in memory, in 4 KiB pages (see `docs/storage.md`).
+//!
+//! There is one cache per disk, keyed by byte offset on the disk, so a disk and its
+//! partitions always see the same data. A page is read from the disk the first time it is
+//! needed; a write only changes the page and marks it dirty. Dirty pages go to the disk on
+//! [`Cache::write_back`]: when someone asks (`fsync`, `sync`, `BLKFLSBUF`) and every few
+//! seconds from the `writeback` task.
+//!
+//! Locking: the map of pages is locked only to find or add a page. Each page has a lock of
+//! its own, held while it is read from or written to the disk, so a task waiting for one
+//! page never holds up requests for others.
+
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use log::warn;
+
+use super::{BlockDevice, DmaBuffer};
+use crate::errno::Errno;
+use crate::sched::Mutex;
+
+pub const PAGE_SIZE: u64 = 4096;
+
+/// Pages a cache keeps before it drops the ones used longest ago: 8 MiB. Enough for the
+/// metadata of a filesystem (P4); reading a whole disk through `/dev` then costs no more.
+pub const MAX_PAGES: usize = 2048;
+
+/// When full, a cache drops pages down to this, not just one below the limit: finding the
+/// pages used longest ago sorts the whole map, which should not happen on every new page.
+const SHRINK_TO: usize = MAX_PAGES - MAX_PAGES / 8;
+
+pub struct Cache {
+    disk: Arc<dyn BlockDevice>,
+    pages: Mutex<BTreeMap<u64, Arc<Page>>>,
+    /// Counts uses, to tell which page was used longest ago.
+    clock: AtomicU64,
+}
+
+struct Page {
+    /// The page's bytes; `None` until read from the disk (or fully written).
+    data: Mutex<Option<DmaBuffer>>,
+    /// Changed in memory, not yet on the disk. Set and cleared with `data` locked; read
+    /// without the lock when deciding what to drop.
+    dirty: AtomicBool,
+    /// The clock when the page was last used.
+    last_used: AtomicU64,
+}
+
+impl Cache {
+    pub fn new(disk: Arc<dyn BlockDevice>) -> Arc<Self> {
+        Arc::new(Self {
+            disk,
+            pages: Mutex::new(BTreeMap::new()),
+            clock: AtomicU64::new(0),
+        })
+    }
+
+    /// Copies `out.len()` bytes from byte `offset` of the disk into `out`. The caller has
+    /// checked that they are on the disk.
+    pub fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), Errno> {
+        let mut done = 0;
+        while done < out.len() {
+            let position = offset + done as u64;
+            let (index, in_page) = (position / PAGE_SIZE, (position % PAGE_SIZE) as usize);
+            let piece = (PAGE_SIZE as usize - in_page).min(out.len() - done);
+            let page = self.page(index);
+            let mut data = page.data.lock();
+            let buffer = self.load(index, &mut data, false)?;
+            buffer.read(in_page, &mut out[done..done + piece]);
+            done += piece;
+        }
+        Ok(())
+    }
+
+    /// Copies `data` to byte `offset` of the disk, in the cache: the pages become dirty. The
+    /// caller has checked that the bytes are on the disk and that it may be written.
+    pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), Errno> {
+        let mut done = 0;
+        while done < data.len() {
+            let position = offset + done as u64;
+            let (index, in_page) = (position / PAGE_SIZE, (position % PAGE_SIZE) as usize);
+            let piece = (PAGE_SIZE as usize - in_page).min(data.len() - done);
+            let page = self.page(index);
+            let mut page_data = page.data.lock();
+            // A write of a whole page needs nothing from the disk.
+            let whole = piece == self.page_length(index);
+            let buffer = self.load(index, &mut page_data, whole)?;
+            buffer.write(in_page, &data[done..done + piece]);
+            page.dirty.store(true, Ordering::Relaxed);
+            done += piece;
+        }
+        Ok(())
+    }
+
+    /// Writes every dirty page to the disk, then flushes the disk. Pages that could not be
+    /// written stay dirty, and the error is returned.
+    pub fn write_back(&self) -> Result<(), Errno> {
+        let pages: Vec<(u64, Arc<Page>)> = self
+            .pages
+            .lock()
+            .iter()
+            .map(|(index, page)| (*index, page.clone()))
+            .collect();
+        let mut result = Ok(());
+        for (index, page) in pages {
+            if let Err(errno) = self.store(index, &page) {
+                result = Err(errno);
+            }
+        }
+        result.and(self.disk.flush())
+    }
+
+    /// Writes back, then forgets every page no one uses (`BLKFLSBUF`): the next read comes
+    /// from the disk.
+    pub fn drop_pages(&self) -> Result<(), Errno> {
+        self.write_back()?;
+        self.pages
+            .lock()
+            .retain(|_, page| Arc::strong_count(page) > 1 || page.dirty.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    /// Pages in the cache now (for the self-tests).
+    #[cfg_attr(
+        not(feature = "selftest"),
+        expect(dead_code, reason = "only the self-tests look")
+    )]
+    pub fn pages(&self) -> usize {
+        self.pages.lock().len()
+    }
+
+    /// The page with this index, added (empty) if it is not in the cache. Makes room first
+    /// if the cache is full.
+    fn page(&self, index: u64) -> Arc<Page> {
+        let now = self.clock.fetch_add(1, Ordering::Relaxed);
+        let (page, full) = {
+            let mut pages = self.pages.lock();
+            let page = pages
+                .entry(index)
+                .or_insert_with(|| {
+                    Arc::new(Page {
+                        data: Mutex::new(None),
+                        dirty: AtomicBool::new(false),
+                        last_used: AtomicU64::new(now),
+                    })
+                })
+                .clone();
+            (page, pages.len() > MAX_PAGES)
+        };
+        page.last_used.store(now, Ordering::Relaxed);
+        if full {
+            self.shrink();
+        }
+        page
+    }
+
+    /// Drops the pages used longest ago until the cache is down to [`SHRINK_TO`], writing
+    /// dirty ones back first. Pages someone is using are kept.
+    fn shrink(&self) {
+        let victims: Vec<(u64, Arc<Page>)> = {
+            let pages = self.pages.lock();
+            let excess = pages.len().saturating_sub(SHRINK_TO);
+            let mut unused: Vec<(u64, Arc<Page>)> = pages
+                .iter()
+                .filter(|(_, page)| Arc::strong_count(page) == 1)
+                .map(|(index, page)| (*index, page.clone()))
+                .collect();
+            unused.sort_unstable_by_key(|(_, page)| page.last_used.load(Ordering::Relaxed));
+            unused.truncate(excess);
+            unused
+        };
+        for (index, page) in victims {
+            if self.store(index, &page).is_err() {
+                continue;
+            }
+            let mut pages = self.pages.lock();
+            // Only if no one took it meanwhile (the map and `page` hold the two references;
+            // taking one needs the map's lock, held now) and no one dirtied it again.
+            if Arc::strong_count(&page) == 2 && !page.dirty.load(Ordering::Relaxed) {
+                pages.remove(&index);
+            }
+        }
+    }
+
+    /// Bytes of page `index` that are on the disk: all of it, except at the end of a disk
+    /// whose size is not a multiple of the page size.
+    fn page_length(&self, index: u64) -> usize {
+        let start = index * PAGE_SIZE;
+        PAGE_SIZE.min(self.disk.size().saturating_sub(start)) as usize
+    }
+
+    /// Page `index`'s bytes, read from the disk if they are not in memory yet; with
+    /// `overwrite`, only room for them (the caller replaces all of them).
+    fn load<'a>(
+        &self,
+        index: u64,
+        data: &'a mut Option<DmaBuffer>,
+        overwrite: bool,
+    ) -> Result<&'a mut DmaBuffer, Errno> {
+        if data.is_none() {
+            let mut buffer = DmaBuffer::new(0, self.page_length(index))?;
+            if !overwrite {
+                let lba = index * PAGE_SIZE / u64::from(self.disk.block_size());
+                self.disk.read(lba, &mut buffer)?;
+            }
+            *data = Some(buffer);
+        }
+        Ok(data.as_mut().expect("just filled"))
+    }
+
+    /// Writes page `index` to the disk if it is dirty.
+    fn store(&self, index: u64, page: &Page) -> Result<(), Errno> {
+        let mut data = page.data.lock();
+        if !page.dirty.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let buffer = data.as_mut().expect("a dirty page has its bytes");
+        let lba = index * PAGE_SIZE / u64::from(self.disk.block_size());
+        match self.disk.write(lba, buffer) {
+            Ok(()) => {
+                page.dirty.store(false, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(errno) => {
+                warn!(
+                    "{}: writing back the page at byte {} failed (errno {errno})",
+                    self.disk.name(),
+                    index * PAGE_SIZE
+                );
+                if buffer.len() == 0 {
+                    // The driver gave up on the disk and leaked the bytes: they are lost.
+                    *data = None;
+                    page.dirty.store(false, Ordering::Relaxed);
+                }
+                Err(errno)
+            }
+        }
+    }
+}
