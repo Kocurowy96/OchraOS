@@ -38,6 +38,10 @@ pub struct Cache {
     pages: Mutex<BTreeMap<u64, Arc<Page>>>,
     /// Counts uses, to tell which page was used longest ago.
     clock: AtomicU64,
+    /// Pages went to the disk since its last flush: they may be only in the disk's volatile
+    /// cache. Without it, [`write_back`](Self::write_back) does not flush, so the
+    /// `writeback` task leaves a disk nobody wrote alone.
+    unflushed: AtomicBool,
 }
 
 struct Page {
@@ -56,6 +60,7 @@ impl Cache {
             disk,
             pages: Mutex::new(BTreeMap::new()),
             clock: AtomicU64::new(0),
+            unflushed: AtomicBool::new(false),
         })
     }
 
@@ -96,8 +101,9 @@ impl Cache {
         Ok(())
     }
 
-    /// Writes every dirty page to the disk, then flushes the disk. Pages that could not be
-    /// written stay dirty, and the error is returned.
+    /// Writes every dirty page to the disk, then flushes the disk if anything went to it
+    /// since its last flush. Pages that could not be written stay dirty, and the error is
+    /// returned.
     pub fn write_back(&self) -> Result<(), Errno> {
         let pages: Vec<(u64, Arc<Page>)> = self
             .pages
@@ -111,7 +117,14 @@ impl Cache {
                 result = Err(errno);
             }
         }
-        result.and(self.disk.flush())
+        // A failed flush is tried again next time.
+        if self.unflushed.swap(false, Ordering::AcqRel)
+            && let Err(errno) = self.disk.flush()
+        {
+            self.unflushed.store(true, Ordering::Release);
+            result = result.and(Err(errno));
+        }
+        result
     }
 
     /// Writes back, then forgets every page no one uses (`BLKFLSBUF`): the next read comes
@@ -223,6 +236,7 @@ impl Cache {
         match self.disk.write(lba, buffer) {
             Ok(()) => {
                 page.dirty.store(false, Ordering::Relaxed);
+                self.unflushed.store(true, Ordering::Release);
                 Ok(())
             }
             Err(errno) => {

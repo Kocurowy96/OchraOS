@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Self-tests of ACPI, PCI, the block layer, GPT and the NVMe driver, against the machine
-//! `cargo xtask test` starts: QEMU's q35 with two NVMe test disks (`xtask/src/disk.rs`, whose
-//! layout and pattern these tests repeat; the two must change together).
+//! Self-tests of ACPI, PCI, the block layer, GPT and the NVMe and AHCI drivers, against the
+//! machine `cargo xtask test` starts: QEMU's q35 with two NVMe test disks, the boot image on
+//! SATA port 0 and two SATA test disks (`xtask/src/disk.rs` and `qemu.rs`, whose layout,
+//! pattern and filesystem these tests repeat; they must change together).
 
 use alloc::format;
 use alloc::string::String;
@@ -42,9 +43,40 @@ fn written(offset: u64) -> u64 {
 const SCRATCH_START: u64 = 34_816;
 const SCRATCH_BLOCKS: u64 = 16_384;
 
+/// The ext4 filesystem on partition 3 (`xtask/src/ext4.rs`): its UUID, label, inodes, and
+/// blocks of 4 KiB.
+const EXT4_UUID: [u8; 16] = [
+    0x4f, 0x43, 0x48, 0x52, 0x41, 0x00, 0x40, 0x00, 0x80, 0x00, 0, 0, 0, 0, 0, 0xe4,
+];
+const EXT4_LABEL: &[u8] = b"ochra-root";
+const EXT4_INODES: u32 = 2048;
+const EXT4_BLOCKS: u32 = 77_824 * 512 / 4096;
+
+/// The large disk (`disk::BIG_SECTORS` in xtask): block numbers above 2^32. It is zeros
+/// but for these blocks, which hold the pattern of their byte offsets (`disk::BIG_MARKERS`),
+/// each with another byte of its number set.
+const BIG_BLOCKS: u64 = (1 << 32) + (1 << 25);
+const BIG_MARKERS: [u64; 4] = [
+    5,
+    (1 << 24) + 3,
+    (1 << 32) + (1 << 24) + (1 << 16) + (1 << 8) + 7,
+    BIG_BLOCKS - 1,
+];
+
+/// The test disks: name, whether it may be written, whether its primary GPT header is
+/// damaged. nvme1 claims to be Intel's and sdc has a model other than QEMU's: real disks
+/// as far as the kernel knows, so never written.
+const TEST_DISKS: [(&str, bool, bool); 4] = [
+    ("nvme0n1", true, false),
+    ("nvme1n1", false, true),
+    ("sdb", true, false),
+    ("sdc", false, false),
+];
+
 /// The writes, as (offset of the data in the buffer's first page, first block of the
 /// partition, blocks): inside a page, across a page boundary, ending 4 bytes past one, a PRP
-/// list, larger than nvme0's limit per command, the partition's last block. `xtask` checks
+/// list, larger than nvme0's and the AHCI driver's limits per command, the partition's last
+/// block. `xtask` checks
 /// afterwards, in the image file, that exactly these blocks changed (`disk::WRITES`).
 const WRITES: [(usize, u64, u64); 6] = [
     (0, 0, 1),
@@ -174,8 +206,9 @@ pub fn check_block_layer() {
     log::info!("self-test block layer: ok");
 }
 
-/// The disks: what the NVMe driver and the GPT reader found, reads of the pattern in every
-/// shape the driver handles, and requests outside a disk or partition.
+/// The disks: what the NVMe and AHCI drivers and the GPT reader found, reads of the pattern
+/// in every shape the drivers handle, requests outside a disk or partition, writes, the ext4
+/// superblock, and recovery from an error the device reports.
 pub fn check_disks() {
     let names: Vec<String> = block::devices()
         .iter()
@@ -191,18 +224,71 @@ pub fn check_disks() {
             "nvme1n1",
             "nvme1n1p1",
             "nvme1n1p2",
-            "nvme1n1p3"
+            "nvme1n1p3",
+            "nvme1n2",
+            "sda",
+            "sdb",
+            "sdb1",
+            "sdb2",
+            "sdb3",
+            "sdc",
+            "sdc1",
+            "sdc2",
+            "sdc3",
+            "sdd"
         ],
         "self-test disks: other block devices than expected"
     );
+    let numbers: Vec<(String, u32, u32)> = block::nodes()
+        .iter()
+        .map(|node| (String::from(node.device.name()), node.major, node.minor))
+        .filter(|(name, _, _)| name.starts_with("sd"))
+        .collect();
+    let expected: Vec<(String, u32, u32)> = [
+        ("sda", 0),
+        ("sdb", 16),
+        ("sdb1", 17),
+        ("sdb2", 18),
+        ("sdb3", 19),
+        ("sdc", 32),
+        ("sdc1", 33),
+        ("sdc2", 34),
+        ("sdc3", 35),
+        ("sdd", 48),
+    ]
+    .iter()
+    .map(|(name, minor)| (String::from(*name), 8, *minor))
+    .collect();
+    assert_eq!(numbers, expected, "self-test disks: SATA device numbers");
+    for (index, name) in [
+        (0, "sda"),
+        (25, "sdz"),
+        (26, "sdaa"),
+        (701, "sdzz"),
+        (702, "sdaaa"),
+    ] {
+        assert_eq!(block::scsi_disk_name(index), name);
+    }
 
-    for (disk_name, from_backup) in [("nvme0n1", false), ("nvme1n1", true)] {
+    // The boot image on SATA port 0: a FAT32 filesystem without a partition table.
+    let boot = read(&*device("sda"), 0, 0, 1);
+    assert_eq!(
+        &boot[510..512],
+        &[0x55, 0xaa],
+        "self-test disks: sda boot sector"
+    );
+    assert_eq!(
+        &boot[82..90],
+        b"FAT32   ",
+        "self-test disks: sda is not FAT32"
+    );
+
+    for (disk_name, writable, from_backup) in TEST_DISKS {
         let disk = device(disk_name);
         assert_eq!((disk.blocks(), disk.block_size()), (DISK_BLOCKS, 512));
-        // nvme1 claims to be Intel's: not a QEMU disk, so never written.
         assert_eq!(
             disk.writable(),
-            !from_backup,
+            writable,
             "self-test disks: {disk_name} writable"
         );
         let table = gpt::read(&*disk).expect("self-test disks: no GPT");
@@ -223,34 +309,133 @@ pub fn check_disks() {
                 guid(&entry.unique_guid),
                 format!("4F434852-4100-4000-8000-00000000000{number}")
             );
-            let partition = device(&format!("{disk_name}p{number}"));
+            let partition = device(&partition_name(disk_name, number));
             assert_eq!(partition.blocks(), last - first + 1);
         }
     }
 
-    for name in ["nvme0n1", "nvme1n1"] {
+    for (name, writable, _) in TEST_DISKS {
         check_reads(name);
         check_bounds(name);
+        check_ext4(name);
+        if writable {
+            check_writes(name);
+        }
     }
-    check_writes();
-    // Reading allocates frames for buffers and PRP lists; all of them must come back.
-    let free = ochra_frame::mm::frames::stats().free;
-    check_reads("nvme1n1");
-    assert_eq!(
-        ochra_frame::mm::frames::stats().free,
-        free,
-        "self-test disks: reading leaked frames"
-    );
+    // Disks that are not QEMU's refuse before anything reaches the controller.
+    let write = |device: &dyn BlockDevice| {
+        let mut buffer = DmaBuffer::new(0, 512).expect("out of memory");
+        device.write(0, &mut buffer)
+    };
+    for name in ["nvme1n1", "sdc"] {
+        assert_eq!(write(&*device(&partition_name(name, 2))), Err(EPERM));
+        assert_eq!(write(&*device(name)), Err(EPERM));
+        assert_eq!(device(name).flush(), Ok(()));
+    }
+    check_recovery("sdb");
+    for name in ["nvme1n2", "sdd"] {
+        check_big(name);
+    }
+    // Reading allocates frames for buffers, PRP lists and the like; all of them must come
+    // back.
+    for name in ["nvme1n1", "sdc"] {
+        let free = ochra_frame::mm::frames::stats().free;
+        check_reads(name);
+        assert_eq!(
+            ochra_frame::mm::frames::stats().free,
+            free,
+            "self-test disks: reading {name} leaked frames"
+        );
+    }
     check_cache();
     log::info!("self-test disks: ok");
 }
 
+/// Linux's partition names: `nvme0n1p1`, but `sdb1`.
+fn partition_name(disk: &str, number: u32) -> String {
+    if disk.ends_with(|c: char| c.is_ascii_digit()) {
+        format!("{disk}p{number}")
+    } else {
+        format!("{disk}{number}")
+    }
+}
+
+/// The superblock of the ext4 filesystem `xtask` made on partition 3 with `mkfs.ext4`:
+/// 1024 bytes at byte 1024 of the partition.
+fn check_ext4(disk: &str) {
+    let bytes = read(&*device(&partition_name(disk, 3)), 0, 2, 2);
+    let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+    let u32_at =
+        |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    assert_eq!(
+        u16_at(56),
+        0xef53,
+        "self-test ext4: no ext4 magic on {disk}"
+    );
+    assert_eq!(u32_at(0), EXT4_INODES, "self-test ext4: inodes on {disk}");
+    assert_eq!(u32_at(4), EXT4_BLOCKS, "self-test ext4: blocks on {disk}");
+    // The block size is 1024 << this.
+    assert_eq!(u32_at(24), 2, "self-test ext4: block size on {disk}");
+    assert_eq!(bytes[104..120], EXT4_UUID, "self-test ext4: UUID on {disk}");
+    let label = &bytes[120..136];
+    let length = label.iter().position(|byte| *byte == 0).unwrap_or(16);
+    assert_eq!(
+        &label[..length],
+        EXT4_LABEL,
+        "self-test ext4: label on {disk}"
+    );
+}
+
+/// The large disk: its size, the markers (a block number that lost a byte on the way would
+/// read zeros), a read across a marker, and its end.
+fn check_big(name: &str) {
+    let disk = device(name);
+    assert_eq!(
+        (disk.blocks(), disk.block_size(), disk.writable()),
+        (BIG_BLOCKS, 512, false),
+        "self-test disks: {name}"
+    );
+    assert!(gpt::read(&*disk).is_err(), "self-test disks: GPT on {name}");
+    for lba in BIG_MARKERS {
+        check_pattern(&read(&*disk, 0, lba, 1), lba * 512, name);
+    }
+    // Two zero blocks, the marker, one zero block.
+    let around = BIG_MARKERS[2] - 2;
+    let bytes = read(&*disk, 1024, around, 4);
+    assert!(
+        bytes[..1024]
+            .iter()
+            .chain(&bytes[1536..])
+            .all(|byte| *byte == 0)
+    );
+    check_pattern(&bytes[1024..1536], BIG_MARKERS[2] * 512, name);
+    let mut buffer = DmaBuffer::new(0, 512).expect("out of memory");
+    assert_eq!(disk.read(BIG_BLOCKS, &mut buffer), Err(EIO));
+}
+
+/// An error the disk itself reports: a read past its end, sent straight to the driver,
+/// fails with `EIO`; the port is recovered (stopped, its errors cleared, started) and reads
+/// work again. (QEMU's HBA keeps going after an error where a real one stops the port, so
+/// this shows that recovery runs and works, not that it is needed.)
+fn check_recovery(disk: &str) {
+    let (_, before) = crate::ahci::port_state(disk).expect("self-test disks: no SATA disk");
+    assert_eq!(crate::ahci::read_past_the_end(disk), Err(EIO));
+    assert_eq!(
+        crate::ahci::port_state(disk),
+        Some((false, before + 1)),
+        "self-test disks: {disk} not recovered once"
+    );
+    check_reads(disk);
+    log::info!("self-test ahci error recovery: ok ({disk})");
+}
+
 /// Reads of the pattern partition at many offsets and sizes: within a page, across a page
-/// boundary (PRP2 is the second page), over three or more pages (a PRP list), larger than
-/// nvme0's limit per command (512 KiB) and many times larger than nvme1's (16 KiB), so they
-/// are split; and through the whole disk, across the partition's start.
+/// boundary (PRP2 is the second page), over three or more pages (a PRP list, many PRDT
+/// entries), larger than nvme0's limit per command (512 KiB) and the AHCI driver's (256
+/// KiB), and many times larger than nvme1's (16 KiB), so they are split; and through the
+/// whole disk, across the partition's start.
 fn check_reads(disk: &str) {
-    let partition = device(&format!("{disk}p1"));
+    let partition = device(&partition_name(disk, 1));
     // (offset of the data in the buffer's first page, first block, blocks)
     let reads = [
         (0, 0, 1),
@@ -276,7 +461,7 @@ fn check_reads(disk: &str) {
 /// Requests that reach past the end of a partition or disk are refused, also when
 /// `lba + count` overflows, and a length that is not whole blocks too.
 fn check_bounds(disk: &str) {
-    let partition = device(&format!("{disk}p1"));
+    let partition = device(&partition_name(disk, 1));
     let whole = device(disk);
     let one = |device: &dyn BlockDevice, lba: u64, blocks: usize| {
         let mut buffer = DmaBuffer::new(0, blocks * 512).expect("out of memory");
@@ -300,10 +485,10 @@ fn check_bounds(disk: &str) {
     assert_eq!(whole.read(0, &mut odd), Err(EINVAL));
 }
 
-/// Writes to the scratch partition of nvme0 in every shape the driver handles, flushes, and
-/// reads it all back; writes outside the partition and to the read-only disk are refused.
-fn check_writes() {
-    let scratch = device("nvme0n1p2");
+/// Writes to the scratch partition of `disk` in every shape the driver handles, flushes, and
+/// reads it all back; writes outside the partition or disk are refused.
+fn check_writes(disk: &str) {
+    let scratch = device(&partition_name(disk, 2));
     assert_eq!(scratch.blocks(), SCRATCH_BLOCKS);
     for (offset, lba, blocks) in WRITES {
         let length = blocks as usize * 512;
@@ -338,10 +523,7 @@ fn check_writes() {
     // Past the end of the partition (into partition 3 on the disk), and overflowing.
     assert_eq!(write(&*scratch, SCRATCH_BLOCKS - 1, 2), Err(EIO));
     assert_eq!(write(&*scratch, u64::MAX, 2), Err(EIO));
-    assert_eq!(write(&*device("nvme0n1"), DISK_BLOCKS, 1), Err(EIO));
-    // A disk that is not QEMU's refuses before anything reaches the controller.
-    assert_eq!(write(&*device("nvme1n1p2"), 0, 1), Err(EPERM));
-    assert_eq!(device("nvme1n1").flush(), Ok(()));
+    assert_eq!(write(&*device(disk), DISK_BLOCKS, 1), Err(EIO));
 }
 
 /// The block cache, through the nodes `/dev` uses: reads at any byte offset, a read larger
@@ -454,14 +636,15 @@ static READERS_DONE: AtomicU32 = AtomicU32::new(0);
 static READERS_CHECKED: AtomicBool = AtomicBool::new(false);
 const READERS: u32 = 3;
 
-/// Several tasks read both disks at once, at offsets that differ per task and round: they
-/// share each controller's I/O queue, and every one must get its own data.
+/// Several tasks read the four test disks at once, at offsets that differ per task and
+/// round: they share each NVMe controller's I/O queue and each SATA port, and every one
+/// must get its own data.
 pub fn spawn_readers() {
     fn reader(number: u64) -> ! {
         const ROUNDS: u64 = 40;
         for round in 0..ROUNDS {
-            let disk = if round % 2 == 0 { "nvme0n1" } else { "nvme1n1" };
-            let partition = device(&format!("{disk}p1"));
+            let disk = TEST_DISKS[(round % 4) as usize].0;
+            let partition = device(&partition_name(disk, 1));
             // A spread of places and sizes, different for every task.
             let mix = (number * 7919 + round * 104_729) % (PATTERN_BLOCKS - 64);
             let blocks = 1 + mix % 48;
@@ -491,12 +674,13 @@ pub fn spawn_readers() {
     crate::sched::spawn("reader 3", reader_3);
 }
 
-/// The readers ran as tasks, so their commands completed by MSI-X interrupt, not by polling
-/// (a lost interrupt would only show as slowness: the tick wakes the waiting task too).
+/// The readers ran as tasks, so their commands completed by MSI-X or MSI interrupt, not by
+/// polling (a lost interrupt would only show as slowness: the tick wakes the waiting task
+/// too).
 fn check_interrupts() {
     let sources = crate::irq::sources();
     let mut counts = Vec::new();
-    for name in ["nvme0q1", "nvme1q1"] {
+    for name in ["nvme0q1", "nvme1q1", "ahci0"] {
         let count = sources
             .iter()
             .find(|(_, source, _)| source == name)

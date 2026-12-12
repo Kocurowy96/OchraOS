@@ -139,8 +139,53 @@ pub struct Node {
 }
 
 /// Linux's major number for block devices numbered as they are found (NVMe disks and
-/// their partitions: `nvme0n1` 259:0, `nvme0n1p1` 259:1…).
+/// their partitions: `nvme0n1` 259:0, `nvme0n1p1` 259:1…; partitions of a SATA disk past
+/// the 15th).
 const EXTENDED_MAJOR: u32 = 259;
+
+/// Linux's major numbers for SCSI disks (SATA disks are SCSI disks to Linux, `sd`), 16 disks
+/// each: `sda` is 8:0, `sdb` 8:16, … `sdp` 8:240, `sdq` 65:0, and so on.
+const SCSI_MAJORS: [u32; 16] = [
+    8, 65, 66, 67, 68, 69, 70, 71, 128, 129, 130, 131, 132, 133, 134, 135,
+];
+
+/// How a disk and its partitions get their device numbers.
+#[derive(Clone, Copy)]
+pub enum Numbering {
+    /// In the order found, under [`EXTENDED_MAJOR`] (NVMe).
+    Extended,
+    /// The `index`-th SCSI disk (`sda` is 0): a range of 16 numbers of its own, the disk's
+    /// and its first 15 partitions'; further partitions go under [`EXTENDED_MAJOR`], as
+    /// on Linux.
+    Scsi { index: u32 },
+}
+
+impl Numbering {
+    /// The number of the disk (`partition` 0) or of one of its partitions; `None` when
+    /// it comes from the extended range.
+    fn fixed(self, partition: u32) -> Option<(u32, u32)> {
+        match self {
+            Numbering::Extended => None,
+            Numbering::Scsi { index } => {
+                let major = *SCSI_MAJORS.get((index / 16) as usize)?;
+                (partition < 16).then_some((major, index % 16 * 16 + partition))
+            }
+        }
+    }
+}
+
+/// Linux's name of the `index`-th SCSI disk: `sda`… `sdz`, `sdaa`… `sdzz`, `sdaaa`…
+pub fn scsi_disk_name(index: u32) -> String {
+    let mut letters = Vec::new();
+    let mut rest = index + 1;
+    while rest > 0 {
+        rest -= 1;
+        letters.push(b'a' + (rest % 26) as u8);
+        rest /= 26;
+    }
+    letters.reverse();
+    alloc::format!("sd{}", String::from_utf8_lossy(&letters))
+}
 
 /// Every disk and partition, in the order found.
 static NODES: IrqMutex<Vec<Arc<Node>>> = IrqMutex::new(Vec::new());
@@ -192,25 +237,34 @@ pub fn nodes() -> Vec<Arc<Node>> {
     NODES.lock().clone()
 }
 
-fn add_node(device: Arc<dyn BlockDevice>, cache: Arc<Cache>, start: u64) {
+/// Adds a node with the number `fixed`, or else the next one under [`EXTENDED_MAJOR`].
+fn add_node(
+    device: Arc<dyn BlockDevice>,
+    cache: Arc<Cache>,
+    start: u64,
+    fixed: Option<(u32, u32)>,
+) {
     let mut nodes = NODES.lock();
-    let minor = nodes
-        .iter()
-        .filter(|node| node.major == EXTENDED_MAJOR)
-        .count() as u32;
+    let (major, minor) = fixed.unwrap_or_else(|| {
+        let minor = nodes
+            .iter()
+            .filter(|node| node.major == EXTENDED_MAJOR)
+            .count() as u32;
+        (EXTENDED_MAJOR, minor)
+    });
     nodes.push(Arc::new(Node {
         device,
         cache,
         start,
-        major: EXTENDED_MAJOR,
+        major,
         minor,
     }));
 }
 
 /// Adds a disk, reads its GPT, and adds its partitions.
-pub fn add_disk(disk: Arc<dyn BlockDevice>) {
+pub fn add_disk(disk: Arc<dyn BlockDevice>, numbering: Numbering) {
     let cache = Cache::new(disk.clone());
-    add_node(disk.clone(), cache.clone(), 0);
+    add_node(disk.clone(), cache.clone(), 0, numbering.fixed(0));
     let table = match gpt::read(&*disk) {
         Ok(table) => table,
         Err(problem) => {
@@ -240,7 +294,12 @@ pub fn add_disk(disk: Arc<dyn BlockDevice>) {
             partition.size() / 1024
         ));
         let start = partition.start * u64::from(disk.block_size());
-        add_node(Arc::new(partition), cache.clone(), start);
+        add_node(
+            Arc::new(partition),
+            cache.clone(),
+            start,
+            numbering.fixed(entry.number),
+        );
     }
     info!(
         "{}: GPT ({} header), {} partitions: {}",

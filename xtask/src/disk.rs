@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The test disks QEMU gives the kernel as NVMe drives (see `docs/storage.md`).
+//! The test disks QEMU gives the kernel as NVMe and SATA drives (see `docs/storage.md`).
 //!
 //! The partition table is written by `sfdisk` (util-linux), not by our own code: the kernel's
 //! GPT reader is then checked against an independent implementation, and a misreading of
 //! the format cannot hide behind the same misreading in the image builder. Everything is
 //! given explicitly (GUIDs, every start and size), so the image is the same on every host.
+//!
+//! Partition 3 holds the ext4 filesystem from `ext4.rs`.
 //!
 //! The kernel's self-tests (`kernel/src/selftest.rs`) know this layout and [`pattern`]; the
 //! two must change together.
@@ -15,7 +17,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::{Result, step};
+use crate::tree::Tree;
+use crate::{Result, ext4, step};
 
 /// Disk size: 64 MiB in 512-byte sectors.
 const SECTOR: u64 = 512;
@@ -43,34 +46,68 @@ start=51200, size=77824, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, uuid=4F43485
 /// Partition 2, "ochra-scratch": the kernel's write test writes [`written`] here.
 const SCRATCH_START: u64 = 34816;
 
+/// Partition 3, "ochra-root": the ext4 filesystem.
+const ROOT_START: u64 = 51200;
+const ROOT_SECTORS: u64 = 77824;
+
 /// The blocks of the scratch partition the kernel's write test writes, as (first block,
 /// blocks); `kernel/src/selftest/storage.rs` has the same list.
 const WRITES: [(u64, u64); 6] = [(0, 1), (8, 2), (20, 1), (100, 16), (1000, 1200), (16383, 1)];
+
+/// The large disk: 2 TiB and 16 GiB, so block numbers above 2^32 exist (bytes 3 and 4 of a
+/// 48-bit ATA block number, the upper half of NVMe's 64-bit one). The file is sparse: only
+/// [`BIG_MARKERS`] are written, everything else reads as zeros.
+pub const BIG_SECTORS: u64 = (1 << 32) + (1 << 25);
+
+/// The blocks of the large disk that hold [`pattern`] of their byte offset, each with a
+/// different byte of its number set: a block number that loses one of its bytes on the way
+/// to the disk reads zeros instead. The kernel's self-test has the same list.
+const BIG_MARKERS: [u64; 4] = [
+    5,
+    (1 << 24) + 3,
+    (1 << 32) + (1 << 24) + (1 << 16) + (1 << 8) + 7,
+    BIG_SECTORS - 1,
+];
 
 /// The test disks.
 pub struct Disks {
     /// The disk as `sfdisk` wrote it, never given to QEMU.
     template: PathBuf,
-    /// A fresh, writable copy of the template for each boot ([`Disks::refresh`]).
+    /// A fresh, writable copy of the template for each boot ([`Disks::refresh`]), on NVMe.
     pub boot: PathBuf,
+    /// The same on SATA, as a disk QEMU's model name says is virtual: writable.
+    pub sata: PathBuf,
+    /// The same on SATA, as a disk with another model name: the kernel must treat it as a
+    /// real disk and never write to it (`docs/security.md`). QEMU's SATA disks cannot be
+    /// read-only, so [`Disks::check_writes`] checks it after the boot.
+    pub sata_foreign: PathBuf,
     /// The disk with a damaged primary GPT header, so the kernel must use the backup.
     /// Always read-only (see `qemu.rs`).
     pub damaged: PathBuf,
+    /// The large disk ([`BIG_SECTORS`]), twice: as an NVMe namespace (read-only) and on
+    /// SATA, with a model other than QEMU's (so the kernel must not write it either; QEMU
+    /// cannot open one file for both). Made once per run.
+    pub big_nvme: PathBuf,
+    pub big_sata: PathBuf,
 }
 
 impl Disks {
     /// Replaces the boot disk with a fresh copy of the template, so boots do not depend on
     /// each other.
     pub fn refresh(&self) -> Result<()> {
-        std::fs::copy(&self.template, &self.boot)?;
+        for disk in [&self.boot, &self.sata, &self.sata_foreign] {
+            std::fs::copy(&self.template, disk)?;
+        }
         Ok(())
     }
 
-    /// Checks, after a boot whose write test ran, that the boot disk differs from the
+    /// Checks, after a boot whose write tests ran, that the writable disks differ from the
     /// template in exactly the blocks the kernel wrote, and that those hold [`written`]: an
-    /// independent check of what reached the disk, from the host.
+    /// independent check of what reached the disks, from the host. The foreign SATA disk
+    /// must not have changed at all.
     pub fn check_writes(&self) -> std::result::Result<(), String> {
-        let mut expected = std::fs::read(&self.template).map_err(|error| error.to_string())?;
+        let template = std::fs::read(&self.template).map_err(|error| error.to_string())?;
+        let mut expected = template.clone();
         for (lba, blocks) in WRITES {
             let start = (SCRATCH_START + lba) * SECTOR;
             for offset in (start..start + blocks * SECTOR).step_by(8) {
@@ -78,23 +115,10 @@ impl Disks {
                 expected[at..at + 8].copy_from_slice(&written(offset).to_le_bytes());
             }
         }
-        let actual = std::fs::read(&self.boot).map_err(|error| error.to_string())?;
-        if actual.len() != expected.len() {
-            return Err(format!(
-                "the disk is {} bytes, not {}",
-                actual.len(),
-                expected.len()
-            ));
-        }
-        match actual.iter().zip(&expected).position(|(a, b)| a != b) {
-            None => Ok(()),
-            Some(offset) => Err(format!(
-                "byte {offset} (block {}) of the disk is {:#04x}, expected {:#04x}",
-                offset as u64 / SECTOR,
-                actual[offset],
-                expected[offset]
-            )),
-        }
+        compare(&self.boot, &expected)?;
+        compare(&self.sata, &expected)?;
+        compare(&self.sata_foreign, &template)?;
+        check_big(&self.big_sata)
     }
 
     /// The SHA-256 of the pattern partition in the template, as hex, from the host's
@@ -122,6 +146,69 @@ impl Disks {
     }
 }
 
+/// Makes the large disk in `path`: a sparse file with [`BIG_MARKERS`].
+fn create_big(path: &Path) -> Result<()> {
+    let mut file = File::create(path)?;
+    file.set_len(BIG_SECTORS * SECTOR)?;
+    for lba in BIG_MARKERS {
+        file.seek(SeekFrom::Start(lba * SECTOR))?;
+        file.write_all(&marker(lba))?;
+    }
+    Ok(())
+}
+
+/// Block `lba` of the large disk when it is a marker: [`pattern`] of its byte offsets.
+fn marker(lba: u64) -> Vec<u8> {
+    (lba * SECTOR..(lba + 1) * SECTOR)
+        .step_by(8)
+        .flat_map(|offset| pattern(offset).to_le_bytes())
+        .collect()
+}
+
+/// Checks that the large disk in `path` still has its size and markers. (That the kernel
+/// writes nothing to a disk that is not QEMU's is checked in full on the foreign SATA
+/// disk; this one is too large to compare.)
+fn check_big(path: &Path) -> std::result::Result<(), String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut file = File::open(path).map_err(|error| format!("{name}: {error}"))?;
+    let length = file.metadata().map_err(|error| error.to_string())?.len();
+    if length != BIG_SECTORS * SECTOR {
+        return Err(format!("{name} is {length} bytes"));
+    }
+    for lba in BIG_MARKERS {
+        let mut block = vec![0; SECTOR as usize];
+        file.seek(SeekFrom::Start(lba * SECTOR))
+            .and_then(|_| file.read_exact(&mut block))
+            .map_err(|error| format!("{name}: {error}"))?;
+        if block != marker(lba) {
+            return Err(format!("block {lba} of {name} changed"));
+        }
+    }
+    Ok(())
+}
+
+/// Compares the disk image `path` with `expected`, naming the first byte that differs.
+fn compare(path: &Path, expected: &[u8]) -> std::result::Result<(), String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let actual = std::fs::read(path).map_err(|error| format!("{name}: {error}"))?;
+    if actual.len() != expected.len() {
+        return Err(format!(
+            "{name} is {} bytes, not {}",
+            actual.len(),
+            expected.len()
+        ));
+    }
+    match actual.iter().zip(expected).position(|(a, b)| a != b) {
+        None => Ok(()),
+        Some(offset) => Err(format!(
+            "byte {offset} (block {}) of {name} is {:#04x}, expected {:#04x}",
+            offset as u64 / SECTOR,
+            actual[offset],
+            expected[offset]
+        )),
+    }
+}
+
 /// The 64-bit word at byte `offset` (a multiple of 8) of the pattern partition, stored
 /// little-endian. Multiplying by an odd number is a bijection, so no two words of the disk
 /// are equal: a read from the wrong place, or with bytes in the wrong order, is noticed.
@@ -135,11 +222,12 @@ pub fn written(offset: u64) -> u64 {
     pattern(offset) ^ 0x5343_5241_5443_4821
 }
 
-/// Builds the disks in `dir`.
-pub fn build(dir: &Path) -> Result<Disks> {
+/// Builds the disks in `dir`, with the files of `tree` in the ext4 partition.
+pub fn build(dir: &Path, tree: &Tree) -> Result<Disks> {
+    let root = ext4::build(tree, dir)?;
     step("creating the test disks");
     let template = dir.join("disk.img");
-    create(&template)?;
+    create(&template, &root)?;
 
     let damaged = dir.join("disk-damaged-gpt.img");
     std::fs::copy(&template, &damaged)?;
@@ -153,16 +241,25 @@ pub fn build(dir: &Path) -> Result<Disks> {
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(&[byte[0] ^ 0xff])?;
 
+    let big_nvme = dir.join("disk-big-nvme.img");
+    let big_sata = dir.join("disk-big-sata.img");
+    create_big(&big_nvme)?;
+    create_big(&big_sata)?;
+
     let disks = Disks {
         template,
         boot: dir.join("disk-boot.img"),
+        sata: dir.join("disk-sata.img"),
+        sata_foreign: dir.join("disk-sata-foreign.img"),
         damaged,
+        big_nvme,
+        big_sata,
     };
     disks.refresh()?;
     Ok(disks)
 }
 
-fn create(path: &Path) -> Result<()> {
+fn create(path: &Path, root: &Path) -> Result<()> {
     let file = File::create(path)?;
     file.set_len(SECTORS * SECTOR)?;
     drop(file);
@@ -194,6 +291,18 @@ fn create(path: &Path) -> Result<()> {
         .collect();
     file.seek(SeekFrom::Start(start))?;
     file.write_all(&bytes)?;
+
+    let filesystem = std::fs::read(root)?;
+    if filesystem.len() as u64 != ROOT_SECTORS * SECTOR {
+        return Err(format!(
+            "the ext4 filesystem is {} bytes, partition 3 is {}",
+            filesystem.len(),
+            ROOT_SECTORS * SECTOR
+        )
+        .into());
+    }
+    file.seek(SeekFrom::Start(ROOT_START * SECTOR))?;
+    file.write_all(&filesystem)?;
     Ok(())
 }
 
@@ -209,6 +318,33 @@ mod tests {
             .find(|line| line.contains("name=\"ochra-pattern\""))
             .expect("partition 1 is in the layout");
         assert!(line.starts_with(&format!("start={PATTERN_START}, size={PATTERN_SECTORS},")));
+    }
+
+    /// The ext4 filesystem fills partition 3 exactly.
+    #[test]
+    fn root_partition_matches_the_layout() {
+        let line = LAYOUT
+            .lines()
+            .find(|line| line.contains("name=\"ochra-root\""))
+            .expect("partition 3 is in the layout");
+        assert!(line.starts_with(&format!("start={ROOT_START}, size={ROOT_SECTORS},")));
+        assert_eq!(ROOT_SECTORS * SECTOR, ext4::BYTES);
+    }
+
+    /// The markers are on the large disk, and between them every byte of a block number up
+    /// to byte 4 is set somewhere (a byte lost on the way to the disk reads zeros).
+    #[test]
+    fn big_markers_cover_the_block_number_bytes() {
+        assert!(BIG_MARKERS.iter().all(|lba| *lba < BIG_SECTORS));
+        const { assert!(BIG_SECTORS > 1 << 32) };
+        for byte in 0..5 {
+            assert!(
+                BIG_MARKERS
+                    .iter()
+                    .any(|lba| (lba >> (8 * byte)) & 0xff != 0),
+                "no marker sets byte {byte}"
+            );
+        }
     }
 
     /// No two words of the disk are the same (the multiplier is odd, so this holds for all

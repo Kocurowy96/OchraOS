@@ -68,9 +68,28 @@ const BOOT: &[&str] = &[
     "up to 16 KiB per command",
     "nvme1: MSI-X, vector",
     "nvme1n1: 131072 blocks of 512 bytes (64 MiB), read-only (not a QEMU disk)",
+    // The large disk, 2 TiB and 16 GiB (sparse), as nvme1's second namespace and on SATA.
+    "nvme1n2: 4328521728 blocks of 512 bytes (2113536 MiB), read-only (not a QEMU disk)",
     "nvme1n1: the primary GPT header is bad (the header CRC32 does not match); using the backup",
     "nvme1n1: GPT (backup header), 3 partitions",
-    "storage: 8 block devices",
+    "nvme1n2: no partitions",
+    // The q35 machine's SATA controller: the boot image on port 0, then the test disks; the
+    // second one has a model other than QEMU's.
+    "ahci0: AHCI 1.0, 6 ports implemented",
+    "ahci0: MSI, vector",
+    "sda: QEMU HARDDISK (serial OCHRA-BOOT",
+    "sda: port 0, 131072 blocks of 512 bytes (64 MiB), writable",
+    "sdb: QEMU HARDDISK (serial OCHRA-SATA-1",
+    "sdb: port 1, 131072 blocks of 512 bytes (64 MiB), writable",
+    "sdc: OCHRA FOREIGN DISK (serial OCHRA-SATA-2",
+    "sdc: port 2, 131072 blocks of 512 bytes (64 MiB), read-only (not a QEMU disk)",
+    "sdd: OCHRA BIG DISK (serial OCHRA-SATA-3",
+    "sdd: port 3, 4328521728 blocks of 512 bytes (2113536 MiB), read-only (not a QEMU disk)",
+    "sda: no partitions",
+    "sdb: GPT (primary header), 3 partitions: sdb1 \"ochra-pattern\" 16384 KiB",
+    "sdc: GPT (primary header), 3 partitions",
+    "sdd: no partitions",
+    "storage: 19 block devices",
     "self-test random: ok",
     "self-test frames: ok",
     "self-test heap: ok",
@@ -82,6 +101,7 @@ const BOOT: &[&str] = &[
     "self-test acpi: ok",
     "self-test pci: ok",
     "self-test block layer: ok",
+    "self-test ahci error recovery: ok (sdb)",
     "self-test block cache: ok",
     "self-test disks: ok",
     "breakpoint (int3) at",
@@ -119,9 +139,22 @@ const CASES: &[Case] = &[
             " 259        5      16384 nvme1n1p1",
             " 259        6       8192 nvme1n1p2",
             " 259        7      38912 nvme1n1p3",
-            "blockdev: all 64 checks passed",
+            " 259        8 2164260864 nvme1n2",
+            "   8        0      65536 sda",
+            "   8       16      65536 sdb",
+            "   8       17      16384 sdb1",
+            "   8       18       8192 sdb2",
+            "   8       19      38912 sdb3",
+            "   8       32      65536 sdc",
+            "   8       33      16384 sdc1",
+            "   8       34       8192 sdc2",
+            "   8       35      38912 sdc3",
+            "   8       48 2164260864 sdd",
+            "blockdev: all 180 checks passed",
             "init: nvme0n1p1 sha256 ",
             "init: nvme1n1p1 sha256 ",
+            "init: sdb1 sha256 ",
+            "init: sdc1 sha256 ",
             "init: checks done",
             "init: starting a shell",
             // Job control on the console: Ctrl-C, Ctrl-Z, jobs, fg.
@@ -457,9 +490,13 @@ pub fn run(selection: &Selection) -> Result<()> {
     // Self-tests exist only in debug builds (the feature refuses release).
     let kernel = build_kernel(&["selftest"], Profile::Debug)?;
     let bootloader = limine::build(&build_dir()?)?;
-    let (initramfs, programs) = userspace::build()?;
+    let userspace::Built {
+        initramfs,
+        programs,
+        tree,
+    } = userspace::build()?;
     let image = build_dir()?.join("test.img");
-    let disks = disk::build(&build_dir()?)?;
+    let disks = disk::build(&build_dir()?, &tree)?;
 
     let mut failed: Vec<String> = Vec::new();
     let mut passed = 0;
@@ -545,9 +582,7 @@ pub fn run(selection: &Selection) -> Result<()> {
     across(
         "disks: partitions read through /dev match the image",
         "boot",
-        &mut |log| {
-            check_partition_sums(log, &sum).map(|()| String::from("nvme0n1p1 and nvme1n1p1"))
-        },
+        &mut |log| check_partition_sums(log, &sum).map(|()| PATTERN_PARTITIONS.join(", ")),
     );
     // Stage 2: Linux programs behave the same on OchraOS as on Linux.
     let tests: Vec<&userspace::Program> = programs
@@ -621,11 +656,14 @@ pub fn run(selection: &Selection) -> Result<()> {
     }
 }
 
-/// The SHA-256 sums `/init` printed for the pattern partitions of both disks (read whole
-/// with `dd`) must be `expected`, the host's sum of that partition in the image.
+/// The pattern partitions of the test disks, as `/init` names them.
+const PATTERN_PARTITIONS: [&str; 4] = ["nvme0n1p1", "nvme1n1p1", "sdb1", "sdc1"];
+
+/// The SHA-256 sums `/init` printed for the pattern partitions of the test disks (read
+/// whole with `dd`) must be `expected`, the host's sum of that partition in the image.
 fn check_partition_sums(log: &str, expected: &str) -> std::result::Result<(), String> {
     let log = strip_ansi(log);
-    for partition in ["nvme0n1p1", "nvme1n1p1"] {
+    for partition in PATTERN_PARTITIONS {
         let prefix = format!("init: {partition} sha256 ");
         let sum = log
             .lines()

@@ -24,7 +24,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::cpio::Archive;
+use crate::tree::Tree;
 use crate::{Result, build_dir, busybox, musl, root, run, step};
 
 /// A compiled program.
@@ -35,9 +35,17 @@ pub struct Program {
     pub file: PathBuf,
 }
 
-/// Builds musl and every program, writes `build/initramfs.cpio`, and returns its path and
-/// the programs.
-pub fn build() -> Result<(PathBuf, Vec<Program>)> {
+/// What [`build`] made.
+pub struct Built {
+    /// `build/initramfs.cpio`.
+    pub initramfs: PathBuf,
+    pub programs: Vec<Program>,
+    /// The files of the initramfs, also written to the ext4 test partition (`disk`).
+    pub tree: Tree,
+}
+
+/// Builds musl and every program, and writes `build/initramfs.cpio`.
+pub fn build() -> Result<Built> {
     let musl = musl::build(&build_dir()?)?;
     step("building the user programs");
     let out = build_dir()?.join("userspace");
@@ -70,19 +78,19 @@ pub fn build() -> Result<(PathBuf, Vec<Program>)> {
     }
     let busybox = busybox::build(&build_dir()?, &musl)?;
 
-    let mut archive = Archive::default();
-    archive.directory("bin");
+    let mut tree = Tree::default();
+    tree.directory("bin");
     // Mount points: the kernel mounts a tmpfs on each (and makes the device nodes in /dev).
-    archive.directory("dev");
-    archive.directory("tmp");
-    archive.directory("tests");
-    archive.directory("checks");
-    archive.file(
+    tree.directory("dev");
+    tree.directory("tmp");
+    tree.directory("tests");
+    tree.directory("checks");
+    tree.file(
         "init",
         0o755,
-        &std::fs::read(root().join("userspace/init.sh"))?,
+        std::fs::read(root().join("userspace/init.sh"))?,
     );
-    archive.file("bin/busybox", 0o755, &std::fs::read(&busybox.binary)?);
+    tree.file("bin/busybox", 0o755, std::fs::read(&busybox.binary)?);
     for applet in &busybox.applets {
         if programs
             .iter()
@@ -90,15 +98,18 @@ pub fn build() -> Result<(PathBuf, Vec<Program>)> {
         {
             return Err(format!("/bin/{applet} is both a program and a BusyBox applet").into());
         }
-        archive.symlink(&format!("bin/{applet}"), "busybox");
+        tree.symlink(&format!("bin/{applet}"), "busybox");
     }
     for program in &programs {
-        let data = std::fs::read(&program.file)?;
-        archive.file(&program.path[1..], 0o755, &data);
+        tree.file(&program.path[1..], 0o755, std::fs::read(&program.file)?);
     }
     let initramfs = build_dir()?.join("initramfs.cpio");
-    std::fs::write(&initramfs, archive.finish())?;
-    Ok((initramfs, programs))
+    std::fs::write(&initramfs, tree.archive())?;
+    Ok(Built {
+        initramfs,
+        programs,
+        tree,
+    })
 }
 
 /// The `.c` files in `dir`, sorted (so the archive is always the same).

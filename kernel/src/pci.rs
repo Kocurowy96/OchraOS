@@ -46,13 +46,6 @@ const COMMAND_INTX_DISABLE: u16 = 1 << 10;
 const STATUS_CAPABILITIES: u16 = 1 << 4;
 
 /// Capability IDs.
-#[cfg_attr(
-    not(feature = "selftest"),
-    expect(
-        dead_code,
-        reason = "MSI comes with AHCI (P3c); until then only the self-tests look"
-    )
-)]
 pub const CAPABILITY_MSI: u8 = 0x05;
 pub const CAPABILITY_MSIX: u8 = 0x11;
 
@@ -138,6 +131,47 @@ impl Device {
             table,
             entries,
         }))
+    }
+
+    /// Makes the function send its interrupts as MSI with one message: `vector` to the CPU
+    /// with local APIC ID `apic_id`. Returns `false` if it has no MSI capability.
+    ///
+    /// ```text
+    /// capability + 2   message control: enable (bit 0), messages wanted (1–3) and granted
+    ///                  (4–6) as powers of two, 64-bit address (7), per-message masking (8)
+    /// capability + 4   address (low 32 bits)
+    /// capability + 8   address (high 32 bits) if 64-bit, else data (16 bits)
+    /// capability + 12  data if 64-bit, else the mask bits if masking
+    /// capability + 16  the mask bits if 64-bit and masking
+    /// ```
+    pub fn enable_msi(&self, apic_id: u32, vector: u8) -> bool {
+        let Some(capability) = self.capability(CAPABILITY_MSI) else {
+            return false;
+        };
+        let at = |offset: u16| u16::from(capability) + offset;
+        let control = self.function.read_u16(at(2));
+        let wide = control & MSI_64BIT != 0;
+        // Off while it changes, so the device never sends half an update.
+        self.function.write_u16(at(2), control & !MSI_ENABLE);
+        let (address, data) = ochra_frame::arch::apic::msi_message(apic_id, vector);
+        self.function.write_u32(at(4), address as u32);
+        let data_at = if wide {
+            self.function.write_u32(at(8), (address >> 32) as u32);
+            at(12)
+        } else {
+            at(8)
+        };
+        self.function.write_u16(data_at, data as u16);
+        if control & MSI_MASKING != 0 {
+            // Unmask message 0, the only one.
+            let mask_at = data_at + 4;
+            let mask = self.function.read_u32(mask_at);
+            self.function.write_u32(mask_at, mask & !1);
+        }
+        // One message (granted: 2^0), enabled.
+        self.function
+            .write_u16(at(2), (control & !MSI_MESSAGES_GRANTED) | MSI_ENABLE);
+        true
     }
 
     /// What the class code means, for the log (only classes we meet so far).
@@ -405,6 +439,12 @@ pub struct Msix {
     table: Mmio,
     entries: u16,
 }
+
+/// MSI message control bits.
+const MSI_ENABLE: u16 = 1 << 0;
+const MSI_MESSAGES_GRANTED: u16 = 0b111 << 4;
+const MSI_64BIT: u16 = 1 << 7;
+const MSI_MASKING: u16 = 1 << 8;
 
 const MSIX_ENABLE: u16 = 1 << 15;
 const MSIX_FUNCTION_MASK: u16 = 1 << 14;

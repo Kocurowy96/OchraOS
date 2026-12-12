@@ -9,7 +9,7 @@ compositor (OchraWM, Material 3 Expressive), and Windows programs and Steam game
 Wine and Proton.
 
 > **Status: early development (stage 3 of 9).** OchraOS boots in QEMU, runs BusyBox and
-> reads and writes NVMe disks, but it has no installer, no graphics and no releases yet. It
+> reads and writes NVMe and SATA disks, but it has no installer, no graphics and no releases yet. It
 > is not something to use on a real computer. See [what works today](#what-works-today) and
 > the [roadmap](docs/roadmap.md).
 
@@ -37,10 +37,10 @@ Wine and Proton.
 | CPUs | SMP, local APIC and timer on every CPU, preemptive scheduler |
 | Processes | `fork`, `execve` of static ELF programs (PIE or not), `wait4`, signals, sessions and job control |
 | Files | VFS with a page cache, tmpfs, procfs, sysfs, initramfs, pipes, terminals with termios |
-| Disks | ACPI, PCI, NVMe (MSI-X interrupts, reads and writes), GPT partitions, block cache, `/dev/nvme*` |
+| Disks | ACPI, PCI, NVMe (MSI-X interrupts) and SATA through AHCI (MSI), reads and writes, GPT partitions, block cache, `/dev/nvme*` and `/dev/sd*` |
 | Userspace | BusyBox shell and tools on musl, with Ctrl-C, Ctrl-Z, `jobs` and `fg` |
 
-Next: ext2 and ext4 (stage 3), then dynamic glibc programs, threads and `epoll` (stage 4).
+Next: reading and writing ext2 and ext4, and booting from ext4 (stage 3), then dynamic glibc programs, threads and `epoll` (stage 4).
 
 ## Roadmap
 
@@ -75,16 +75,17 @@ You need Linux on x86_64 and:
   installed by itself),
 - QEMU (`qemu-system-x86_64`) and OVMF (UEFI firmware for QEMU),
 - GCC, make, git, curl and tar (to build musl, BusyBox and Limine from source),
-- `sfdisk` (util-linux) for the test disks, and coreutils.
+- `sfdisk` (util-linux) and e2fsprogs 1.47 or newer for the test disks, and coreutils.
 
-On Arch: `pacman -S qemu-full edk2-ovmf gcc make git curl util-linux`. On Debian or Ubuntu:
-`apt install qemu-system-x86 ovmf gcc make git curl fdisk`.
+On Arch: `pacman -S qemu-full edk2-ovmf gcc make git curl util-linux e2fsprogs`. On Debian
+or Ubuntu: `apt install qemu-system-x86 ovmf gcc make git curl fdisk e2fsprogs`.
 
 ```bash
 cargo xtask run
 ```
 
-builds everything and boots OchraOS in a QEMU window (4 CPUs, two NVMe test disks), with
+builds everything and boots OchraOS in a QEMU window (4 CPUs, two NVMe and two SATA test
+disks), with
 the serial console in your terminal, where you land in a BusyBox shell. Close the QEMU
 window to stop it.
 

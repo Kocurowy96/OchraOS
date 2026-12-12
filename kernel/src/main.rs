@@ -16,6 +16,7 @@
 extern crate alloc;
 
 mod acpi;
+mod ahci;
 mod banner;
 mod block;
 mod elf;

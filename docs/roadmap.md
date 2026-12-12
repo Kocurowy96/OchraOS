@@ -104,7 +104,7 @@ Checklist:
       serial console and on pseudo-terminals (`/dev/ptmx`, devpts), sessions and process
       groups, stopping and continuing processes, `poll`, `ppoll`, `select`, `pselect6`;
       ash with line editing and job control; minimal `/proc` and `/sys`
-- [ ] P3: disks (`docs/storage.md`), in three pitstops. First done: switches and wake-ups
+- [x] P3: disks (`docs/storage.md`), in three pitstops. First done: switches and wake-ups
       without waiting for a tick (idle tasks out of the run queue, reschedule IPIs,
       asynchronous console output), with a latency test
   - [x] P3a: ACPI tables, PCI over ECAM (MCFG), MMIO and DMA frames in `ochra-frame`; NVMe
@@ -118,8 +118,9 @@ Checklist:
         capabilities), `kill` permissions, `access` by the real IDs; `cargo xtask test
         <case> --repeat N`; every wait queue registration after marking the task sleeping,
         with a lock contention self-test
-  - [ ] P3c: AHCI with MSI; the ext4 partition made by `mkfs.ext4 -d` (every feature given
-        with `-O`, fixed UUID, hash seed and time), `e2fsck -fn` in CI; final tests
+  - [x] P3c: AHCI with MSI; the ext4 partition made by `mkfs.ext4 -d` (every feature given
+        with `-O`, fixed UUID, hash seed and time), `e2fsck -fn` in CI; final tests (SATA
+        disks next to NVMe, a 2 TiB sparse disk for block numbers above 2^32)
 - [ ] P4: ext2 (read and write), then ext4 (extents, 64bit, flex_bg, metadata checksums),
       writing without the journal (see `docs/decisions.md`); `mount`, `umount2`; the kernel
       mounts `root=`; boot test from ext4 on a virtual NVMe disk; in CI, after the write

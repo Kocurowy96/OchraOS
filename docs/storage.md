@@ -111,7 +111,11 @@ AHCI mode, and for every implemented port with a device present (`SSTS.DET = 3`,
 of an ATA disk): stop the port, set up its command list, received-FIS area and one command
 table, start it. Commands are ATA: IDENTIFY DEVICE, READ DMA EXT, WRITE DMA EXT (48-bit LBA)
 and FLUSH CACHE EXT, with the data described by a PRDT. Errors (`PxIS` error bits, `PxTFD`
-error status) become `EIO`; timeouts mark the port failed. Interrupts: MSI.
+error status) become `EIO`, and the port is recovered (AHCI 1.3.1, 6.2.2.1: stop it, clear
+`PxSERR` and `PxIS`, a COMRESET if the device is still busy, start it); a port that cannot
+be recovered, or a command that times out (30 s), marks the port failed. Interrupts: MSI,
+one message for the whole HBA; the handler clears each port's `PxIS` before its bit in
+`IS`.
 
 ## Block layer
 
@@ -177,6 +181,13 @@ Block devices appear in `/dev` as Linux names them, with Linux's device numbers:
 | its partitions | `nvme0n1p1`, `nvme0n1p2`… | 259:1, 259:2… |
 | first SATA disk | `sda` | 8:0 |
 | its partitions | `sda1`, `sda2`… | 8:1, 8:2… |
+| second SATA disk | `sdb` | 8:16 |
+| 17th SATA disk | `sdq` | 65:0 |
+| a SATA disk's partitions past the 15th | `sda16`… | 259:N |
+
+SATA disks are named and numbered as Linux's `sd` driver does: in the order found, `sda` to
+`sdz`, then `sdaa`; 16 numbers per disk under majors 8, 65–71 and 128–135; partitions past
+the 15th, and NVMe disks, get the next free number under 259.
 
 `/proc/partitions` lists them (`major minor #blocks name`, blocks of 1 KiB).
 
@@ -202,7 +213,7 @@ in the image builder:
 - `mkfs.ext4 -d` (e2fsprogs) makes the ext4 partition from a directory, with every feature
   given by `-O` (none taken from the host's `mke2fs.conf`), a fixed UUID and hash seed, and
   `E2FSPROGS_FAKE_TIME` for the timestamps, so the image does not depend on the host;
-- `e2fsck -fn` checks it in CI.
+- `e2fsck -fn` checks it on every build, locally and in CI.
 
 The layout (64 MiB, GPT):
 
@@ -210,13 +221,34 @@ The layout (64 MiB, GPT):
 | --- | --- | --- |
 | 1 | `ochra-pattern` | every 8-byte word holds a value computed from its byte offset on the disk, so any read can be checked |
 | 2 | `ochra-scratch` | zeros; the kernel's write tests write here, and `xtask` checks the result in the image file after the boot |
-| 3 | `ochra-root` | ext4 (P3c), for the root filesystem in P4 |
+| 3 | `ochra-root` | ext4 (P3c) with the same files as the initramfs, for the root filesystem in P4 |
 
 Each boot gets a fresh copy once the kernel writes (P3b), so boots do not depend on each
 other. A second image has a damaged primary GPT header, so the backup header is tested too.
 It is always attached read-only: the firmware (OVMF) repairs a damaged primary header from
 the backup when it can write, before the kernel ever sees the disk. The NVMe disk and the
-SATA disk get their own copies.
+SATA disks get their own copies.
+
+The test machine (`xtask/src/qemu.rs`):
+
+| Where | Disk | Writable for the kernel |
+| --- | --- | --- |
+| `nvme0`, namespace 1 (`nvme0n1`) | fresh copy of the test disk | yes (QEMU's vendor ID) |
+| `nvme1`, namespace 1 (`nvme1n1`) | the damaged copy, `mdts=2`, QEMU `readonly=on` | no (claims to be Intel's) |
+| `nvme1`, namespace 2 (`nvme1n2`) | the large disk, QEMU `readonly=on` | no |
+| SATA port 0 (`sda`) | the boot image (FAT32, no partition table) | yes ("QEMU HARDDISK") |
+| SATA port 1 (`sdb`) | fresh copy of the test disk | yes ("QEMU HARDDISK") |
+| SATA port 2 (`sdc`) | fresh copy of the test disk, model "OCHRA FOREIGN DISK" | no |
+| SATA port 3 (`sdd`) | the large disk, model "OCHRA BIG DISK" | no |
+
+QEMU's SATA disks cannot be read-only, so after each boot xtask checks that `sdc` is still
+the template byte for byte (and `sdd` still has its markers).
+
+The large disk has 2^32 + 2^25 blocks (2 TiB and 16 GiB) in a sparse file, so block numbers
+above 2^32 are tested: bytes 3 and 4 of a 48-bit ATA block number, the upper half of NVMe's.
+It is zeros except four marker blocks, each holding the pattern of its own byte offsets and
+each with another byte of its block number set; a byte lost on the way to the disk reads
+zeros instead. Each file takes a few KiB on the host.
 
 ## Tests
 
@@ -231,7 +263,7 @@ SATA disk get their own copies.
   and a device), so `xtask` computes the expected output from the image layout.
 - After the boot, `xtask` reads the image file on the host and checks what the kernel wrote.
 - The boot test runs BusyBox: `cat /proc/partitions`, and `dd` of a partition through
-  `md5sum`, compared with the sum `xtask` computes on the host.
+  `sha256sum`, compared with the sum `xtask` computes on the host.
 
 ## As built in P3a
 
@@ -307,9 +339,54 @@ SATA disk get their own copies.
   `ENOSYS`). The checks for a user who is not root (`EACCES` when opening a node, for
   `BLKFLSBUF`) came with `setuid`, right after P3b.
 
+## As built in P3c
+
+- Kernel: `ahci.rs` (HBA reset, ports, IDENTIFY, reads, writes, flushes, error recovery,
+  MSI), `Device::enable_msi` in `pci.rs` (one message, 32- or 64-bit, masking), `sd` names
+  and numbers in the block layer (`block::Numbering`, `block::scsi_disk_name`).
+- One command at a time per port, in slot 0, up to 256 KiB (at most 65 PRDT entries; the
+  frame has room for 120). A command waits on the port's wait queue and the tick, like
+  NVMe's; before the scheduler starts it polls. Ports are set up one after another; an
+  empty port costs at most 100 ms at boot (QEMU's links are up at once; Linux waits up to
+  2 s for a slow link).
+- A disk is writable only if its IDENTIFY model is "QEMU HARDDISK"; the boot image (`sda`)
+  is one, but nothing writes to it.
+- The ext4 partition (`xtask/src/ext4.rs`): `mkfs.ext4 -d` from the initramfs's files
+  (`xtask/src/tree.rs` writes them once as a cpio archive and once as a directory), with
+  `-O none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,flex_bg,
+  sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum,orphan_file` (what
+  e2fsprogs 1.47 turns on for ext4), 4 KiB blocks, 256-byte inodes, 2048 inodes, a 4 MiB
+  journal, no reserved blocks, our own `mke2fs.conf` (`MKE2FS_CONFIG`), fixed UUID
+  (`4f434852-4100-4000-8000-0000000000e4`), hash seed and label (`ochra-root`), and
+  `E2FSPROGS_FAKE_TIME` (2025-12-01). `-d` copies owners and times from the host's files,
+  so `debugfs` then sets every inode to root and that time. `e2fsck -fn` must find it
+  clean, or the build stops. CI installs e2fsprogs 1.47.0 (Ubuntu 24.04).
+- The block cache flushes a disk only when something was written to it since its last
+  flush. Before, the `writeback` task flushed every writable disk every 5 seconds; with
+  three of them it held memory long enough while it waited that the user tests' leak check
+  saw it (32 heap bytes, in two of five boots).
+- Tests: the PCI self-test as before (the AHCI function, its BARs and MSI capability);
+  the disk self-tests now cover four test disks (`nvme0n1`, `nvme1n1`, `sdb`, `sdc`) for
+  reads, bounds, ext4 and, on the writable ones, writes; the boot image on `sda` (FAT32
+  boot sector); `sd` device numbers and names (`sdz`, `sdaa`, `sdzz`, `sdaaa`); the ext4
+  superblock on every test disk (magic, inode and block counts, block size, UUID, label);
+  the large disk on NVMe and SATA (markers, a read across one, its end); an error from the
+  disk (a read past its end sent straight to the driver: `EIO`, the port recovered once,
+  reads work again); the readers on all four disks, with interrupts counted for `ahci0`
+  too. `/checks/blockdev` covers both kinds of disk (180 checks); `/init` prints the
+  SHA-256 of all four pattern partitions; xtask checks the images after each boot (`sdb`
+  like `nvme0n1`, `sdc` unchanged, `sdd`'s markers).
+- Checked against deliberately broken versions: byte 4 of the ATA block number dropped,
+  the upper half of NVMe's dropped (both: wrong data at the large disk's third marker),
+  and no recovery after an error (the recovery count). QEMU's HBA keeps going after an
+  error where a real one stops the port, so the tests show that recovery runs and works,
+  not that it is needed.
+
 ## Not in P3
 
 - More than one I/O queue (one per CPU), NVMe controller reset after a failure, hot-plug.
+- AHCI: native command queuing (NCQ, 32 slots), port multipliers, ATAPI (CD/DVD), link
+  power management, resetting a failed port later; ports set up in parallel.
 - MBR partition tables, `BLKRRPART` (re-reading partitions), `/sys/block`.
 - `O_DIRECT`.
 - IOMMU (VT-d / AMD-Vi).

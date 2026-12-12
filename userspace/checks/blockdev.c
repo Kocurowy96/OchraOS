@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
 // Block device files on the test disks that `cargo xtask` attaches (xtask/src/disk.rs, whose
-// layout and patterns this repeats): nvme0 is writable, nvme1 is read-only. Run by /init as
+// layout and patterns this repeats): nvme0n1 and sdb are writable, nvme1n1 and sdc read-only
+// (not QEMU's disks, as far as the kernel knows). Run by /init as
 // root. The host has no such disks, so unlike /tests this is not compared with the host: it
 // checks every result itself, prints a line for each check that fails, and ends with
 // "blockdev: all N checks passed" (which `cargo xtask test` looks for) or how many failed.
@@ -44,14 +45,24 @@
 #define SCRATCH_SIZE (16384ULL * BLOCK)
 
 static int checks, failures;
+// The device the checks are about, for the failure messages.
+static const char *device = "";
 
 static void expect(const char *what, int ok) {
     checks++;
     if (!ok) {
         failures++;
-        printf("blockdev: FAILED %s (errno %d)\n", what, errno);
+        printf("blockdev: FAILED %s: %s (errno %d)\n", device, what, errno);
         fflush(stdout);
     }
+}
+
+// Opens /dev/<name> and makes it the device the checks are about.
+static int open_device(const char *name, int flags) {
+    static char path[64];
+    snprintf(path, sizeof path, "/dev/%s", name);
+    device = name;
+    return open(path, flags);
 }
 
 // The word at byte `offset` of the disk, in the pattern partition (`disk::pattern`).
@@ -87,18 +98,20 @@ static void fill(uint8_t *bytes, size_t length, uint64_t offset, uint64_t change
     }
 }
 
-static void check_node(const char *path, unsigned number) {
+static void check_node(const char *name, unsigned major_number, unsigned minor_number) {
+    char path[64];
+    snprintf(path, sizeof path, "/dev/%s", name);
+    device = name;
     struct stat info;
-    char what[96];
-    snprintf(what, sizeof what, "stat %s", path);
-    expect(what, stat(path, &info) == 0 && S_ISBLK(info.st_mode) &&
-                     (info.st_mode & 07777) == 0660 && info.st_uid == 0 &&
-                     major(info.st_rdev) == 259 && minor(info.st_rdev) == number);
+    expect("stat", stat(path, &info) == 0 && S_ISBLK(info.st_mode) &&
+                       (info.st_mode & 07777) == 0660 && info.st_uid == 0 &&
+                       major(info.st_rdev) == major_number &&
+                       minor(info.st_rdev) == minor_number);
 }
 
-static void check_pattern_partition(void) {
-    int fd = open("/dev/nvme0n1p1", O_RDONLY);
-    expect("open nvme0n1p1", fd >= 0);
+static void check_pattern_partition(const char *name, int writable) {
+    int fd = open_device(name, O_RDONLY);
+    expect("open", fd >= 0);
 
     uint64_t size64 = 0;
     unsigned long blocks = 0;
@@ -108,7 +121,7 @@ static void check_pattern_partition(void) {
     expect("BLKGETSIZE", ioctl(fd, BLKGETSIZE, &blocks) == 0 && blocks == PATTERN_SIZE / 512);
     expect("BLKSSZGET", ioctl(fd, BLKSSZGET, &logical) == 0 && logical == 512);
     expect("BLKPBSZGET", ioctl(fd, BLKPBSZGET, &physical) == 0 && physical == 512);
-    expect("BLKROGET on nvme0", ioctl(fd, BLKROGET, &readonly) == 0 && readonly == 0);
+    expect("BLKROGET", ioctl(fd, BLKROGET, &readonly) == 0 && readonly == !writable);
     errno = 0;
     expect("an unknown ioctl gives ENOTTY", ioctl(fd, 0x1234, 0) == -1 && errno == ENOTTY);
 
@@ -155,13 +168,13 @@ static void check_pattern_partition(void) {
     expect("SEEK_HOLE", lseek(fd, 100, SEEK_HOLE) == (off_t)PATTERN_SIZE);
     errno = 0;
     expect("SEEK_DATA at the end", lseek(fd, PATTERN_SIZE, SEEK_DATA) == -1 && errno == ENXIO);
-    expect("fsync nvme0n1p1", fsync(fd) == 0);
-    expect("close nvme0n1p1", close(fd) == 0);
+    expect("fsync", fsync(fd) == 0);
+    expect("close", close(fd) == 0);
 }
 
-static void check_writes(void) {
-    int fd = open("/dev/nvme0n1p2", O_RDWR);
-    expect("open nvme0n1p2 for writing", fd >= 0);
+static void check_writes(const char *name) {
+    int fd = open_device(name, O_RDWR);
+    expect("open for writing", fd >= 0);
 
     // Inside the self-test's write of blocks 1000-2199, at an odd offset, over many pages.
     static uint8_t data[70000], back[70000];
@@ -197,26 +210,26 @@ static void check_writes(void) {
     expect("write after SEEK_END", lseek(fd, -4, SEEK_END) == (off_t)SCRATCH_SIZE - 4 &&
                                        write(fd, data, 8) == 4);
     expect("fsync at the end", fsync(fd) == 0);
-    expect("close nvme0n1p2", close(fd) == 0);
+    expect("close", close(fd) == 0);
 }
 
-static void check_read_only(void) {
-    int fd = open("/dev/nvme1n1p2", O_RDWR);
-    expect("open the read-only nvme1n1p2 for writing", fd >= 0);
+static void check_read_only(const char *name) {
+    int fd = open_device(name, O_RDWR);
+    expect("open the read-only disk for writing", fd >= 0);
     int readonly = 0;
-    expect("BLKROGET on nvme1", ioctl(fd, BLKROGET, &readonly) == 0 && readonly == 1);
+    expect("BLKROGET", ioctl(fd, BLKROGET, &readonly) == 0 && readonly == 1);
     uint8_t byte = 0;
     errno = 0;
-    expect("pwrite to nvme1 gives EPERM", pwrite(fd, &byte, 1, 0) == -1 && errno == EPERM);
+    expect("pwrite gives EPERM", pwrite(fd, &byte, 1, 0) == -1 && errno == EPERM);
     errno = 0;
-    expect("an empty pwrite to nvme1 gives EPERM", pwrite(fd, &byte, 0, 0) == -1 &&
-                                                       errno == EPERM);
-    expect("fsync nvme1n1p2", fsync(fd) == 0);
-    expect("close nvme1n1p2", close(fd) == 0);
+    expect("an empty pwrite gives EPERM", pwrite(fd, &byte, 0, 0) == -1 && errno == EPERM);
+    expect("fsync", fsync(fd) == 0);
+    expect("close", close(fd) == 0);
 }
 
 // A block device node made by hand: the same disk through it; a number no disk has.
 static void check_mknod(void) {
+    device = "mknod";
     expect("mknod 259:1", mknod("/tmp/pattern", S_IFBLK | 0600, makedev(259, 1)) == 0);
     int fd = open("/tmp/pattern", O_RDONLY);
     uint8_t bytes[16];
@@ -235,7 +248,7 @@ static void check_mknod(void) {
 // even through a descriptor root opened. It must leave root's group too, or the group bits
 // would let it open them.
 static void check_user(void) {
-    int fd = open("/dev/nvme0n1p1", O_RDONLY);
+    int fd = open_device("nvme0n1p1", O_RDONLY);
     pid_t child = fork();
     if (child == 0) {
         if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) {
@@ -258,14 +271,25 @@ static void check_user(void) {
 }
 
 int main(void) {
-    check_node("/dev/nvme0n1", 0);
-    check_node("/dev/nvme0n1p1", 1);
-    check_node("/dev/nvme0n1p3", 3);
-    check_node("/dev/nvme1n1", 4);
-    check_node("/dev/nvme1n1p2", 6);
-    check_pattern_partition();
-    check_writes();
-    check_read_only();
+    check_node("nvme0n1", 259, 0);
+    check_node("nvme0n1p1", 259, 1);
+    check_node("nvme0n1p3", 259, 3);
+    check_node("nvme1n1", 259, 4);
+    check_node("nvme1n1p2", 259, 6);
+    check_node("sda", 8, 0);
+    check_node("sdb", 8, 16);
+    check_node("sdb1", 8, 17);
+    check_node("sdb3", 8, 19);
+    check_node("sdc", 8, 32);
+    check_node("sdc2", 8, 34);
+    check_pattern_partition("nvme0n1p1", 1);
+    check_pattern_partition("nvme1n1p1", 0);
+    check_pattern_partition("sdb1", 1);
+    check_pattern_partition("sdc1", 0);
+    check_writes("nvme0n1p2");
+    check_writes("sdb2");
+    check_read_only("nvme1n1p2");
+    check_read_only("sdc2");
     check_mknod();
     check_user();
     if (failures == 0) {

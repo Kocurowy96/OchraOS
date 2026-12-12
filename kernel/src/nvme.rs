@@ -439,7 +439,7 @@ pub fn probe(device: &Device, index: usize) {
     match start(device, &name) {
         Ok(namespaces) => {
             for namespace in namespaces {
-                block::add_disk(namespace);
+                block::add_disk(namespace, block::Numbering::Extended);
             }
         }
         Err(problem) => error!("{name}: {problem}"),

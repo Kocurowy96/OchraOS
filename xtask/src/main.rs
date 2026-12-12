@@ -8,12 +8,14 @@ mod busybox;
 mod check_unsafe;
 mod cpio;
 mod disk;
+mod ext4;
 mod git;
 mod image;
 mod limine;
 mod musl;
 mod qemu;
 mod test;
+mod tree;
 mod userspace;
 
 use std::error::Error;
@@ -64,9 +66,9 @@ fn main() -> ExitCode {
     }
     let result = match command {
         Some("build") => build(profile).map(|_| ()),
-        Some("run") => build(profile).and_then(|image| {
+        Some("run") => build(profile).and_then(|(image, userspace)| {
             // Fresh disks for every run (`disk::build` copies the template).
-            let disks = disk::build(&build_dir()?)?;
+            let disks = disk::build(&build_dir()?, &userspace.tree)?;
             qemu::run(&image, &disks)
         }),
         Some("check-unsafe") => check_unsafe::run(),
@@ -91,14 +93,15 @@ enum Profile {
     Release,
 }
 
-/// Builds the kernel, Limine and the boot image `build/ochraos.img`. Returns the image path.
-fn build(profile: Profile) -> Result<PathBuf> {
+/// Builds the kernel, Limine and the boot image `build/ochraos.img`. Returns the image path
+/// and the user programs in it.
+fn build(profile: Profile) -> Result<(PathBuf, userspace::Built)> {
     let kernel = build_kernel(&[], profile)?;
     let bootloader = limine::build(&build_dir()?)?;
-    let (initramfs, _) = userspace::build()?;
+    let userspace = userspace::build()?;
     let image = build_dir()?.join("ochraos.img");
-    image::create(&image, &kernel, &bootloader, &initramfs, "")?;
-    Ok(image)
+    image::create(&image, &kernel, &bootloader, &userspace.initramfs, "")?;
+    Ok((image, userspace))
 }
 
 /// Compiles the kernel crate for bare metal with the given cargo features and returns the

@@ -16,12 +16,13 @@ You need:
 - QEMU (`qemu-system-x86_64`) and OVMF,
 - for building Limine from source: `gcc`, GNU `ld`, `make`, `nasm`, `curl`, `tar`,
 - `mtools` for writing the FAT boot image,
-- `sfdisk` (util-linux) for the partition tables of the test disks.
+- `sfdisk` (util-linux) for the partition tables of the test disks,
+- e2fsprogs 1.47 or newer (`mkfs.ext4`, `debugfs`, `e2fsck`) for their ext4 filesystem.
 
 On Arch / Garuda:
 
 ```
-sudo pacman -S --needed qemu-system-x86 edk2-ovmf gcc make nasm mtools curl util-linux
+sudo pacman -S --needed qemu-system-x86 edk2-ovmf gcc make nasm mtools curl util-linux e2fsprogs
 ```
 
 ## Code style

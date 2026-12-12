@@ -19,6 +19,11 @@ Stage 3, files and disks (in progress).
 
 ### Added
 
+- SATA disks (AHCI controllers) are found, read and written like NVMe disks, and appear as
+  `/dev/sda`, `/dev/sda1`… with Linux's names and numbers. As with NVMe, only the QEMU
+  emulator's disks are ever written.
+- Disks larger than 2 TiB are read at the right place (tested with a 2 TiB disk on NVMe
+  and SATA).
 - Programs can switch to another user or group (`su`-style tools, services that drop
   root), with the same rules as on Linux.
 - OchraOS writes to disks, and keeps recently used parts of them in memory so they are read
@@ -42,6 +47,7 @@ Stage 3, files and disks (in progress).
 
 ### Changed
 
+- A disk nothing was written to is no longer asked to flush its cache every 5 seconds.
 - Programs that wait for each other (pipes, `poll`, a parent waiting for its child) react in
   microseconds instead of up to 10 milliseconds, and the system log no longer slows programs
   down.

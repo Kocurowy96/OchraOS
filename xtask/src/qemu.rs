@@ -61,8 +61,6 @@ pub fn command(image: &Path, disks: &Disks) -> Result<Command> {
         .arg(pflash(&code, true))
         .arg("-drive")
         .arg(pflash(&vars_copy, false))
-        .arg("-drive")
-        .arg(format!("format=raw,file={}", image.display()))
         // A triple fault resets the machine; stop instead of looping through boot forever.
         .arg("-no-reboot");
     // The test disks as two NVMe controllers. The first is QEMU's own (vendor 1b36) and
@@ -85,7 +83,37 @@ pub fn command(image: &Path, disks: &Disks) -> Result<Command> {
             ))
             .arg("-device")
             .arg(format!(
-                "nvme,serial=OCHRA-DISK-{index},drive=nvme{index}{device_options}"
+                "nvme,id=nvmectl{index},serial=OCHRA-DISK-{index},drive=nvme{index}{device_options}"
+            ));
+    }
+    // The large disk (`disk::BIG_SECTORS`) as the second namespace of the second
+    // controller, read-only like the first.
+    qemu.arg("-drive")
+        .arg(format!(
+            "if=none,id=nvme1n2,format=raw,readonly=on,file={}",
+            disks.big_nvme.display()
+        ))
+        .args(["-device", "nvme-ns,drive=nvme1n2,bus=nvmectl1,nsid=2"]);
+    // The q35 machine's own SATA controller (ICH9 AHCI): the boot image on port 0, the
+    // firmware boots from it; the test disks on ports 1 and 2, the large disk on port 3.
+    // Port 1's model is QEMU's own, so the kernel may write to it; the others' are not, so
+    // it must not, and as QEMU's SATA disks cannot be read-only, xtask checks afterwards
+    // that it did not.
+    let sata = [
+        (0, image, "QEMU HARDDISK", "OCHRA-BOOT"),
+        (1, &disks.sata, "QEMU HARDDISK", "OCHRA-SATA-1"),
+        (2, &disks.sata_foreign, "OCHRA FOREIGN DISK", "OCHRA-SATA-2"),
+        (3, &disks.big_sata, "OCHRA BIG DISK", "OCHRA-SATA-3"),
+    ];
+    for (port, disk, model, serial) in sata {
+        qemu.arg("-drive")
+            .arg(format!(
+                "if=none,id=sata{port},format=raw,file={}",
+                disk.display()
+            ))
+            .arg("-device")
+            .arg(format!(
+                "ide-hd,bus=ide.{port},drive=sata{port},model={model},serial={serial}"
             ));
     }
     Ok(qemu)

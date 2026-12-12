@@ -5,7 +5,7 @@
 
 use log::{info, warn};
 
-use crate::{nvme, pci};
+use crate::{ahci, nvme, pci};
 
 /// Walks PCI and starts the disk drivers. The disks and their partitions are then in
 /// `block::devices()`. Runs on the boot CPU after `acpi::init`, before the scheduler: until
@@ -17,11 +17,18 @@ pub fn init() {
     }
 
     let devices = pci::scan();
-    let mut controllers = 0;
+    let (mut nvme_controllers, mut ahci_controllers) = (0, 0);
     for device in &devices {
-        if device.class == (0x01, 0x08, 0x02) {
-            nvme::probe(device, controllers);
-            controllers += 1;
+        match device.class {
+            (0x01, 0x08, 0x02) => {
+                nvme::probe(device, nvme_controllers);
+                nvme_controllers += 1;
+            }
+            (0x01, 0x06, 0x01) => {
+                ahci::probe(device, ahci_controllers);
+                ahci_controllers += 1;
+            }
+            _ => {}
         }
     }
     let disks = crate::block::devices();
