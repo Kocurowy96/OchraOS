@@ -1,6 +1,15 @@
 {# SPDX-License-Identifier: MIT OR Apache-2.0 #}
 {% extends "base.html" %}
+{% block title %}Page not found — {{ config.title }}{% endblock title %}
 {% block content %}
-  <h1>Page not found</h1>
-  <p><a href="{{ config.base_url }}/">Back to the home page</a></p>
+  <section class="wrap section stack">
+    <div class="heading">
+      <p class="eyebrow">404</p>
+      <h1 class="h1-page">Page not found</h1>
+    </div>
+    <p class="lead">This page does not exist, or it has moved.</p>
+    <div class="actions">
+      <a class="button button-filled" href="{{ config.base_url }}/">Back to the home page</a>
+    </div>
+  </section>
 {% endblock content %}
