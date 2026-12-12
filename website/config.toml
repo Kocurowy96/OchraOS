@@ -13,3 +13,4 @@ generate_feeds = false
 
 [extra]
 repo_url = "https://github.com/Kocurowy96/OchraOS"
+docs_url = "https://github.com/Kocurowy96/OchraOS/blob/main/docs"

@@ -17,3 +17,34 @@ linux_matching_programs = 27
 
 # The date these numbers were measured (YYYY-MM-DD).
 updated = "2026-12-12"
+
+# What the Progress section says about the Linux compatibility suite.
+ltp = "Not started"
+ltp_note = "no results from a Linux compatibility suite yet"
+
+# One card per stage in the Progress section. `state` is "done", "current" or "planned".
+# Keep these in line with docs/roadmap.md.
+[[stages]]
+label = "Stage 0"
+state = "done"
+text = "Boot, serial log, CPU tables, CI"
+
+[[stages]]
+label = "Stage 1"
+state = "done"
+text = "Memory, KASLR, timer, scheduler, multicore"
+
+[[stages]]
+label = "Stage 2"
+state = "done"
+text = "Linux ABI: musl programs and BusyBox sh"
+
+[[stages]]
+label = "Stage 3"
+state = "current"
+text = "Files, terminals, NVMe and SATA, ext4"
+
+[[stages]]
+label = "Stages 4–9"
+state = "planned"
+text = "glibc, network, graphics, desktop, Steam"
