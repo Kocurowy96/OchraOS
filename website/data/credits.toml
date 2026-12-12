@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Who made OchraOS: shown in the footer and on the Credits page. Whether models are named is
+# an open question (the project-design chat advised against it); to change the policy, edit
+# only this file. `kind` is "human" or "ai".
+
+[[people]]
+name = "Kocurowy96"
+kind = "human"
+role = "The idea, the design decisions, the mascots, and the review and sign-off of every change"
+
+[[people]]
+name = "Claude Opus 5.5 (chat)"
+kind = "ai"
+role = "The idea, project design and planning"
+
+[[people]]
+name = "Claude Opus 5.5 (Claude Code)"
+kind = "ai"
+role = "The whole kernel and the rest of the system"
+
+[[people]]
+name = "Claude Sonnet 5.5 (Claude Code)"
+kind = "ai"
+role = "This website and the branding documents"
+
+# Projects OchraOS is built with or on. Shown on the Credits page.
+[[tools]]
+name = "Limine"
+url = "https://limine-bootloader.org"
+what = "boots the kernel"
+
+[[tools]]
+name = "musl"
+url = "https://musl.libc.org"
+what = "the C library of our test programs and BusyBox"
+
+[[tools]]
+name = "BusyBox"
+url = "https://busybox.net"
+what = "the shell and the basic tools"
+
+[[tools]]
+name = "QEMU"
+url = "https://www.qemu.org"
+what = "runs the system for every test"
+
+[[tools]]
+name = "Zola"
+url = "https://www.getzola.org"
+what = "builds this website"
+
+[[tools]]
+name = "Roboto Flex"
+url = "https://github.com/googlefonts/roboto-flex"
+what = "the font of this website (SIL OFL 1.1)"

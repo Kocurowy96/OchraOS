@@ -280,6 +280,21 @@ h2 { font-size: clamp(2rem, 4vw, 2.75rem); font-weight: 800; letter-spacing: -0.
 .post-body h2 { font-size: 1.75rem; margin-top: 1.6em; }
 
 .site-footer { border-top: 1px solid var(--line); padding: 28px 0; font-size: 0.875rem; color: var(--subtle); }
+.footer-credits { display: flex; flex-direction: column; gap: 12px; padding-bottom: 24px; }
+.footer-heading { font-size: 1rem; font-weight: 800; color: var(--text); letter-spacing: 0; }
+.footer-people { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+.footer-people li { display: flex; flex-direction: column; gap: 2px; }
+.footer-people strong { color: var(--text); font-weight: 700; }
+
+.credit-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+.credit {
+  display: flex; flex-direction: column; gap: 6px; padding: 24px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 28px;
+}
+.credit-human { border-color: var(--primary); }
+.credit-name { font-size: 1.25rem; font-weight: 750; }
+.credit-role { color: var(--muted); }
+.tool-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; font-size: 1.0625rem; }
 .footer-inner { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
 
 @media (max-width: 600px) {
@@ -291,7 +306,7 @@ h2 { font-size: clamp(2rem, 4vw, 2.75rem); font-weight: 800; letter-spacing: -0.
   .hero-art { min-height: 340px; }
   .blob { width: 300px; height: 300px; }
   .lead { font-size: 1.125rem; }
-  .card, .tile, .crew-card { padding: 22px; }
+  .card, .tile, .crew-card, .credit { padding: 22px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

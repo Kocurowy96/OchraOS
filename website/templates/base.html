@@ -30,6 +30,7 @@
       <a href="{{ config.base_url }}/#progress">Progress</a>
       <a href="{{ config.base_url }}/#devlog">Devlog</a>
       <a href="{{ config.base_url }}/#docs">Docs</a>
+      <a href="{{ config.base_url }}/credits/">Credits</a>
       <a class="nav-button" href="{{ config.extra.repo_url }}">GitHub</a>
     </nav>
   </header>
@@ -39,6 +40,16 @@
   </main>
 
   <footer class="site-footer">
+    {% set credits = load_data(path="data/credits.toml") %}
+    <div class="wrap footer-credits">
+      <h2 class="footer-heading">Who made OchraOS</h2>
+      <ul class="footer-people">
+        {% for person in credits.people %}
+        <li><strong>{{ person.name }}</strong><span>{{ person.role }}</span></li>
+        {% endfor %}
+      </ul>
+      <p><a href="{{ config.base_url }}/credits/">All credits and thanks</a></p>
+    </div>
     <div class="wrap footer-inner">
       <span>Kernel GPL-2.0-only · userspace MIT or Apache-2.0 · art CC-BY-SA-4.0</span>
       <span>No cookies, no trackers, no third-party requests · Font: Roboto Flex, <a href="{{ get_url(path='fonts/OFL.txt') }}">SIL OFL 1.1</a></span>
