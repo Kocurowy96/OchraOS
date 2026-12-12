@@ -1019,7 +1019,13 @@ mod tests {
 
     #[test]
     fn bad_arguments_are_refused() {
-        for bad in ["nope", "--repeat", "--repeat 0", "--repeat many", "boot --repeat -1"] {
+        for bad in [
+            "nope",
+            "--repeat",
+            "--repeat 0",
+            "--repeat many",
+            "boot --repeat -1",
+        ] {
             assert!(parse(&arguments(bad)).is_err(), "{bad:?} was accepted");
         }
     }
