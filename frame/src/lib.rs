@@ -22,12 +22,14 @@ extern crate alloc;
 #[cfg(all(feature = "selftest", not(debug_assertions)))]
 compile_error!("the `selftest` feature must never be enabled in a release build");
 
+pub mod acpi;
 pub mod arch;
 pub mod boot;
 pub mod color;
 pub mod cpu_local;
 pub mod mm;
 mod panic;
+pub mod pci;
 pub mod random;
 #[cfg(feature = "selftest")]
 pub mod selftest;

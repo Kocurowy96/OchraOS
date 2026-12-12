@@ -41,10 +41,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install QEMU, OVMF and the tools to build Limine
+      - name: Install QEMU, OVMF, the tools to build Limine and sfdisk for the test disks
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends qemu-system-x86 ovmf nasm mtools
+          sudo apt-get install --yes --no-install-recommends qemu-system-x86 ovmf nasm mtools fdisk
       # GitHub's Linux runners support KVM, but /dev/kvm is not accessible by default.
       # Without it QEMU falls back to plain emulation, which also works, just slower.
       - name: Enable KVM

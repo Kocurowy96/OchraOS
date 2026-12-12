@@ -16,6 +16,7 @@
 extern crate alloc;
 
 mod banner;
+mod block;
 mod elf;
 mod errno;
 mod file;
@@ -23,10 +24,13 @@ mod fs;
 mod initramfs;
 mod logger;
 mod memory;
+mod nvme;
+mod pci;
 mod process;
 mod sched;
 mod selftest;
 mod signal;
+mod storage;
 mod syscall;
 mod time;
 mod tty;
@@ -111,6 +115,9 @@ fn main(boot: &'static BootInfo) -> ! {
     tty::init();
     vfs::init(boot.initramfs().unwrap_or(&[]));
     interrupts::enable();
+    // The disk drivers time their commands with the clocks; they poll, so they do not need
+    // the other CPUs or the scheduler.
+    storage::init(boot);
 
     // The other CPUs set up their own local APIC and timer, which needs the boot CPU's done.
     let others = smp::start_other_cpus(ap_main);

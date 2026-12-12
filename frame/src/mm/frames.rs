@@ -57,6 +57,28 @@ impl Frame {
         unsafe { pointer.write_volatile(value) }
     }
 
+    /// Reads the `index`-th 32-bit word of the frame. Panics if `index` is out of the frame.
+    pub fn read_u32(&self, index: usize) -> u32 {
+        assert!(
+            index < FRAME_SIZE as usize / 4,
+            "word {index} is outside the frame"
+        );
+        let pointer = direct_map(self.address).cast::<u32>().wrapping_add(index);
+        // SAFETY: as in `read_u64`.
+        unsafe { pointer.read_volatile() }
+    }
+
+    /// Writes the `index`-th 32-bit word of the frame. Panics if `index` is out of the frame.
+    pub fn write_u32(&mut self, index: usize, value: u32) {
+        assert!(
+            index < FRAME_SIZE as usize / 4,
+            "word {index} is outside the frame"
+        );
+        let pointer = direct_map(self.address).cast::<u32>().wrapping_add(index);
+        // SAFETY: as in `write_u64`.
+        unsafe { pointer.write_volatile(value) }
+    }
+
     /// Copies `bytes` into the frame at `offset`. Panics if they do not fit.
     pub fn write_bytes(&mut self, offset: usize, bytes: &[u8]) {
         assert!(

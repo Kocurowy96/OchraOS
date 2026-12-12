@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Memory management: physical frames, page tables (kernel and user), the kernel heap.
+//! Memory management: physical frames, page tables (kernel and user), the kernel heap, device
+//! registers (MMIO) and memory for devices (DMA).
 //!
 //! Physical memory is split into 4 KiB "frames". Before we have our own page tables we reach
 //! physical memory through Limine's direct map (HHDM): physical address `p` is visible at
 //! virtual address `p + offset`.
 
+pub mod dma;
 pub mod frames;
 pub mod heap;
+pub mod mmio;
 pub mod paging;
 pub mod tlb;
 pub mod user;

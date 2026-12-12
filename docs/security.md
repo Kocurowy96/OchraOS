@@ -132,6 +132,12 @@ attacks can come through trust and pressure on a maintainer.
 - Arch packages are an external dependency: follow Arch security advisories, be able to pin a
   package version in the image quickly.
 - Vulnerability reports: `SECURITY.md`, fast response, public thanks in the Hall of Fame.
+- GitHub watches the repository (since 2026-12-12): CodeQL code scanning (default setup:
+  Rust, C, the Actions workflows), Dependabot alerts for vulnerable or malicious
+  dependencies and security update pull requests, and secret scanning with push protection
+  (a push that contains a known kind of secret is refused). Their pull requests and Copilot
+  Autofix suggestions are reviewed and tested like any other change; an Autofix suggestion
+  that is taken counts as AI-assisted (`CONTRIBUTING.md`).
 
 ## Signing keys
 

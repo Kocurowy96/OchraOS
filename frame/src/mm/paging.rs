@@ -56,6 +56,25 @@ pub(super) const ADDRESS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
 const HUGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
 
+/// The kinds of memory in the direct map: all RAM the kernel may have to reach. It is mapped
+/// cacheable, so none of it may ever be mapped a second time as device memory (uncached):
+/// two mappings with different cache types of the same memory are undefined on x86.
+const DIRECT_MAPPED: [MemoryKind; 5] = [
+    MemoryKind::Usable,
+    MemoryKind::BootloaderReclaimable,
+    MemoryKind::KernelAndModules,
+    MemoryKind::AcpiReclaimable,
+    MemoryKind::AcpiNvs,
+];
+
+/// Whether any byte of the physical range `start..end` is in the direct map (see
+/// [`DIRECT_MAPPED`]), i.e. RAM rather than device memory.
+pub(crate) fn overlaps_direct_map(start: u64, end: u64) -> bool {
+    crate::boot::BOOT_INFO.memory_regions().any(|region| {
+        DIRECT_MAPPED.contains(&region.kind) && region.start < end && start < region.end()
+    })
+}
+
 /// Permissions of a mapping.
 #[derive(Clone, Copy, Debug)]
 pub struct Access {
@@ -377,16 +396,9 @@ pub fn init(boot: &BootInfo) -> Report {
     let offset = boot
         .direct_map_offset()
         .expect("checked in kmain before the kernel starts");
-    let mapped_kinds = [
-        MemoryKind::Usable,
-        MemoryKind::BootloaderReclaimable,
-        MemoryKind::KernelAndModules,
-        MemoryKind::AcpiReclaimable,
-        MemoryKind::AcpiNvs,
-    ];
     for region in boot
         .memory_regions()
-        .filter(|region| mapped_kinds.contains(&region.kind))
+        .filter(|region| DIRECT_MAPPED.contains(&region.kind))
     {
         let mut phys = region.start;
         while phys < region.end() {

@@ -24,6 +24,9 @@
 #[cfg(all(feature = "selftest", not(debug_assertions)))]
 compile_error!("the `selftest` feature must never be enabled in a release build");
 
+#[cfg(feature = "selftest")]
+mod storage;
+
 /// Runs the self-test `name`. Without the `selftest` feature it only logs a warning.
 #[cfg(feature = "selftest")]
 pub fn run(name: &str) {
@@ -197,6 +200,10 @@ pub fn run_checks() {
     check_timer();
     check_user_space();
     check_terminal();
+    storage::check_acpi();
+    storage::check_pci();
+    storage::check_block_layer();
+    storage::check_disks();
 }
 
 /// Terminals: `TIOCSTI` (pushing bytes into a terminal's input, as if typed) is refused
@@ -451,6 +458,7 @@ pub fn spawn_tasks() {
     crate::sched::spawn("A", task_a);
     crate::sched::spawn("B", task_b);
     spawn_user_program("hello");
+    storage::spawn_readers();
 }
 
 /// Spawns the ring 3 test program `name` (see `ochra_frame::selftest::user_program`) in a new
@@ -485,6 +493,7 @@ pub fn spawn_tasks() {}
 pub fn tasks_finished() -> bool {
     #[cfg(feature = "selftest")]
     return TASKS_DONE.load(core::sync::atomic::Ordering::Acquire) == 2
+        && storage::readers_finished()
         && !USER_TESTS_RUNNING.load(core::sync::atomic::Ordering::Acquire);
     #[cfg(not(feature = "selftest"))]
     true

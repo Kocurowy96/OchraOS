@@ -21,6 +21,7 @@ use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::disk::{self, Disks};
 use crate::{Profile, Result, build_dir, build_kernel, image, limine, qemu, step, userspace};
 
 struct Case {
@@ -48,6 +49,19 @@ const BOOT: &[&str] = &[
     "heap:",
     "interrupts: legacy PIC masked, local APIC in",
     "timer: local APIC timer at 100 Hz",
+    // The test disks (`disk.rs`) as two NVMe controllers; the second one's primary GPT
+    // header is damaged.
+    "acpi: revision 2",
+    "pci: 8 functions on 1 buses",
+    "nvme0: QEMU NVMe Ctrl (serial OCHRA-DISK-0",
+    "up to 512 KiB per command, writable (QEMU disk)",
+    "nvme0n1: 131072 blocks of 512 bytes (64 MiB)",
+    "nvme0n1: GPT (primary header), 3 partitions: nvme0n1p1 \"ochra-pattern\" 16384 KiB",
+    "nvme1: QEMU NVMe Ctrl (serial OCHRA-DISK-1",
+    "up to 16 KiB per command",
+    "nvme1n1: the primary GPT header is bad (the header CRC32 does not match); using the backup",
+    "nvme1n1: GPT (backup header), 3 partitions",
+    "storage: 8 block devices",
     "self-test random: ok",
     "self-test frames: ok",
     "self-test heap: ok",
@@ -56,6 +70,10 @@ const BOOT: &[&str] = &[
     "self-test timer: ok",
     "self-test user space: ok",
     "self-test terminal: ok",
+    "self-test acpi: ok",
+    "self-test pci: ok",
+    "self-test block layer: ok",
+    "self-test disks: ok",
     "breakpoint (int3) at",
 ];
 
@@ -106,6 +124,9 @@ const CASES: &[Case] = &[
             "cpu 3 online",
             "hello from ring 3",
             "user task hello exited with status 0",
+            "self-test disk reader 1: 40 reads checked",
+            "self-test disk reader 2: 40 reads checked",
+            "self-test disk reader 3: 40 reads checked",
             "boot finished, idling",
         ],
     },
@@ -374,6 +395,7 @@ pub fn run() -> Result<()> {
     let bootloader = limine::build(&build_dir()?)?;
     let (initramfs, programs) = userspace::build()?;
     let image = build_dir()?.join("test.img");
+    let disks = disk::build(&build_dir()?)?;
 
     let mut failed = Vec::new();
     let mut kernel_addresses = Vec::new();
@@ -384,7 +406,7 @@ pub fn run() -> Result<()> {
         image::create(&image, &kernel, &bootloader, &initramfs, case.command_line)?;
         step(&format!("test {}: booting", case.name));
         let typing = TYPING.iter().find(|typing| typing.case == case.name);
-        let (log, qemu_errors) = boot(&image, case.qemu_args, typing)?;
+        let (log, qemu_errors) = boot(&image, &disks, case.qemu_args, typing)?;
         std::fs::write(build_dir()?.join(format!("test-{}.log", case.name)), &log)?;
         kernel_addresses.extend(kernel_virtual_address(&log));
         match case.name {
@@ -554,8 +576,13 @@ fn keep_failed_log(name: &str, problem: &str, log: &str, qemu_errors: &str) -> R
 
 /// Boots `image` headless and returns the serial output with colour codes removed, and
 /// QEMU's own error output.
-fn boot(image: &Path, extra_args: &[&str], typing: Option<&Typing>) -> Result<(String, String)> {
-    let mut qemu = qemu::command(image)?;
+fn boot(
+    image: &Path,
+    disks: &Disks,
+    extra_args: &[&str],
+    typing: Option<&Typing>,
+) -> Result<(String, String)> {
+    let mut qemu = qemu::command(image, disks)?;
     qemu.args(["-display", "none", "-serial", "stdio", "-monitor", "none"])
         .args(extra_args)
         // QEMU's stdin is the serial port's input.

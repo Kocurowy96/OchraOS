@@ -15,12 +15,13 @@ You need:
 - Rust (the version is pinned in `rust-toolchain.toml`; rustup installs it automatically),
 - QEMU (`qemu-system-x86_64`) and OVMF,
 - for building Limine from source: `gcc`, GNU `ld`, `make`, `nasm`, `curl`, `tar`,
-- `mtools` for writing the FAT boot image.
+- `mtools` for writing the FAT boot image,
+- `sfdisk` (util-linux) for the partition tables of the test disks.
 
 On Arch / Garuda:
 
 ```
-sudo pacman -S --needed qemu-system-x86 edk2-ovmf gcc make nasm mtools curl
+sudo pacman -S --needed qemu-system-x86 edk2-ovmf gcc make nasm mtools curl util-linux
 ```
 
 ## Code style

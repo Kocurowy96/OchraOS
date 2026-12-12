@@ -7,6 +7,7 @@
 mod busybox;
 mod check_unsafe;
 mod cpio;
+mod disk;
 mod git;
 mod image;
 mod limine;
@@ -51,7 +52,10 @@ fn main() -> ExitCode {
     }
     let result = match command {
         Some("build") => build(profile).map(|_| ()),
-        Some("run") => build(profile).and_then(|image| qemu::run(&image)),
+        Some("run") => build(profile).and_then(|image| {
+            let disks = disk::build(&build_dir()?)?;
+            qemu::run(&image, &disks)
+        }),
         Some("test") => test::run(),
         Some("check-unsafe") => check_unsafe::run(),
         _ => {

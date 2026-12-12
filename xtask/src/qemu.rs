@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::disk::Disks;
 use crate::{Result, step};
 
 /// Where distributions install OVMF, as (CODE, VARS) pairs. The first pair that exists is used.
@@ -32,15 +33,15 @@ const OVMF_LOCATIONS: &[(&str, &str)] = &[
 ];
 
 /// Boots the image with a window and the serial port connected to this terminal.
-pub fn run(image: &Path) -> Result<()> {
-    let mut qemu = command(image)?;
+pub fn run(image: &Path, disks: &Disks) -> Result<()> {
+    let mut qemu = command(image, disks)?;
     qemu.args(["-serial", "stdio"]);
     step("starting QEMU (close the window or press Ctrl+C to stop)");
     crate::run(&mut qemu)
 }
 
 /// The QEMU command line shared by `run` and `test`.
-pub fn command(image: &Path) -> Result<Command> {
+pub fn command(image: &Path, disks: &Disks) -> Result<Command> {
     let (code, vars) = find_ovmf()?;
     let vars_copy = image.with_file_name("ovmf-vars.fd");
     std::fs::copy(&vars, &vars_copy)?;
@@ -64,6 +65,23 @@ pub fn command(image: &Path) -> Result<Command> {
         .arg(format!("format=raw,file={}", image.display()))
         // A triple fault resets the machine; stop instead of looping through boot forever.
         .arg("-no-reboot");
+    // The test disks as two NVMe controllers (QEMU's own, vendor 1b36). The second one
+    // allows only 16 KiB per command (`mdts=2`: 2^2 pages), so the kernel's splitting of
+    // larger reads is tested too. Both are read-only until the kernel writes (P3b). The
+    // damaged one stays read-only for good: the firmware (OVMF) repairs a damaged primary
+    // GPT header from the backup when it can write, before the kernel ever sees it. Its
+    // failed attempt shows up as "aio failed" on QEMU's error output.
+    for (index, disk, extra) in [(0, &disks.good, ""), (1, &disks.damaged, ",mdts=2")] {
+        qemu.arg("-drive")
+            .arg(format!(
+                "if=none,id=nvme{index},format=raw,readonly=on,file={}",
+                disk.display()
+            ))
+            .arg("-device")
+            .arg(format!(
+                "nvme,serial=OCHRA-DISK-{index},drive=nvme{index}{extra}"
+            ));
+    }
     Ok(qemu)
 }
 

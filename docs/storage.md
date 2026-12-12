@@ -1,0 +1,266 @@
+# Storage design (stage 3, P3)
+
+How OchraOS finds disks and reads and writes them: ACPI tables, PCI, the NVMe and AHCI
+drivers, the block layer with its cache, GPT partitions and block device files. Filesystems
+on disks (ext2/ext4 in P4, EROFS in P5) sit on top of the block layer.
+
+```text
+ block device files (/dev/nvme0n1p1…)        ext4, EROFS (P4, P5)
+              │                                     │
+              └──────────── block cache ────────────┘
+                                │
+                 BlockDevice: whole disks, GPT partitions
+                                │
+                   NVMe driver │ AHCI driver           (kernel, safe Rust)
+                                │
+     PCI config space, MMIO regions, DMA frames, MSI/MSI-X, ACPI tables (ochra-frame)
+```
+
+The drivers' logic (queues, commands, errors) is safe Rust in the kernel. Everything that
+touches hardware directly is in `ochra-frame`, behind small safe types (rule 3 in
+`CLAUDE.md`).
+
+## ACPI tables
+
+Limine passes the address of the RSDP. `ochra-frame` reads the XSDT (or the RSDT on ACPI 1.0)
+and checks every table's checksum; a table with a wrong checksum is ignored and logged. Two
+tables are used, both plain data (no AML interpreter):
+
+- **MCFG**: where each PCI segment's configuration space is in memory (ECAM).
+- **MADT**: the I/O APICs and the interrupt source overrides (which legacy IRQ arrives on
+  which I/O APIC input, with what polarity and trigger). Only the I/O APIC uses it (P3b).
+
+## PCI
+
+PCI devices are found through ECAM: each function has 4 KiB of configuration space at a
+fixed address. The kernel starts at each MCFG segment's first bus and follows PCI-to-PCI
+bridges to the buses behind them (numbered by the firmware), as Linux does, so only buses
+that exist are read and mapped (1 MiB each). On every bus it looks at every device and
+function (functions 1–7 only on multi-function devices), and records the vendor and device
+IDs, class, BARs and capabilities.
+
+- **BARs** are decoded (memory or I/O, 32- or 64-bit, prefetchable) and sized the standard
+  way: memory decoding off, all ones written, the size read back, the old value restored.
+- **Capabilities** are walked with a bound on the list length, so a looping list from a
+  broken device cannot hang the kernel. MSI (ID 5) and MSI-X (ID 0x11) are used.
+- A driver claims a device by class (NVMe: 01:08:02, AHCI: 01:06:01), then enables memory
+  decoding and bus mastering for it. Devices nobody claims stay as the firmware left them.
+
+`ochra-frame` gives safe access:
+
+- `pci::Function`: configuration reads and writes of 8, 16 and 32 bits inside its 4 KiB;
+- `Mmio`: a BAR mapped uncached, with volatile 32- and 64-bit reads and writes at offsets
+  checked against its length. `ochra-frame` refuses to map a BAR that overlaps RAM in the
+  memory map;
+- `DmaFrame`: one 4 KiB frame a device may read or write, with its physical address. It is
+  given back to the frame allocator only when no command uses it any more; after a command
+  timed out it is never given back (leaked), because the device may still write into it.
+
+### DMA and the compiler
+
+A device writes memory without the CPU, so the compiler must not assume a buffer is
+unchanged while a command runs. Drivers read completion entries with volatile reads and an
+acquire fence before they look at the data; the CPU's caches are coherent with DMA on x86,
+so no cache flushing is needed. Devices are not confined (no IOMMU yet, `docs/security.md`).
+
+## Interrupts
+
+Devices interrupt through MSI or MSI-X only: a message is a write to the local APIC's
+address with the vector as data, so no I/O APIC and no AML (needed for legacy INTx routing)
+are involved. Vectors 0x50–0xEF are handed out by the kernel; a vector's handler finds its
+device through a table. Messages go to the boot CPU for now.
+
+The I/O APIC comes in P3b for the serial port: COM1's receive interrupt replaces polling on
+the timer tick.
+
+## NVMe
+
+The NVMe driver follows the NVMe base specification (2.0):
+
+1. Disable the controller (`CC.EN = 0`), wait for `CSTS.RDY = 0` (at most `CAP.TO` × 500 ms).
+2. Set up the admin queues (`AQA`, `ASQ`, `ACQ`), choose 4 KiB pages, the NVM command set,
+   64-byte submission and 16-byte completion entries, enable, wait for `CSTS.RDY = 1`.
+3. Identify the controller (model, serial, firmware, maximum transfer size `MDTS`, number of
+   namespaces) and the active namespaces (size, LBA format: 512 or 4096 bytes).
+4. Create one I/O completion queue and one I/O submission queue, with
+   `min(CAP.MQES + 1, 64)` entries.
+
+Commands:
+
+- **Read** and **Write** move whole LBAs into or out of frames described by PRPs: PRP1 is the
+  first page (it may start inside the page), PRP2 the second page, or, for more than two
+  pages, a PRP list (a frame of 512 physical addresses). Requests larger than `MDTS` (and
+  than 1 MiB, so one PRP list page is always enough) are split. All of these paths are
+  tested, including transfers that cross page boundaries.
+- **Flush** after writes, when the block layer is asked to make data durable.
+- Completions are matched by command ID; the phase bit tells new entries from old ones. A
+  status other than success becomes `EIO` (logged with its code). A command that does not
+  complete within its timeout marks the controller failed: every later request gets `EIO`.
+- `CSTS.CFS` (controller fatal status) also marks it failed. Resetting a failed controller
+  comes later. If starting a controller fails once it is enabled, its queue frames are
+  leaked with it: it may still read and write them.
+
+P3a polls the completion queue; P3b adds MSI-X (one vector for the admin queue, one for the
+I/O queue). A waiting task sleeps on a wait queue; the interrupt handler takes the new
+completions, records their status and wakes the waiters.
+
+## AHCI
+
+The AHCI driver (Serial ATA AHCI 1.3.1) handles the SATA controller (QEMU's ICH9): HBA reset,
+AHCI mode, and for every implemented port with a device present (`SSTS.DET = 3`, signature
+of an ATA disk): stop the port, set up its command list, received-FIS area and one command
+table, start it. Commands are ATA: IDENTIFY DEVICE, READ DMA EXT, WRITE DMA EXT (48-bit LBA)
+and FLUSH CACHE EXT, with the data described by a PRDT. Errors (`PxIS` error bits, `PxTFD`
+error status) become `EIO`; timeouts mark the port failed. Interrupts: MSI.
+
+## Block layer
+
+`BlockDevice` is a trait with the logical block size, the number of blocks, whether writing
+is allowed, and `read`, `write` and `flush` of whole blocks into or out of frames.
+
+- **Disks**: one `BlockDevice` per NVMe namespace or SATA disk.
+- **Partitions**: a `BlockDevice` that is a window onto its disk: block numbers are moved by
+  the partition's start, and every request is checked to lie inside it.
+- **Bounds checks** never overflow: a request for `count` blocks at `lba` is refused unless
+  `count <= blocks` and `lba <= blocks - count` (so `lba + count` is never computed in a way
+  that could wrap). Tests cover requests near `u64::MAX`, for partitions and whole disks.
+
+### Writing only to virtual disks
+
+Until ext4 has a journal, OchraOS writes only to QEMU's disks (`docs/security.md`). Writing
+is allowed only on an NVMe controller with QEMU's PCI vendor ID (`1b36`) or on a SATA disk
+whose IDENTIFY model is "QEMU HARDDISK". Every other disk is read-only, and the log says so.
+There is no switch to change this.
+
+### Block cache
+
+One cache per disk, in 4 KiB pages keyed by their byte offset on the disk, so a disk and its
+partitions share the same pages and always agree. Pages are frames; reads and writes go
+between the device and the page directly (no copy).
+
+- A page is read from the disk the first time it is needed; a write marks it dirty.
+- Writeback: `sync`, `syncfs` and `fsync` on a block device file, `BLKFLSBUF`, and a kernel
+  task every 5 seconds write dirty pages back, then send a flush to the device.
+- A limit on cached pages: beyond it, clean pages not used for longest are dropped (dirty ones
+  are written back first). The first memory pressure handling in the kernel; it keeps
+  `dd if=/dev/nvme0n1` from filling memory.
+- A page being read or written by the device is marked busy; others wait for it, without
+  holding the cache's lock, so requests for other pages go on.
+- Filesystems (P4) read their metadata through the same cache. File contents go through the
+  page cache only (`docs/vfs.md`).
+
+### GPT
+
+Partitions come from the GUID partition table, read when a disk is found:
+
+- LBA 0 must hold a protective MBR (one partition of type `0xEE`); other MBRs are not read
+  (no MBR partitions for now).
+- The primary header (LBA 1) and its partition entry array are checked: signature,
+  revision, header size, header CRC32, `MyLBA`, entry size (at least 128 bytes), entries CRC32,
+  usable range inside the disk. If any check fails, the backup header (at `AlternateLBA`, the
+  last LBA) is used instead, and the log says which one was taken. If both fail, the disk
+  has no partitions.
+- Every used entry must lie in the usable range and not overlap another; bad entries are
+  skipped with a log line. Names (UTF-16) and type GUIDs are kept for the log and later for
+  `root=`.
+
+CRC32 (the IEEE polynomial, as in GPT) is a small function in the kernel, checked against
+known values.
+
+## Block device files
+
+Block devices appear in `/dev` as Linux names them, with Linux's device numbers:
+
+| Device | Name | Major:minor |
+| --- | --- | --- |
+| NVMe namespace 1 of the first controller | `nvme0n1` | 259:0 |
+| its partitions | `nvme0n1p1`, `nvme0n1p2`… | 259:1, 259:2… |
+| first SATA disk | `sda` | 8:0 |
+| its partitions | `sda1`, `sda2`… | 8:1, 8:2… |
+
+`/proc/partitions` lists them (`major minor #blocks name`, blocks of 1 KiB).
+
+A block device file can be read and written at any byte offset, through the block cache (a
+partial block is read, changed and written back), as on Linux without `O_DIRECT`:
+
+- `read`/`pread` at or past the end return 0; a read is cut at the end;
+- `write`/`pwrite` past the end fail with `ENOSPC`; a write that reaches the end is cut;
+- `lseek` with `SEEK_END` uses the device size;
+- on a read-only disk, writing fails as on Linux for a read-only block device;
+- ioctls: `BLKGETSIZE64` (bytes), `BLKGETSIZE` (512-byte sectors), `BLKSSZGET` (logical block
+  size), `BLKPBSZGET` (physical block size), `BLKROGET` (read-only), `BLKFLSBUF` (write back).
+
+The exact errors are checked against Linux's source when each call is implemented (rule 2).
+
+## Disk images for tests
+
+`cargo xtask` builds the test disks without root, from tools that are independent of the
+kernel's code, so a misreading of GPT in the kernel cannot be hidden by the same misreading
+in the image builder:
+
+- `sfdisk` (util-linux) writes the GPT, from a script with fixed disk and partition GUIDs;
+- `mkfs.ext4 -d` (e2fsprogs) makes the ext4 partition from a directory, with every feature
+  given by `-O` (none taken from the host's `mke2fs.conf`), a fixed UUID and hash seed, and
+  `E2FSPROGS_FAKE_TIME` for the timestamps, so the image does not depend on the host;
+- `e2fsck -fn` checks it in CI.
+
+The layout (64 MiB, GPT):
+
+| Partition | Name | Contents |
+| --- | --- | --- |
+| 1 | `ochra-pattern` | every 8-byte word holds a value computed from its byte offset on the disk, so any read can be checked |
+| 2 | `ochra-scratch` | zeros; the kernel's write tests write here, and `xtask` checks the result in the image file after the boot |
+| 3 | `ochra-root` | ext4 (P3c), for the root filesystem in P4 |
+
+Each boot gets a fresh copy once the kernel writes (P3b), so boots do not depend on each
+other. A second image has a damaged primary GPT header, so the backup header is tested too.
+It is always attached read-only: the firmware (OVMF) repairs a damaged primary header from
+the backup when it can write, before the kernel ever sees the disk. The NVMe disk and the
+SATA disk get their own copies.
+
+## Tests
+
+- Self-tests: ACPI tables found and their checksums right; the PCI devices QEMU's q35
+  machine has; NVMe Identify (model, serial set by `xtask`, size); GPT partitions as built;
+  reads of the pattern at many offsets and sizes, including transfers crossing page
+  boundaries (one page, two pages, PRP lists, more than `MDTS`); write, flush, read back;
+  bounds checks including `lba + count` overflow, on partitions and whole disks; several
+  tasks doing I/O at once; the corrupted primary header.
+- A C test program uses the block device files (`read`, `pread`, `pwrite`, `lseek`, the
+  ioctls, errors past the end). It cannot be compared with the host (that would need root
+  and a device), so `xtask` computes the expected output from the image layout.
+- After the boot, `xtask` reads the image file on the host and checks what the kernel wrote.
+- The boot test runs BusyBox: `cat /proc/partitions`, and `dd` of a partition through
+  `md5sum`, compared with the sum `xtask` computes on the host.
+
+## As built in P3a
+
+- `ochra-frame`: `acpi` (RSDP from Limine, XSDT/RSDT, every table checked and copied to the
+  heap; a table outside the direct map is mapped uncached for the copy, one in bad memory is
+  never read), `pci` (MCFG, ECAM mapped per bus on first use, checked configuration access),
+  `mm::mmio::Mmio` (refuses ranges that overlap the direct map), `mm::dma::DmaFrame`.
+- Kernel: `pci.rs` (the walk, BAR sizing, capabilities), `nvme.rs` (polling, one I/O queue
+  pair, reads), `block/` (`BlockDevice`, `check_range`, `DmaBuffer`, partitions, GPT,
+  CRC32), `storage.rs` (runs it all at boot, before the scheduler starts).
+- Test machine: two NVMe controllers, both read-only for now. `nvme0` has the disk as built,
+  `nvme1` the copy with the damaged primary header and `mdts=2` (16 KiB per command), so the
+  splitting of reads is tested with small transfers too.
+- Self-tests: ACPI tables and checksums; the exact list of PCI functions of q35, with BARs
+  and the MSI/MSI-X capabilities; CRC32; `check_range` with `lba + count` overflows; buffers
+  across pages; the devices, partitions and GUIDs as `sfdisk` wrote them; the primary/backup
+  choice; pattern reads (inside a page, across one boundary, PRP lists, larger than either
+  controller's limit, across a partition's start); requests past the end of partitions and
+  disks, including overflows and a partition start plus block that wraps to 0; no frames
+  leaked by reading; three tasks reading both disks at once.
+- The self-tests were checked against three deliberately broken versions (a naive
+  `lba + count` check, a shifted PRP list, a partition without its own bounds check): each
+  one made them fail.
+- The MADT is read with the I/O APIC (P3b).
+
+## Not in P3
+
+- More than one I/O queue (one per CPU), NVMe controller reset after a failure, hot-plug.
+- MBR partition tables, `BLKRRPART` (re-reading partitions), `/sys/block`.
+- `O_DIRECT`.
+- IOMMU (VT-d / AMD-Vi).
+- virtio-blk (stage 5, with virtio-net).

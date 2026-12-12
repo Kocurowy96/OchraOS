@@ -20,7 +20,7 @@
 //! profiling ever shows it matters.
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::ptr;
+use core::ptr::{self, NonNull};
 
 use crate::sync::IrqMutex;
 
@@ -38,7 +38,7 @@ const BLOCK: usize = 16;
 
 #[global_allocator]
 static HEAP: Heap = Heap(IrqMutex::new(FreeList {
-    head: ptr::null_mut(),
+    head: None,
     end: HEAP_BASE,
     used: 0,
 }));
@@ -49,20 +49,25 @@ struct Heap(IrqMutex<FreeList>);
 #[repr(C, align(16))]
 struct FreeBlock {
     size: usize,
-    next: *mut FreeBlock,
+    next: Link,
 }
 
+/// A link in the free list: the next free block, or `None` at the end. `NonNull` makes the
+/// type say that a block that is there has a non-null address (and `Option<NonNull>` is
+/// still one pointer wide, with `None` stored as null).
+type Link = Option<NonNull<FreeBlock>>;
+
 struct FreeList {
-    /// First free block (lowest address), or null.
-    head: *mut FreeBlock,
+    /// First free block (lowest address).
+    head: Link,
     /// End of the mapped part of the heap.
     end: u64,
     /// Bytes handed out and not yet returned.
     used: usize,
 }
 
-// SAFETY: the raw pointers point into the heap's own mapped range, and every access goes
-// through the mutex, so moving the list between CPUs is fine.
+// SAFETY: the links point into the heap's own mapped range, and every access goes through
+// the mutex, so moving the list between CPUs is fine.
 unsafe impl Send for FreeList {}
 
 /// Heap usage, for the log and for tests.
@@ -79,11 +84,11 @@ pub struct Stats {
 pub fn stats() -> Stats {
     let list = HEAP.0.lock();
     let mut free_blocks = 0;
-    let mut block = list.head;
-    while !block.is_null() {
+    let mut link = list.head;
+    while let Some(block) = link {
         free_blocks += 1;
-        // SAFETY: every pointer in the list points to a valid free block header.
-        block = unsafe { (*block).next };
+        // SAFETY: every block in the list is a valid free block header.
+        link = unsafe { (*block.as_ptr()).next };
     }
     Stats {
         mapped: list.end - HEAP_BASE,
@@ -146,12 +151,12 @@ impl FreeList {
     ///
     /// The list must be consistent (only unused, mapped heap memory, sorted, not overlapping).
     unsafe fn take(&mut self, size: usize, align: usize) -> Option<*mut u8> {
-        let mut link: *mut *mut FreeBlock = &mut self.head;
+        let mut link: *mut Link = &mut self.head;
         // SAFETY: for the whole loop, `link` always points either to `self.head` or to the `next`
         // field of a free block in the list; every block in the list is a valid header.
         unsafe {
-            while !(*link).is_null() {
-                let block = *link;
+            while let Some(block) = *link {
+                let block = block.as_ptr();
                 let start = block as u64;
                 let end = start + (*block).size as u64;
                 let aligned = start.next_multiple_of(align as u64);
@@ -183,32 +188,43 @@ impl FreeList {
     /// The block must be unused, mapped heap memory, 16-byte aligned, a multiple of 16 bytes
     /// long, and must not overlap any block already in the list.
     unsafe fn insert(&mut self, start: u64, size: usize) {
-        let mut previous: *mut FreeBlock = ptr::null_mut();
+        let mut previous: Link = None;
         let mut next = self.head;
-        // SAFETY: list pointers are valid headers (see `take`); the new header
-        // is written into memory the caller hands over.
+        // SAFETY: the blocks in the list are valid headers (see `take`); the new header is
+        // written into memory the caller hands over.
         unsafe {
-            while !next.is_null() && (next as u64) < start {
-                previous = next;
-                next = (*next).next;
+            while let Some(candidate) = next
+                && (candidate.as_ptr() as u64) < start
+            {
+                previous = Some(candidate);
+                next = (*candidate.as_ptr()).next;
             }
 
-            let block = start as *mut FreeBlock;
-            block.write(FreeBlock { size, next });
+            let header = NonNull::new(start as *mut FreeBlock)
+                .expect("the heap range does not contain address 0");
+            header.write(FreeBlock { size, next });
+            let block = header.as_ptr();
 
             // Merge with the following block if they touch.
-            if !next.is_null() && start + size as u64 == next as u64 {
-                (*block).size += (*next).size;
-                (*block).next = (*next).next;
+            if let Some(following) = next
+                && start + size as u64 == following.as_ptr() as u64
+            {
+                let following = following.as_ptr();
+                (*block).size += (*following).size;
+                (*block).next = (*following).next;
             }
             // Merge with the previous block if they touch; otherwise link after it.
-            if previous.is_null() {
-                self.head = block;
-            } else if previous as u64 + (*previous).size as u64 == start {
-                (*previous).size += (*block).size;
-                (*previous).next = (*block).next;
-            } else {
-                (*previous).next = block;
+            match previous {
+                None => self.head = Some(header),
+                Some(previous) => {
+                    let previous = previous.as_ptr();
+                    if previous as u64 + (*previous).size as u64 == start {
+                        (*previous).size += (*block).size;
+                        (*previous).next = (*block).next;
+                    } else {
+                        (*previous).next = Some(header);
+                    }
+                }
             }
         }
     }

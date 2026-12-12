@@ -17,6 +17,7 @@ use limine::memory_map::EntryType;
 use limine::request::{
     BootloaderInfoRequest, ExecutableAddressRequest, ExecutableCmdlineRequest, HhdmRequest,
     MemoryMapRequest, ModuleRequest, MpRequest, RequestsEndMarker, RequestsStartMarker,
+    RsdpRequest,
 };
 use limine::response::MpResponse;
 
@@ -71,6 +72,11 @@ static MP: MpRequest = MpRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static MODULES: ModuleRequest = ModuleRequest::new();
+
+/// Where the firmware's ACPI tables start (the RSDP), see `acpi`.
+#[used]
+#[unsafe(link_section = ".requests")]
+static RSDP: RsdpRequest = RsdpRequest::new();
 
 #[used]
 #[unsafe(link_section = ".requests_start_marker")]
@@ -143,7 +149,7 @@ pub struct BootInfo {
     _private: (),
 }
 
-static BOOT_INFO: BootInfo = BootInfo { _private: () };
+pub(crate) static BOOT_INFO: BootInfo = BootInfo { _private: () };
 
 /// Physical and virtual address the kernel was loaded at.
 #[derive(Clone, Copy, Debug)]
@@ -265,6 +271,12 @@ impl BootInfo {
                 length: entry.length,
                 kind: MemoryKind::from_limine(entry.entry_type),
             })
+    }
+
+    /// Physical address of the ACPI RSDP, if the firmware has ACPI tables. (Since protocol
+    /// base revision 3 Limine gives the physical address, not a direct map one.)
+    pub fn rsdp_address(&self) -> Option<u64> {
+        RSDP.get_response().map(|rsdp| rsdp.address() as u64)
     }
 
     /// The contents of the first boot module (the initramfs), if Limine loaded one.
