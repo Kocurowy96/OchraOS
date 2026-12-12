@@ -1,0 +1,10 @@
+{# SPDX-License-Identifier: MIT OR Apache-2.0 #}
+{% extends "base.html" %}
+{% block content %}
+  {% set status = load_data(path="data/status.toml") %}
+  <p role="note"><strong>Early development.</strong> OchraOS is not something to use on a real computer.</p>
+  <h1>OchraOS</h1>
+  <p>{{ config.description }}</p>
+  <p>Stage {{ status.stage }}: {{ status.stage_name }}.</p>
+  <img src="{{ get_url(path='mascots/bursztyn.svg') }}" alt="Bursztyn, the ginger Maine Coon mascot" width="120">
+{% endblock content %}

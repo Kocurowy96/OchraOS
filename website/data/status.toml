@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# The numbers shown in the "Progress" section of the site. Updated by hand at every pitstop
+# for now; later xtask/CI will generate this file. Never put a number here that was not
+# measured.
+
+# Current stage: number and a short name (see docs/roadmap.md).
+stage = "3"
+stage_name = "Files and disks"
+
+# Number of test cases that `cargo xtask test` runs (each one boots the kernel in QEMU).
+quality_tests = 21
+
+# Number of C programs that xtask builds and runs on both OchraOS and the host's Linux and
+# compares byte for byte. BusyBox is not counted.
+linux_matching_programs = 27
+
+# The date these numbers were measured (YYYY-MM-DD).
+updated = "2026-12-12"
