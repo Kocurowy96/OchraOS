@@ -32,10 +32,19 @@ Tazi honours the owner's British Longhair, who passed away at just four years ol
 | Selenit | white Devon Rex | ochre ear tips or collar | developers: Nightly, Beta, SDK, crash screens |
 | Tanzanit "Tazi" [R.I.P] | blue British Longhair with a white bib | copper-ochre eyes | Ochra Guard: permission prompts, lock screen |
 
-- Style: **chibi** (big heads and eyes, soft shapes, blush), chosen from three concept directions
-  (geometric, chibi, line and colour blob) on 2026-11-22.
-- Source artwork is vector (SVG, made in Affinity); PNG exported where needed (bootloader,
-  GitHub avatar, thumbnails). Icons at 16–32 px are hand-tuned.
+- Style: **natural proportions, flat vector, seated silhouette** (changed from chibi on
+  2026-12-12; the first style was picked from three concept directions on 2026-11-22).
+- Sizes follow the breeds, aligned to one shared floor line:
+
+  | Mascot | Breed | Relative size |
+  | --- | --- | --- |
+  | Bursztyn | Maine Coon | 100% |
+  | Tazi | British Longhair | ~85% |
+  | Selenit | Devon Rex | ~72% |
+
+- The source of truth is the SVG files in [`art/mascots/`](../art/mascots/); PNG is exported
+  from them where needed (bootloader, GitHub avatar, thumbnails). Icons at 16–32 px are
+  hand-tuned.
 - Artwork licence: CC BY-SA 4.0.
 
 ## fastfetch

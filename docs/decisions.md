@@ -4,6 +4,7 @@ Short record of what was decided and why. Newest first.
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| 2026-12-12 | Mascot style: natural proportions, flat vector, seated silhouette, sized by breed (Bursztyn 100%, Tazi ~85%, Selenit ~72%); SVGs in `art/mascots/` are the source | replaces chibi; the real breeds' sizes make the trio read as a family, and plain SVG files keep the art buildable from source |
 | 2026-12-12 | AHCI: one command at a time per port (slot 0, no NCQ), one MSI message for the HBA; a SATA disk is writable only if its model is "QEMU HARDDISK" | simple and enough until profiling asks for NCQ; the model is the one sign QEMU's SATA disks give |
 | 2026-12-12 | SATA disks are named and numbered as by Linux's `sd` driver (`sda`, 8:0, 16 numbers per disk, majors 8, 65–71, 128–135; partitions past the 15th under 259) | the same `/dev` names and numbers as on Linux, for tools and for `root=` |
 | 2026-12-12 | Test machine: the boot image on SATA port 0, a writable copy of the test disk on port 1, a copy with another model on port 2 (compared byte for byte after the boot, as QEMU's SATA disks cannot be read-only), and a sparse 2 TiB + 16 GiB disk with marker blocks on port 3 and as nvme1's second namespace | every driver path on both kinds of disk, the write rule proved on SATA too, and block numbers above 2^32 tested |

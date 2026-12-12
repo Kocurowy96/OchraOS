@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# The numbers shown in the "Progress" section of the site. Updated by hand at every pitstop
+# for now; later xtask/CI will generate this file. Never put a number here that was not
+# measured.
+
+# Current stage: number and a short name (see docs/roadmap.md).
+stage = "3"
+stage_name = "Files and disks"
+
+# Number of test cases that `cargo xtask test` runs (each one boots the kernel in QEMU).
+quality_tests = 21
+
+# Number of C programs that xtask builds and runs on both OchraOS and the host's Linux and
+# compares byte for byte. BusyBox is not counted.
+linux_matching_programs = 27
+
+# The date these numbers were measured (YYYY-MM-DD).
+updated = "2026-12-12"
+
+# What the Progress section says about the Linux compatibility suite.
+ltp = "Not started"
+ltp_note = "no results from a Linux compatibility suite yet"
+
+# One card per stage in the Progress section. `state` is "done", "current" or "planned".
+# Keep these in line with docs/roadmap.md.
+[[stages]]
+label = "Stage 0"
+state = "done"
+text = "Boot, serial log, CPU tables, CI"
+
+[[stages]]
+label = "Stage 1"
+state = "done"
+text = "Memory, KASLR, timer, scheduler, multicore"
+
+[[stages]]
+label = "Stage 2"
+state = "done"
+text = "Linux ABI: musl programs and BusyBox sh"
+
+[[stages]]
+label = "Stage 3"
+state = "current"
+text = "Files, terminals, NVMe and SATA, ext4"
+
+[[stages]]
+label = "Stages 4–9"
+state = "planned"
+text = "glibc, network, graphics, desktop, Steam"

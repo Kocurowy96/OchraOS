@@ -1,0 +1,20 @@
+{# SPDX-License-Identifier: MIT OR Apache-2.0 #}
+{% extends "base.html" %}
+{% block title %}{{ section.title }} — {{ config.title }}{% endblock title %}
+{% block content %}
+  <section class="wrap section stack">
+    <div class="heading">
+      <p class="eyebrow">{{ section.title }}</p>
+      <h1 class="h1-page">{{ section.description }}</h1>
+    </div>
+    <div class="cards">
+      {% for page in section.pages %}
+      <a class="card" href="{{ page.permalink }}">
+        <time class="card-date" datetime="{{ page.date }}">{{ page.date | date(format="%-d %b %Y") }}</time>
+        <span class="card-title">{{ page.title }}</span>
+        <span class="card-text">{{ page.description }}</span>
+      </a>
+      {% endfor %}
+    </div>
+  </section>
+{% endblock content %}

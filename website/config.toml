@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# The site lives under /OchraOS on GitHub Pages; Zola turns every `get_url` and `base_url`
+# into links with this prefix, so nothing may hard-code a leading "/".
+base_url = "https://kocurowy96.github.io/OchraOS"
+title = "OchraOS"
+description = "A hobby operating system written from scratch in Rust, with a Linux-compatible kernel."
+default_language = "en"
+
+compile_sass = false
+build_search_index = false
+generate_feeds = false
+
+[extra]
+repo_url = "https://github.com/Kocurowy96/OchraOS"
+docs_url = "https://github.com/Kocurowy96/OchraOS/blob/main/docs"

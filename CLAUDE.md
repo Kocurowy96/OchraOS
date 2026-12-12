@@ -44,6 +44,8 @@ Between pitstops, stop right away only when:
 kernel/     the kernel crate (no_std, target x86_64-unknown-none), safe Rust only
 frame/      ochra-frame: boot entry, arch code, drivers' register access — all low-level unsafe
 xtask/      build / run / test helper, used as `cargo xtask <cmd>`
+art/        artwork (SVG mascots)
+website/    the project website (Zola); its rules are in website/CLAUDE.md
 docs/       design documents — read the relevant one before a larger change
 journal/    session journal, one file per day (journal/YYYY-MM-DD.md)
 ```
