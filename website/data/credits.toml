@@ -7,24 +7,54 @@
 [[people]]
 name = "Kocurowy96"
 kind = "human"
-role = "The idea, the design decisions, the mascots, and the review and sign-off of every change"
+role = "Idea and vision, design decisions, mascots, review and sign-off of every change"
 
+# `period` is when the model worked on the project; the open end ("Nov 2026 –") is closed when
+# a model is replaced, so this list becomes the project's history of models.
 [[people]]
 name = "Claude Opus 5.5 (chat)"
 kind = "ai"
-role = "The idea, project design and planning"
+period = "Nov 2026 –"
+role = "Design discussions and architecture, stage planning, pitstop reviews, website and mascot mockups"
 
 [[people]]
 name = "Claude Opus 5.5 (Claude Code)"
 kind = "ai"
-role = "The whole kernel and the rest of the system"
+period = "Nov 2026 –"
+role = "Most of the system's code"
 
 [[people]]
 name = "Claude Sonnet 5.5 (Claude Code)"
 kind = "ai"
-role = "This website and the branding documents"
+period = "Dec 2026 –"
+role = "The website and branding docs"
 
 # Projects OchraOS is built with or on. Shown on the Credits page.
+[[tools]]
+name = "Rust"
+url = "https://www.rust-lang.org"
+what = "the language of the kernel"
+
+[[tools]]
+name = "Linux"
+url = "https://www.kernel.org"
+what = "the system-call interface OchraOS implements, and the reference our tests compare with"
+
+[[tools]]
+name = "Linux man-pages"
+url = "https://man7.org/linux/man-pages/"
+what = "the specification of every system call we write"
+
+[[tools]]
+name = "Asterinas"
+url = "https://github.com/asterinas/asterinas"
+what = "inspiration for the framekernel split: a small unsafe core and a safe kernel"
+
+[[tools]]
+name = "e2fsprogs"
+url = "https://e2fsprogs.sourceforge.net"
+what = "makes and checks the ext4 test disks"
+
 [[tools]]
 name = "Limine"
 url = "https://limine-bootloader.org"

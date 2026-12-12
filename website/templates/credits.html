@@ -13,7 +13,7 @@
     <ul class="credit-list">
       {% for person in credits.people %}
       <li class="credit credit-{{ person.kind }}">
-        <span class="credit-name">{{ person.name }}</span>
+        <span class="credit-name">{{ person.name }}{% if person.period %} <span class="credit-period">({{ person.period }})</span>{% endif %}</span>
         <span class="credit-role">{{ person.role }}</span>
       </li>
       {% endfor %}

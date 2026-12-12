@@ -40,20 +40,10 @@
   </main>
 
   <footer class="site-footer">
-    {% set credits = load_data(path="data/credits.toml") %}
-    <div class="wrap footer-credits">
-      <h2 class="footer-heading">Who made OchraOS</h2>
-      <ul class="footer-people">
-        {% for person in credits.people %}
-        <li><strong>{{ person.name }}</strong><span>{{ person.role }}</span></li>
-        {% endfor %}
-      </ul>
-      <p><a href="{{ config.base_url }}/credits/">All credits and thanks</a></p>
-    </div>
     <div class="wrap footer-inner">
       <span>Kernel GPL-2.0-only · userspace MIT or Apache-2.0 · art CC-BY-SA-4.0</span>
       <span>No cookies, no trackers, no third-party requests · Font: Roboto Flex, <a href="{{ get_url(path='fonts/OFL.txt') }}">SIL OFL 1.1</a></span>
-      <span>Made with care by Kocurowy96</span>
+      <span>Made by Kocurowy96 with Claude, care and ❤️ · <a href="{{ config.base_url }}/credits/">Credits</a></span>
     </div>
   </footer>
 </body>
