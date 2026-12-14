@@ -119,6 +119,7 @@ journal/    development journal, one file per day
 - [Roadmap](docs/roadmap.md): the stages and their "Done when" checks
 - [Architecture](docs/architecture.md): kernel, filesystem layout, desktop, components
 - [VFS](docs/vfs.md) and [storage](docs/storage.md): files, page cache, disks
+- [Memory](docs/memory.md): running out of memory, the OOM killer and `ochra-oomd` (plan)
 - [Security](docs/security.md): Ochra Guard, USB protection, keys, supply chain
 - [Releases](docs/releases.md): channels, versions, codenames
 - [Branding](docs/branding.md): colours and the three cat mascots

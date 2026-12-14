@@ -234,6 +234,7 @@ a journal entry. A track may start earlier when a stage needs part of it.
   release by release. They do not wait for stage 6: they can be developed on the owner's
   Garuda Linux machine from day one, and thanks to the Linux ABI they run unchanged on
   OchraOS once stage 6 is done.
-- **Performance and power:** measured, not guessed; budgets checked in CI.
+- **Performance and power:** measured, not guessed; budgets checked in CI. Running out of
+  memory (OOM killer, `ochra-oomd`, "Force quit", memory compression): `docs/memory.md`.
 - **Security:** Ochra Guard, signing and supply chain (`docs/security.md`), and the
   response to vulnerability reports (`SECURITY.md`).

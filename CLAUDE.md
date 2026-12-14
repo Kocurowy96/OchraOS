@@ -131,5 +131,6 @@ the machine needed a reboot. On the owner's machine:
 - `docs/releases.md` — channels, versioning, codenames
 - `docs/vfs.md` — the VFS: inodes, dentries, mounts, page cache, permissions, locking
 - `docs/ext4.md` — ext2/ext4: parsing untrusted images, htree, checksums, fuzzing
+- `docs/memory.md` — running out of memory: OOM killer, `ochra-oomd`, ideas from macOS (plan)
 - `docs/decisions.md` — log of design decisions
 - `CONTRIBUTING.md` — DCO, AI-assisted contributions, code style
