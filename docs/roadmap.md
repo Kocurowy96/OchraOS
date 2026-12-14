@@ -193,7 +193,22 @@ as individual OchraWM windows (RDP RemoteApp).
 **Done when:** a Windows application inside the VM opens as a normal window on the OchraOS
 desktop.
 
-## In parallel
+## After stage 9: ongoing tracks
 
-OchraWM and the Settings app can be developed on the owner's Garuda Linux machine from day one:
-thanks to the Linux ABI they will run unchanged on OchraOS at stage 6.
+Stage 9 ends the roadmap, not the project. After it, development goes on in parallel
+tracks instead of numbered stages. Each track moves in small pitstops of its own, with the
+same rules as the stages: every step ends with something that can be run and checked, and
+a journal entry. A track may start earlier when a stage needs part of it.
+
+- **Kernel hardening:** fewer and smaller `unsafe` blocks in `ochra-frame`, fuzzing of
+  every parser that takes outside input, KPTI and IOMMU isolation (`docs/security.md`),
+  more of the kernel checked by tests and by Linux's own test suites.
+- **Hardware:** more devices and real machines (laptops first: power buttons, lids,
+  backlight, Wi-Fi, Bluetooth, sound), and drivers kept working as Linux's ABI moves on.
+- **Desktop and applications:** OchraWM, the shell, Settings and the Ochra SDK apps, grown
+  release by release. They do not wait for stage 6: they can be developed on the owner's
+  Garuda Linux machine from day one, and thanks to the Linux ABI they run unchanged on
+  OchraOS once stage 6 is done.
+- **Performance and power:** measured, not guessed; budgets checked in CI.
+- **Security:** Ochra Guard, signing and supply chain (`docs/security.md`), and the
+  response to vulnerability reports (`SECURITY.md`).

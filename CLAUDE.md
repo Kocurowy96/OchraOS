@@ -9,6 +9,8 @@ style), Wine/Proton, and Steam games on an RTX 4060.
 
 It is the successor of OxideOS (an archived C++ hobby OS). Owner: Kocurowy96.
 
+OchraOS is never finished: stage 9 ends the roadmap, not the project.
+
 The owner reads code very well but writes it from scratch less fluently, and is learning Rust
 through this project. So:
 - prefer clear, readable code over clever code,
