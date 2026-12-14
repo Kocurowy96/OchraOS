@@ -144,7 +144,7 @@ Checklist:
 
 Dynamic glibc, `futex`, threads, file-backed `mmap`, `epoll`.
 
-**Done when:** bash, coreutils and python run from an Alpine rootfs.
+**Done when:** bash, coreutils and python run from an Arch rootfs (glibc).
 
 ## Stage 5 — Network and init
 
@@ -152,7 +152,10 @@ virtio-net, TCP/IP (e.g. smoltcp), sockets, own init in Rust (`ochra-init`), cgr
 (`ochra-init` puts every service in a group of its own, so it can be limited and stopped
 whole).
 
-**Done when:** `apk add` downloads a package from the internet.
+**Done when:** `pacman -S` downloads a package from the internet and installs it. The
+kernel only has to run pacman and its libraries (libarchive, gpgme for the signatures)
+like any other Linux programs, so this is a test of the ABI and the network, not new
+kernel code for packages.
 
 ## Stage 6 — Graphics and sessions
 

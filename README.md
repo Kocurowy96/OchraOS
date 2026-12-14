@@ -51,7 +51,7 @@ Next: writing ext2 and ext4, and booting from ext4 (stage 3), then dynamic glibc
 | 1.5 | SMP | ✅ |
 | 2 | Linux ABI: processes, signals, BusyBox | ✅ |
 | 3 | Files and disks: VFS, TTY, NVMe, ext4 | 🚧 |
-| 4 | Full userspace: glibc, threads, Alpine rootfs | |
+| 4 | Full userspace: glibc, threads, an Arch rootfs | |
 | 5 | Network and an own init | |
 | 6 | Graphics and sessions: a Wayland compositor shows a window | |
 | 7 | Desktop applications: Wine, audio, USB, installer | |
