@@ -38,9 +38,11 @@ Security is priority number one.
   see `docs/vfs.md`), with a hook for Ochra Guard that can only refuse, as Linux security
   modules do.
 - **Writing to disks:** until ext4 journalling exists, OchraOS writes only to virtual disks
-  (tests); a real disk is never written. A filesystem with unknown features is mounted
-  read-only, and one mounted for writing is marked "not clean" until it is unmounted
-  cleanly.
+  (tests); a real disk is never written. A filesystem is not mounted for writing when it
+  has a feature OchraOS only reads (`EROFS`), or one Linux would not write either: an
+  unknown read-only compatible feature, or a journal that needs recovery (`EINVAL`). One
+  marked read-only (the `read-only` feature) is mounted read-only. A filesystem mounted
+  for writing is marked "not clean" until it is unmounted cleanly.
 - **DMA without an IOMMU (known limitation):** devices (NVMe, AHCI, later network and GPU)
   can read and write any physical memory, since VT-d / AMD-Vi is not used yet. A malicious
   or broken device, or a Thunderbolt/PCIe device plugged in, is not contained. Planned:

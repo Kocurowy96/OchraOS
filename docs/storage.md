@@ -236,10 +236,13 @@ The test machine (`xtask/src/qemu.rs`):
 | `nvme0`, namespace 1 (`nvme0n1`) | fresh copy of the test disk | yes (QEMU's vendor ID) |
 | `nvme1`, namespace 1 (`nvme1n1`) | the damaged copy, `mdts=2`, QEMU `readonly=on` | no (claims to be Intel's) |
 | `nvme1`, namespace 2 (`nvme1n2`) | the large disk, QEMU `readonly=on` | no |
+| `nvme2`, namespace 1 (`nvme2n1`) | ext4 for `/checks/write` (`docs/ext4.md`), no partition table | yes |
+| `nvme2`, namespace 2 (`nvme2n2`) | ext2 marked read-only, no partition table | yes |
 | SATA port 0 (`sda`) | the boot image (FAT32, no partition table) | yes ("QEMU HARDDISK") |
 | SATA port 1 (`sdb`) | fresh copy of the test disk | yes ("QEMU HARDDISK") |
 | SATA port 2 (`sdc`) | fresh copy of the test disk, model "OCHRA FOREIGN DISK" | no |
 | SATA port 3 (`sdd`) | the large disk, model "OCHRA BIG DISK" | no |
+| SATA port 4 (`sde`) | ext2 for `/checks/write`, no partition table | yes ("QEMU HARDDISK") |
 
 QEMU's SATA disks cannot be read-only, so after each boot xtask checks that `sdc` is still
 the template byte for byte (and `sdd` still has its markers).

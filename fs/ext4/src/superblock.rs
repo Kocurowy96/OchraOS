@@ -402,6 +402,15 @@ impl Superblock {
         self.has_compat(compat::HAS_JOURNAL) && self.incompat & !known == 0
     }
 
+    /// Whether Linux would also mount it as "ext2" or "ext3" for writing
+    /// (`ext2_feature_set_ok` and `ext3_feature_set_ok` for a writable mount): the old types
+    /// write only beside the read-only features they know, so not beside `huge_file`,
+    /// `dir_nlink`, `read-only` or any other.
+    pub fn writable_as_ext2_or_ext3(&self) -> bool {
+        let known = ro_compat::SPARSE_SUPER | ro_compat::LARGE_FILE | ro_compat::BTREE_DIR;
+        self.ro_compat & !known == 0
+    }
+
     /// Whether the journal must be replayed first (`needs_recovery`): OchraOS cannot yet,
     /// so such a filesystem is mounted read-only.
     pub fn needs_recovery(&self) -> bool {

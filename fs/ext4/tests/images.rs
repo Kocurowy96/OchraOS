@@ -277,6 +277,23 @@ fn check_variant(variant: &Variant) {
         old && variant.has("has_journal"),
         "as ext3"
     );
+    // And for writing: no read-only feature they do not know.
+    let newer_read_only = [
+        "huge_file",
+        "gdt_csum",
+        "uninit_bg",
+        "dir_nlink",
+        "extra_isize",
+        "metadata_csum",
+        "quota",
+        "bigalloc",
+        "project",
+    ];
+    assert_eq!(
+        superblock.writable_as_ext2_or_ext3(),
+        !newer_read_only.iter().any(|feature| variant.has(feature)),
+        "writable as ext2 or ext3"
+    );
     let root = filesystem.root().unwrap();
     let mut checked = 0;
     check_directory(&filesystem, &root, &root, &built.source, true, &mut checked);

@@ -18,6 +18,7 @@ mod qemu;
 mod test;
 mod tree;
 mod userspace;
+mod written;
 
 use std::error::Error;
 use std::fs::OpenOptions;

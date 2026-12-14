@@ -8,8 +8,8 @@ of everything the driver writes.
 
 Status: plan accepted 2026-12-12 (decisions in `docs/decisions.md`); P4a (reading) done,
 see "As built in P4a"; P4b1 (writing in the crate) done, see "As built in P4b1"; P4b2 (the
-kernel side of writing) in progress, see "As built in P4b2": the kernel writes, the write
-tests in QEMU and the `e2fsck`/`debugfs` checks of the images in CI come next.
+kernel side of writing, its tests in QEMU and the checks of the written images in CI) done,
+see "As built in P4b2". P4c (booting from ext4) is next.
 
 ## Shape
 
@@ -348,17 +348,20 @@ The crate writes ext2, ext3 and ext4; the kernel uses it from P4b2 on.
 
 ## As built in P4b2
 
-In progress: the kernel side is in (`kernel/src/fs/ext4.rs`); the write tests in QEMU and
-the checks of the written images in CI are next.
+The kernel side is `kernel/src/fs/ext4.rs`; the tests are at the end of this section.
 
 - **Mounting for writing.** Without `MS_RDONLY`, ext2/3/4 mount for writing when the device
   may be written (only QEMU's disks, `docs/security.md`; elsewhere `EACCES`, as Linux
   answers for a read-only block device, and `mount(8)` retries read-only) and the crate can
   write every feature (`EROFS` for one it only reads; `EINVAL` for a journal that needs
   recovery or an unknown read-only compatible feature, as Linux). A filesystem with the
-  `read-only` feature is mounted read-only instead, with a line in the log. The host test
-  `writes_refused_as_on_linux` checks the three refusals and that nothing is written. A device already mounted gives the same volume
-  in the same mode; a second mount in the other mode is `EBUSY` (Linux's `get_tree_bdev`).
+  `read-only` feature is mounted read-only instead, with a line in the log. As "ext2" or
+  "ext3" a filesystem mounts for writing only without read-only compatible features those
+  types do not know (`EINVAL`, Linux's `ext2_feature_set_ok`), so a filesystem marked
+  read-only mounts writable only as "ext4". The host test `writes_refused_as_on_linux`
+  checks the three refusals and that nothing is written. A device already mounted gives
+  the same volume in the same mode; a second mount in the other mode is `EBUSY` (Linux's
+  `get_tree_bdev`).
   One sleeping lock serialises mounting, so one device never gets two volumes.
 - **One lock per volume**, as decided for P4b: every operation holds it, reads too. Each
   inode in use keeps a copy of its on-disk inode (shared, behind a spin lock, for `stat`);
@@ -382,7 +385,9 @@ the checks of the written images in CI are next.
 - **Unlinked while open.** An inode that loses its last name keeps its blocks while it is
   in use. Its last user's `Drop` puts its number on the volume's orphan list (a `Drop` must
   not wait for the lock or the disk), and the next operation on the volume, or the next
-  writeback, frees it. One not in use is freed at once.
+  writeback, frees it. One not in use is freed at once. An inode without names also leaves
+  the dirty list: its pages are never written, and the list must not keep its blocks
+  allocated after its last user has gone (`df` would show the space still used).
 - **Unmounting.** The VFS writes the volume back; when its last user goes (at once after
   a plain `umount2`, later after `MNT_DETACH`), the volume leaves its filesystem to be
   finished: orphans freed, the state restored (clean, if it was) and the disk's cache
@@ -390,6 +395,33 @@ the checks of the written images in CI are next.
   next mount do it for a detached one.
 - **Errors.** A damaged structure or bad checksum found while changing the filesystem
   marks it as having errors, and nothing more is written (Linux's `errors=remount-ro`).
+- **Kernel stacks in debug builds** grew from 32 to 60 KiB (`frame/src/task.rs`): without
+  optimisation, the write paths through the VFS, the adapter and the crate took between 32
+  and 40 KiB (a double fault in `/checks/write`). Optimised builds keep 32 KiB.
+
+Tests:
+
+- **Three disks made for writing** (`xtask/src/written.rs`), fresh for each boot: ext4 with
+  4 KiB blocks, checksums, a journal and the orphan file (`nvme2n1`); ext2 with 1 KiB
+  blocks and 128-byte inodes (`sde`, so block maps and inodes without nanoseconds); and a
+  small ext2 marked read-only (`nvme2n2`). The first two start with a file to overwrite and
+  a directory with an index (400 names).
+- **`/checks/write DEVICE TYPE`** (`userspace/checks/write.c`, run by `/init` on both
+  writable disks) mounts the disk for writing and uses every call that changes a
+  filesystem: files written in pieces that straddle pages, holes, `O_APPEND`, `O_TRUNC`,
+  `ftruncate` and `truncate` both ways, a 3 MiB file, a directory of 3000 files with half
+  removed, names removed from and added to the indexed directory, `rename` (onto a file,
+  a directory to another parent, `EXDEV`), `link`, `symlink`, `mknod`, `chmod`, `chown`,
+  `utimensat` with nanoseconds, a file used after its last name went, the filesystem filled
+  to `ENOSPC` and emptied again, `fsync`, `fdatasync`, `syncfs`, `sync`, and the errors
+  Linux gives. Then it unmounts, mounts again and checks the whole tree from the disk.
+- **After the boot** xtask checks both images with `e2fsck -fn` (no problem, state clean)
+  and `debugfs`: every name, the file contents piece by piece, modes, owners, the times
+  with and without nanoseconds, the device number, the symlink, the link count, the blocks
+  of the file with holes. The disk marked read-only must be unchanged, and so must all
+  three after the boots that do not run `/checks/write`.
+- **`/checks/ext4`** mounts the disk marked read-only: as ext4 for writing it is read-only
+  in `/proc/mounts` and every change is `EROFS`; as ext2 for writing it is `EINVAL`.
 
 ## Not in P4
 
@@ -408,7 +440,7 @@ the checks of the written images in CI are next.
   - fuzz targets and the CI fuzz job;
   - the VFS `SuperBlock`, `mount` and `umount2` (read-only);
   - ext2 and ext4 test images, the htree test directories.
-- **P4b** (two pitstops, decided 2026-12-12: P4b1 is the crate and its host tests, P4b2 the
+- **P4b** (done; two pitstops, decided 2026-12-12: P4b1 is the crate and its host tests, P4b2 the
   kernel, writeback and the QEMU and CI tests): writing:
   - allocation (bitmaps, flex_bg), creating and removing inodes;
   - extents (insert, split, truncate), directories (with the htree decision);

@@ -58,7 +58,7 @@ const BOOT: &[&str] = &[
     "acpi: revision 2",
     "ioapic: GSIs 0..=23 masked",
     "ttyS0: input by interrupt (IRQ 4, GSI 4",
-    "pci: 8 functions on 1 buses",
+    "pci: 9 functions on 1 buses",
     "nvme0: QEMU NVMe Ctrl (serial OCHRA-DISK-0",
     "up to 512 KiB per command",
     "nvme0: MSI-X, vector",
@@ -73,6 +73,13 @@ const BOOT: &[&str] = &[
     "nvme1n1: the primary GPT header is bad (the header CRC32 does not match); using the backup",
     "nvme1n1: GPT (backup header), 3 partitions",
     "nvme1n2: no partitions",
+    // The filesystems `/checks/write` changes (`written.rs`): ext4 on nvme2's first
+    // namespace, one marked read-only on its second, and ext2 on SATA port 4.
+    "nvme2: QEMU NVMe Ctrl (serial OCHRA-DISK-2",
+    "nvme2n1: 32768 blocks of 512 bytes (16 MiB), writable",
+    "nvme2n2: 8192 blocks of 512 bytes (4 MiB), writable",
+    "nvme2n1: no partitions",
+    "nvme2n2: no partitions",
     // The q35 machine's SATA controller: the boot image on port 0, then the test disks; the
     // second one has a model other than QEMU's.
     "ahci0: AHCI 1.0, 6 ports implemented",
@@ -85,11 +92,14 @@ const BOOT: &[&str] = &[
     "sdc: port 2, 131072 blocks of 512 bytes (64 MiB), read-only (not a QEMU disk)",
     "sdd: OCHRA BIG DISK (serial OCHRA-SATA-3",
     "sdd: port 3, 4328521728 blocks of 512 bytes (2113536 MiB), read-only (not a QEMU disk)",
+    "sde: QEMU HARDDISK (serial OCHRA-SATA-4",
+    "sde: port 4, 32768 blocks of 512 bytes (16 MiB), writable",
     "sda: no partitions",
     "sdb: GPT (primary header), 3 partitions: sdb1 \"ochra-pattern\" 16384 KiB",
     "sdc: GPT (primary header), 3 partitions",
     "sdd: no partitions",
-    "storage: 19 block devices",
+    "sde: no partitions",
+    "storage: 22 block devices",
     "self-test random: ok",
     "self-test frames: ok",
     "self-test heap: ok",
@@ -141,6 +151,8 @@ const CASES: &[Case] = &[
             " 259        6       8192 nvme1n1p2",
             " 259        7      38912 nvme1n1p3",
             " 259        8 2164260864 nvme1n2",
+            " 259        9      16384 nvme2n1",
+            " 259       10       4096 nvme2n2",
             "   8        0      65536 sda",
             "   8       16      65536 sdb",
             "   8       17      16384 sdb1",
@@ -151,10 +163,13 @@ const CASES: &[Case] = &[
             "   8       34       8192 sdc2",
             "   8       35      38912 sdc3",
             "   8       48 2164260864 sdd",
+            "   8       64      16384 sde",
             "blockdev: all 180 checks passed",
             "ext4: all checks passed (",
             "/dev/sdc3 on /tmp/mnt type ext4 (ro)",
             "init: mounted one inode, many names, 5000 files",
+            "write (nvme2n1, ext4): all ",
+            "write (sde, ext2): all ",
             "init: nvme0n1p1 sha256 ",
             "init: nvme1n1p1 sha256 ",
             "init: sdb1 sha256 ",
@@ -523,11 +538,14 @@ pub fn run(selection: &Selection) -> Result<()> {
             kernel_addresses.extend(kernel_virtual_address(&log));
 
             // What the kernel wrote must be on the disk, and nothing else may have changed.
+            // Only the normal boot runs `/checks/write` (from `/init`); after the others the
+            // filesystems it writes must be as they were.
             let disk = if log.contains("self-test disks: ok") {
                 disks.check_writes()
             } else {
                 Ok(())
-            };
+            }
+            .and_then(|()| disks.check_filesystems(case.name == "boot"));
             match check(case, &log).and(disk.map_err(|problem| format!("disk image: {problem}"))) {
                 Ok(()) => {
                     eprintln!("    ok");

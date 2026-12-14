@@ -49,8 +49,10 @@ use crate::mm::user::UserSpace;
 use crate::sync::IrqMutex;
 use crate::user_mode::{self, UserContext};
 
-/// Stack size of a task: 32 KiB (debug builds use a lot of stack for formatting).
-const STACK_PAGES: u64 = 8;
+/// Stack size of a task: 32 KiB, and 60 KiB (the most a stack slot holds beside its guard
+/// page) in debug builds. Their frames are far larger, with nothing inlined and a slot for
+/// every temporary: writing to ext4 took between 32 and 40 KiB there (`/checks/write`).
+const STACK_PAGES: u64 = if cfg!(debug_assertions) { 15 } else { 8 };
 
 /// The kernel's own record of a task, opaque to `ochra-frame`.
 pub type TaskData = Arc<dyn Any + Send + Sync>;

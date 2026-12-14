@@ -1817,6 +1817,7 @@ fn writes_refused_as_on_linux() {
         let superblock = filesystem.superblock();
         assert_eq!(superblock.needs_recovery(), feature == "needs_recovery");
         assert_eq!(superblock.marked_read_only(), feature == "read-only");
+        assert!(!superblock.writable_as_ext2_or_ext3());
         let root = filesystem.root().unwrap();
         assert!(
             filesystem.lookup(&root, b"lost+found").unwrap().is_some(),

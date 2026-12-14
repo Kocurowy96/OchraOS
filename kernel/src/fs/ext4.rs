@@ -139,7 +139,8 @@ pub struct Mounted {
 /// the same mode (`EBUSY` otherwise, as Linux's `get_tree_bdev`).
 ///
 /// As Linux's ext4 driver, which also serves the two older types, it mounts as "ext2" or
-/// "ext3" only a filesystem those could read; anything else only as "ext4" (`EINVAL`).
+/// "ext3" only a filesystem those could read, and for writing only one they could write;
+/// anything else only as "ext4" (`EINVAL`).
 /// Mounting for writing needs a device that may be written (`EACCES` otherwise, as Linux
 /// answers for a read-only block device) and a filesystem the crate can write: `EROFS` for
 /// a feature it only reads, `EINVAL` where Linux refuses too (a read-only feature Linux does
@@ -184,13 +185,20 @@ pub fn mount(node: Arc<Node>, name: &str, kind: &str, read_only: bool) -> Result
     };
     let mut filesystem = volume.lock();
     let superblock = filesystem.superblock();
+    // The mode asked for, not the one the volume got: Linux checks the old types before it
+    // turns a writable mount of a filesystem marked read-only into a read-only one.
     let fits = match kind {
-        "ext2" => superblock.readable_as_ext2(),
-        "ext3" => superblock.readable_as_ext3(),
+        "ext2" => {
+            superblock.readable_as_ext2() && (read_only || superblock.writable_as_ext2_or_ext3())
+        }
+        "ext3" => {
+            superblock.readable_as_ext3() && (read_only || superblock.writable_as_ext2_or_ext3())
+        }
         _ => true,
     };
     if !fits {
-        log::info!("ext4 ({name}): cannot mount as {kind}: it has newer features");
+        let mode = if read_only { "" } else { " for writing" };
+        log::info!("ext4 ({name}): cannot mount as {kind}{mode}: it has newer features");
         return Err(EINVAL);
     }
     // Checked after reading the filesystem, as Linux refuses a writable mount of one with
@@ -338,11 +346,22 @@ impl Volume {
     /// An operation changed `disk`: the copy of the inode in use takes it, and one that has
     /// no links left and no user is freed now. (One in use is freed when its last user
     /// goes.) The caller holds the lock.
+    ///
+    /// A file without links never needs its pages on the disk (its blocks are freed when its
+    /// last user goes), so it leaves the dirty list: otherwise the list would keep it, and
+    /// its space, until the next writeback, where Linux frees it at the last close.
     fn changed(&self, filesystem: &mut Filesystem<Disk>, disk: DiskInode) {
         let number = disk.number;
         let links = disk.links;
         match self.in_use(number) {
-            Some(inode) => *inode.disk.lock() = Arc::new(disk),
+            Some(inode) => {
+                *inode.disk.lock() = Arc::new(disk);
+                if links == 0 {
+                    // Dropped outside the spin lock; `inode` keeps it alive meanwhile.
+                    let removed = self.dirty.lock().remove(&number);
+                    drop(removed);
+                }
+            }
             None if links == 0 => release_orphans(filesystem, vec![number]),
             None => {}
         }
@@ -552,7 +571,12 @@ impl Ext4Inode {
     }
 
     /// Joins the volume's dirty list (pages are about to change).
+    /// A file without links stays off the list (see [`Volume::changed`]): its pages stay in
+    /// the cache for those who have it open, and never go to the disk.
     fn mark_dirty(&self) {
+        if self.disk.lock().links == 0 {
+            return;
+        }
         let Some(this) = self.volume.in_use(self.number) else {
             return;
         };

@@ -36,11 +36,11 @@ Wine and Proton.
 | Memory | own page tables, frame allocator and heap, guard pages, per-process address spaces |
 | CPUs | SMP, local APIC and timer on every CPU, preemptive scheduler |
 | Processes | `fork`, `execve` of static ELF programs (PIE or not), `wait4`, signals, sessions and job control |
-| Files | VFS with a page cache, tmpfs, procfs, sysfs, initramfs, pipes, terminals with termios; ext2, ext3 and ext4 read-only (`mount`, `umount`) |
+| Files | VFS with a page cache, tmpfs, procfs, sysfs, initramfs, pipes, terminals with termios; ext2, ext3 and ext4, read and written (`mount`, `umount`; only QEMU's disks are written) |
 | Disks | ACPI, PCI, NVMe (MSI-X interrupts) and SATA through AHCI (MSI), reads and writes, GPT partitions, block cache, `/dev/nvme*` and `/dev/sd*` |
 | Userspace | BusyBox shell and tools on musl, with Ctrl-C, Ctrl-Z, `jobs` and `fg` |
 
-Next: writing ext2 and ext4, and booting from ext4 (stage 3), then dynamic glibc programs, threads and `epoll` (stage 4).
+Next: booting from ext4 (stage 3), then dynamic glibc programs, threads and `epoll` (stage 4).
 
 ## How it fits together
 

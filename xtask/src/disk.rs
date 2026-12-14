@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::tree::Tree;
-use crate::{Result, ext4, step};
+use crate::{Result, ext4, step, written};
 
 /// Disk size: 64 MiB in 512-byte sectors.
 const SECTOR: u64 = 512;
@@ -89,6 +89,34 @@ pub struct Disks {
     /// cannot open one file for both). Made once per run.
     pub big_nvme: PathBuf,
     pub big_sata: PathBuf,
+    /// The filesystems the kernel writes in the boot test (`written.rs`), each a fresh copy
+    /// of its template for every boot: ext4 on `nvme2n1`, ext2 on `sde`, and the one marked
+    /// read-only on `nvme2n2`.
+    pub write_ext4: DiskCopy,
+    pub write_ext2: DiskCopy,
+    pub marked: DiskCopy,
+}
+
+/// A disk image the kernel may write, and the template every boot starts from.
+pub struct DiskCopy {
+    template: PathBuf,
+    pub disk: PathBuf,
+}
+
+impl DiskCopy {
+    fn new(template: PathBuf) -> Self {
+        let name = template
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let disk = template.with_file_name(format!("disk-{name}"));
+        Self { template, disk }
+    }
+
+    fn refresh(&self) -> Result<()> {
+        std::fs::copy(&self.template, &self.disk)?;
+        Ok(())
+    }
 }
 
 impl Disks {
@@ -98,7 +126,34 @@ impl Disks {
         for disk in [&self.boot, &self.sata, &self.sata_foreign] {
             std::fs::copy(&self.template, disk)?;
         }
+        for copy in [&self.write_ext4, &self.write_ext2, &self.marked] {
+            copy.refresh()?;
+        }
         Ok(())
+    }
+
+    /// Checks the filesystems of the boot test after a boot (`written.rs`): what
+    /// `/checks/write` left on the two writable ones if it ran (`written`), or that they
+    /// did not change; and that the one marked read-only never changes.
+    pub fn check_filesystems(&self, written: bool) -> std::result::Result<(), String> {
+        written::check_disk(
+            &written::EXT4,
+            &self.write_ext4.template,
+            &self.write_ext4.disk,
+            written,
+        )?;
+        written::check_disk(
+            &written::EXT2,
+            &self.write_ext2.template,
+            &self.write_ext2.disk,
+            written,
+        )?;
+        written::check_disk(
+            &written::MARKED,
+            &self.marked.template,
+            &self.marked.disk,
+            false,
+        )
     }
 
     /// Checks, after a boot whose write tests ran, that the writable disks differ from the
@@ -106,18 +161,9 @@ impl Disks {
     /// independent check of what reached the disks, from the host. The foreign SATA disk
     /// must not have changed at all.
     pub fn check_writes(&self) -> std::result::Result<(), String> {
-        let template = std::fs::read(&self.template).map_err(|error| error.to_string())?;
-        let mut expected = template.clone();
-        for (lba, blocks) in WRITES {
-            let start = (SCRATCH_START + lba) * SECTOR;
-            for offset in (start..start + blocks * SECTOR).step_by(8) {
-                let at = offset as usize;
-                expected[at..at + 8].copy_from_slice(&written(offset).to_le_bytes());
-            }
-        }
-        compare(&self.boot, &expected)?;
-        compare(&self.sata, &expected)?;
-        compare(&self.sata_foreign, &template)?;
+        compare(&self.boot, &self.template, true)?;
+        compare(&self.sata, &self.template, true)?;
+        compare(&self.sata_foreign, &self.template, false)?;
         check_big(&self.big_sata)
     }
 
@@ -187,25 +233,61 @@ fn check_big(path: &Path) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Compares the disk image `path` with `expected`, naming the first byte that differs.
-fn compare(path: &Path, expected: &[u8]) -> std::result::Result<(), String> {
+/// Compares the disk image `path` with the template, with the kernel's writes put in if
+/// `with_writes` ([`WRITES`] of [`written`]), naming the first byte that differs. A
+/// megabyte at a time, never the whole image (CLAUDE.md).
+fn compare(path: &Path, template: &Path, with_writes: bool) -> std::result::Result<(), String> {
+    const CHUNK: usize = 1 << 20;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let actual = std::fs::read(path).map_err(|error| format!("{name}: {error}"))?;
-    if actual.len() != expected.len() {
+    let open = |path: &Path| File::open(path).map_err(|error| format!("{name}: {error}"));
+    let (mut actual_file, mut template_file) = (open(path)?, open(template)?);
+    let length = |file: &File| file.metadata().map(|metadata| metadata.len());
+    let (actual_length, expected_length) = (
+        length(&actual_file).map_err(|error| error.to_string())?,
+        length(&template_file).map_err(|error| error.to_string())?,
+    );
+    if actual_length != expected_length {
         return Err(format!(
-            "{name} is {} bytes, not {}",
-            actual.len(),
-            expected.len()
+            "{name} is {actual_length} bytes, not {expected_length}"
         ));
     }
-    match actual.iter().zip(expected).position(|(a, b)| a != b) {
-        None => Ok(()),
-        Some(offset) => Err(format!(
-            "byte {offset} (block {}) of {name} is {:#04x}, expected {:#04x}",
-            offset as u64 / SECTOR,
-            actual[offset],
-            expected[offset]
-        )),
+    let mut actual = vec![0; CHUNK];
+    let mut expected = vec![0; CHUNK];
+    let mut start = 0u64;
+    while start < expected_length {
+        let count = CHUNK.min((expected_length - start) as usize);
+        actual_file
+            .read_exact(&mut actual[..count])
+            .and_then(|()| template_file.read_exact(&mut expected[..count]))
+            .map_err(|error| format!("{name}: {error}"))?;
+        if with_writes {
+            put_writes(start, &mut expected[..count]);
+        }
+        if let Some(at) = (0..count).find(|&at| actual[at] != expected[at]) {
+            let offset = start + at as u64;
+            return Err(format!(
+                "byte {offset} (block {}) of {name} is {:#04x}, expected {:#04x}",
+                offset / SECTOR,
+                actual[at],
+                expected[at]
+            ));
+        }
+        start += count as u64;
+    }
+    Ok(())
+}
+
+/// Puts what the kernel's write test wrote ([`WRITES`]) into `bytes`, the part of the disk
+/// that starts at byte `start` (a multiple of 8).
+fn put_writes(start: u64, bytes: &mut [u8]) {
+    let end = start + bytes.len() as u64;
+    for (lba, blocks) in WRITES {
+        let first = (SCRATCH_START + lba) * SECTOR;
+        let last = first + blocks * SECTOR;
+        for offset in (first.max(start)..last.min(end)).step_by(8) {
+            let at = (offset - start) as usize;
+            bytes[at..at + 8].copy_from_slice(&written(offset).to_le_bytes());
+        }
     }
 }
 
@@ -246,6 +328,10 @@ pub fn build(dir: &Path, tree: &Tree) -> Result<Disks> {
     create_big(&big_nvme)?;
     create_big(&big_sata)?;
 
+    let write_ext4 = DiskCopy::new(written::build(&written::EXT4, dir)?);
+    let write_ext2 = DiskCopy::new(written::build(&written::EXT2, dir)?);
+    let marked = DiskCopy::new(written::build(&written::MARKED, dir)?);
+
     let disks = Disks {
         template,
         boot: dir.join("disk-boot.img"),
@@ -254,6 +340,9 @@ pub fn build(dir: &Path, tree: &Tree) -> Result<Disks> {
         damaged,
         big_nvme,
         big_sata,
+        write_ext4,
+        write_ext2,
+        marked,
     };
     disks.refresh()?;
     Ok(disks)

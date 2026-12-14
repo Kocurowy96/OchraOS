@@ -11,7 +11,8 @@
 // second mount in another mode, options, ext2 and ext3), the mount
 // in /proc/mounts, stat(2), getdents64(2) through readdir, read(2), readlink(2), execve(2)
 // of a program on the disk, the directories with an index (htree/), EROFS for every
-// change, EBUSY, a second mount of the same disk, the read-only NVMe disk, and umount2(2).
+// change, EBUSY, a second mount of the same disk, the read-only NVMe disk, a filesystem
+// marked read-only (on nvme2n2), and umount2(2).
 // Not yet: mmap(2) of a file, which comes in stage 4.
 
 #define _GNU_SOURCE
@@ -406,6 +407,27 @@ int main(void) {
     free(memory_bytes);
     expect("stat it", stat(DISK, &status) == 0 && status.st_dev == makedev(259, 7));
     expect("umount2 it", umount2(DISK, 0) == 0);
+
+    // A filesystem marked read-only (the `read-only` feature, xtask/src/written.rs) on a disk
+    // that may be written. As on Linux, a writable mount of it as ext4 is read-only instead;
+    // ext2 does not know the feature, so not as ext2.
+    subject = "/dev/nvme2n2";
+    expect_error("mount it writable as ext2", mount("/dev/nvme2n2", DISK, "ext2", 0, NULL),
+                 EINVAL);
+    expect("mount it writable as ext4", mount("/dev/nvme2n2", DISK, "ext4", 0, NULL) == 0);
+    check_proc_mounts("/dev/nvme2n2 " DISK " ext4 ro 0 0\n");
+    subject = "/dev/nvme2n2";
+    expect_error("create a file", open(DISK "/new", O_CREAT | O_WRONLY, 0644), EROFS);
+    expect_error("open a file for writing", open(DISK "/hello.txt", O_WRONLY), EROFS);
+    size_t hello_length = 0;
+    char *hello = slurp(DISK "/hello.txt", &hello_length);
+    expect("read a file", hello && hello_length == 10 && memcmp(hello, "read only\n", 10) == 0);
+    free(hello);
+    expect("umount2 it", umount2(DISK, 0) == 0);
+    expect("mount it read-only as ext2", mount("/dev/nvme2n2", DISK, "ext2", MS_RDONLY, NULL) == 0);
+    check_proc_mounts("/dev/nvme2n2 " DISK " ext2 ro 0 0\n");
+    subject = "/dev/nvme2n2";
+    expect("umount2 it read-only", umount2(DISK, 0) == 0);
 
     subject = "cleanup";
     expect("rmdir", rmdir(DISK) == 0 && rmdir(AGAIN) == 0);

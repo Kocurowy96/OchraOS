@@ -36,7 +36,7 @@ pub const LABEL: &str = "ochra-root";
 const HASH_SEED: &str = "4f434852-4100-4000-8000-0000000000e5";
 
 /// Every timestamp in the filesystem: 2025-12-01 00:00:00 UTC.
-const TIME: u64 = 1_764_547_200;
+pub const TIME: u64 = 1_764_547_200;
 
 /// The inodes: the tree, [`MANY_FILES`] and some room. The kernel's self-test checks it.
 pub const INODES: u32 = 8192;
@@ -63,13 +63,13 @@ pub fn link_name(index: usize) -> String {
 /// The features, all of them explicit (`none` first clears the defaults). They are the
 /// ones e2fsprogs 1.47 turns on for ext4 by default, so the kernel meets what a current
 /// distribution makes, including checksums (`metadata_csum`) and the orphan file.
-const FEATURES: &str = "none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,\
+pub const FEATURES: &str = "none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,\
 64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum,orphan_file";
 
-/// Our `mke2fs.conf` instead of the host's. The `ext4` and `small` types must exist, or
-/// `mkfs.ext4` warns; what they set would otherwise come from defaults built into
+/// Our `mke2fs.conf` instead of the host's. The `ext4`, `ext2` (`written.rs`) and `small`
+/// types must exist, or `mke2fs` warns; what they set would otherwise come from defaults built into
 /// e2fsprogs.
-const CONFIG: &str = "\
+pub const CONFIG: &str = "\
 [fs_types]
 \text4 = {
 \t\tinode_size = 256
@@ -78,6 +78,9 @@ const CONFIG: &str = "\
 \t}
 \tsmall = {
 \t\tinode_size = 256
+\t}
+\text2 = {
+\t\tinode_size = 128
 \t}
 ";
 
@@ -115,10 +118,23 @@ pub fn build(tree: &Tree, dir: &Path) -> Result<PathBuf> {
         .arg(&image);
     crate::run(&mut mkfs)?;
 
-    // `mkfs.ext4 -d` writes every directory as a list; `-D` makes e2fsck index the ones
-    // longer than a block. `-y` lets it; exit status 1 means "changed it", as asked.
+    index_directories(&image)?;
+    let paths = ["", "lost+found"]
+        .into_iter()
+        .chain(tree.entries.iter().map(|(path, _)| path.as_str()))
+        .chain(extra.iter().map(String::as_str));
+    fix_owners_and_times(&image, &dir.join("ext4-fixups.debugfs"), paths)?;
+
+    check(&image)?;
+    Ok(image)
+}
+
+/// Gives a directory index to every directory longer than a block: `mkfs -d` writes them
+/// all as lists, and `e2fsck -D` indexes them (`-y` lets it; exit status 1 means "changed
+/// it", as asked).
+pub fn index_directories(image: &Path) -> Result<()> {
     let mut e2fsck = e2fsprogs("e2fsck");
-    e2fsck.args(["-f", "-y", "-D"]).arg(&image);
+    e2fsck.args(["-f", "-y", "-D"]).arg(image);
     let output = e2fsck.output()?;
     if !matches!(output.status.code(), Some(0 | 1)) {
         return Err(format!(
@@ -130,14 +146,18 @@ pub fn build(tree: &Tree, dir: &Path) -> Result<PathBuf> {
         )
         .into());
     }
+    Ok(())
+}
 
-    // `-f`: commands from a file, one `sif` (set inode field) per field. `debugfs` names
-    // the root `/`; the tree's paths have no leading slash.
+/// `mkfs -d` copies owners and times from the host's files: every inode at `paths` (no
+/// leading slash; "" is the root) becomes root's, with [`TIME`]. Through `debugfs` and the
+/// script file `script`, one `sif` (set inode field) per field.
+pub fn fix_owners_and_times<'a>(
+    image: &Path,
+    script: &Path,
+    paths: impl Iterator<Item = &'a str>,
+) -> Result<()> {
     let mut commands = String::new();
-    let paths = ["", "lost+found"]
-        .into_iter()
-        .chain(tree.entries.iter().map(|(path, _)| path.as_str()))
-        .chain(extra.iter().map(String::as_str));
     for path in paths {
         for (field, value) in [
             ("uid", String::from("0")),
@@ -150,10 +170,7 @@ pub fn build(tree: &Tree, dir: &Path) -> Result<PathBuf> {
             commands.push_str(&format!("sif /{path} {field} {value}\n"));
         }
     }
-    debugfs(&image, &dir.join("ext4-fixups.debugfs"), &commands)?;
-
-    check(&image)?;
-    Ok(image)
+    debugfs(image, script, &commands)
 }
 
 /// Writes `htree/` into `files` (see the module's description). Returns the paths whose

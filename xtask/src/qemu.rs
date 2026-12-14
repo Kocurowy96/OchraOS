@@ -94,16 +94,36 @@ pub fn command(image: &Path, disks: &Disks) -> Result<Command> {
             disks.big_nvme.display()
         ))
         .args(["-device", "nvme-ns,drive=nvme1n2,bus=nvmectl1,nsid=2"]);
+    // A third controller, QEMU's own (so writable), with the filesystems of the boot test
+    // (`written.rs`): the ext4 one `/checks/write` changes as namespace 1, the one marked
+    // read-only as namespace 2.
+    qemu.arg("-drive")
+        .arg(format!(
+            "if=none,id=nvme2,format=raw,file={}",
+            disks.write_ext4.disk.display()
+        ))
+        .args([
+            "-device",
+            "nvme,id=nvmectl2,serial=OCHRA-DISK-2,drive=nvme2",
+            "-drive",
+        ])
+        .arg(format!(
+            "if=none,id=nvme2n2,format=raw,file={}",
+            disks.marked.disk.display()
+        ))
+        .args(["-device", "nvme-ns,drive=nvme2n2,bus=nvmectl2,nsid=2"]);
     // The q35 machine's own SATA controller (ICH9 AHCI): the boot image on port 0, the
-    // firmware boots from it; the test disks on ports 1 and 2, the large disk on port 3.
-    // Port 1's model is QEMU's own, so the kernel may write to it; the others' are not, so
-    // it must not, and as QEMU's SATA disks cannot be read-only, xtask checks afterwards
-    // that it did not.
+    // firmware boots from it; the test disks on ports 1 and 2, the large disk on port 3,
+    // and the ext2 filesystem `/checks/write` changes on port 4. The models of ports 1 and
+    // 4 are QEMU's own, so the kernel may write to them; the others' are not, so it must
+    // not, and as QEMU's SATA disks cannot be read-only, xtask checks afterwards that it
+    // did not.
     let sata = [
         (0, image, "QEMU HARDDISK", "OCHRA-BOOT"),
         (1, &disks.sata, "QEMU HARDDISK", "OCHRA-SATA-1"),
         (2, &disks.sata_foreign, "OCHRA FOREIGN DISK", "OCHRA-SATA-2"),
         (3, &disks.big_sata, "OCHRA BIG DISK", "OCHRA-SATA-3"),
+        (4, &disks.write_ext2.disk, "QEMU HARDDISK", "OCHRA-SATA-4"),
     ];
     for (port, disk, model, serial) in sata {
         qemu.arg("-drive")

@@ -109,13 +109,15 @@ pub fn check_acpi() {
 pub fn check_pci() {
     /// Device, function, vendor, device ID, class.
     type Function = (u8, u8, u16, u16, (u8, u8, u8));
-    let expected: [Function; 8] = [
+    let expected: [Function; 9] = [
         (0x00, 0, 0x8086, 0x29c0, (0x06, 0x00, 0x00)),
         (0x01, 0, 0x1234, 0x1111, (0x03, 0x00, 0x00)),
         (0x02, 0, 0x8086, 0x10d3, (0x02, 0x00, 0x00)),
         (0x03, 0, 0x1b36, 0x0010, (0x01, 0x08, 0x02)),
         // QEMU's NVMe with `use-intel-id`: a disk the kernel must not write.
         (0x04, 0, 0x8086, 0x5845, (0x01, 0x08, 0x02)),
+        // The filesystems `/checks/write` changes (`xtask/src/written.rs`).
+        (0x05, 0, 0x1b36, 0x0010, (0x01, 0x08, 0x02)),
         (0x1f, 0, 0x8086, 0x2918, (0x06, 0x01, 0x00)),
         (0x1f, 2, 0x8086, 0x2922, (0x01, 0x06, 0x01)),
         (0x1f, 3, 0x8086, 0x2930, (0x0c, 0x05, 0x00)),
@@ -146,7 +148,10 @@ pub fn check_pci() {
         assert!(bar.size.is_power_of_two() && bar.size >= 0x2000);
         assert!(nvme.capability(pci::CAPABILITY_MSIX).is_some());
     }
-    let ahci = &devices[6];
+    let ahci = devices
+        .iter()
+        .find(|device| device.class == (1, 6, 1))
+        .expect("self-test pci: no AHCI controller");
     let abar = ahci.bars[5].expect("self-test pci: AHCI without BAR 5");
     assert_eq!((abar.kind, abar.size), (BarKind::Memory32, 0x1000));
     let io = ahci.bars[4].expect("self-test pci: AHCI without BAR 4");
@@ -226,6 +231,8 @@ pub fn check_disks() {
             "nvme1n1p2",
             "nvme1n1p3",
             "nvme1n2",
+            "nvme2n1",
+            "nvme2n2",
             "sda",
             "sdb",
             "sdb1",
@@ -235,7 +242,8 @@ pub fn check_disks() {
             "sdc1",
             "sdc2",
             "sdc3",
-            "sdd"
+            "sdd",
+            "sde"
         ],
         "self-test disks: other block devices than expected"
     );
@@ -255,6 +263,7 @@ pub fn check_disks() {
         ("sdc2", 34),
         ("sdc3", 35),
         ("sdd", 48),
+        ("sde", 64),
     ]
     .iter()
     .map(|(name, minor)| (String::from(*name), 8, *minor))

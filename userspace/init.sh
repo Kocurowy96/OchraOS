@@ -74,6 +74,11 @@ if [ -e /dev/nvme0n1p1 ]; then
     mount
     echo "init: mounted $(cat /tmp/mnt/htree/target), $(ls /tmp/mnt/htree/many | wc -l) files"
     umount /tmp/mnt && rmdir /tmp/mnt
+    # The two writable filesystems changed in every way the kernel can (xtask checks them
+    # with e2fsprogs after the boot), and everything on the disks before the shell starts.
+    /checks/write /dev/nvme2n1 ext4
+    /checks/write /dev/sde ext2
+    sync
     for partition in nvme0n1p1 nvme1n1p1 sdb1 sdc1; do
         set -- $(dd if=/dev/$partition bs=65536 2>/dev/null | sha256sum)
         echo "init: $partition sha256 $1"
