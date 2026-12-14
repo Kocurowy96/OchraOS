@@ -8,6 +8,44 @@
   <title>{% block title %}{{ config.title }} — a hobby OS in Rust{% endblock title %}</title>
   <meta name="description" content="{% block description %}{{ config.description }}{% endblock description %}">
   <link rel="icon" type="image/svg+xml" href="{{ get_url(path='mascots/bursztyn.svg') }}">
+
+  {# Open Graph and Twitter card: the preview of a link in Discord, Telegram, Mastodon and so
+     on. The image URL must be absolute, which get_url gives. A page or section can use its
+     own image with `extra.og_image` in its front matter: a path from the site root (e.g.
+     "devlog/my-post.png", put in static/) or a full URL. #}
+  {% set og_title = config.title %}
+  {% set og_description = config.description %}
+  {% set og_image = get_url(path='og.png') %}
+  {# The 404 page has no current_url; the home page is the fallback. #}
+  {% set og_url = config.base_url ~ "/" %}
+  {% if current_url %}{% set og_url = current_url %}{% endif %}
+  {% if page %}
+    {% set og_title = page.title %}
+    {% if page.description %}{% set og_description = page.description %}{% endif %}
+    {% if page.extra.og_image %}
+      {% set og_image = page.extra.og_image %}
+    {% endif %}
+  {% elif section %}
+    {% set og_title = section.title %}
+    {% if section.description %}{% set og_description = section.description %}{% endif %}
+    {% if section.extra.og_image %}
+      {% set og_image = section.extra.og_image %}
+    {% endif %}
+  {% endif %}
+  {% if not og_image is starting_with(pat="http") %}{% set og_image = get_url(path=og_image) %}{% endif %}
+  <meta property="og:title" content="{{ og_title }}">
+  <meta property="og:description" content="{{ og_description }}">
+  <meta property="og:url" content="{{ og_url }}">
+  <meta property="og:site_name" content="OchraOS">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="{{ og_image }}">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="OchraOS: an OS written from scratch in Rust that runs Linux apps. Bursztyn, the ginger cat mascot, sits next to the name.">
+  <meta name="twitter:card" content="summary_large_image">
+  {# Pine, the colour of the stripe beside Discord's embed. #}
+  <meta name="theme-color" content="#065F46">
+
   {# Served from this site: visitors make no request to a font CDN. #}
   <link rel="preload" href="{{ get_url(path='fonts/RobotoFlex.woff2') }}" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="{{ get_url(path='style.css') }}">
