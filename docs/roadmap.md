@@ -137,7 +137,9 @@ Checklist:
           sequences on the host checked by `e2fsck -fn`
     - [ ] P4b2: the kernel (page writeback, writable mounts, open unlinked files), write
           tests in QEMU, `e2fsck -fn` and `debugfs` on the images in CI
-  - [ ] P4c: `root=` on NVMe and SATA, init from the ext4 root, stage 3 "Done when" test
+  - [ ] P4c: `root=` on NVMe and SATA, init from the ext4 root, stage 3 "Done when" test;
+        a GIF of the boot for the README, recorded from the serial console with asciinema
+        and turned into a GIF with agg
 - [ ] P5: EROFS (read-only)
 
 ## Stage 4 — Full userspace
