@@ -42,6 +42,30 @@ Wine and Proton.
 
 Next: writing ext2 and ext4, and booting from ext4 (stage 3), then dynamic glibc programs, threads and `epoll` (stage 4).
 
+## How it fits together
+
+```mermaid
+flowchart TB
+    user["Userspace: unchanged Linux programs<br/>BusyBox and musl today, glibc and Wayland apps later"]
+    kernel["kernel/: system calls, processes, VFS, page cache, drivers' logic<br/>safe Rust only (forbid unsafe_code)"]
+    fs["fs/ext4: filesystem formats<br/>no unsafe, no panics, fuzzed"]
+    frame["frame/ (ochra-frame): boot, CPU, page tables, interrupts, registers<br/>all of the unsafe code, each block with a SAFETY comment"]
+    hw[("Hardware, or QEMU")]
+
+    user -- "Linux system calls" --> kernel
+    kernel --> fs
+    kernel --> frame
+    frame --> hw
+
+    classDef unsafeCode fill:#CC7722,stroke:#8a4f16,color:#ffffff
+    classDef safeCode fill:#047857,stroke:#03543f,color:#ffffff
+    class frame unsafeCode
+    class kernel,fs safeCode
+```
+
+Only `ochra-frame` (ochre) may contain `unsafe`; CI fails if it appears anywhere else
+(`cargo xtask check-unsafe`).
+
 ## Roadmap
 
 | Stage | Goal | |
@@ -51,7 +75,7 @@ Next: writing ext2 and ext4, and booting from ext4 (stage 3), then dynamic glibc
 | 1.5 | SMP | ✅ |
 | 2 | Linux ABI: processes, signals, BusyBox | ✅ |
 | 3 | Files and disks: VFS, TTY, NVMe, ext4 | 🚧 |
-| 4 | Full userspace: glibc, threads, Alpine rootfs | |
+| 4 | Full userspace: glibc, threads, an Arch rootfs | |
 | 5 | Network and an own init | |
 | 6 | Graphics and sessions: a Wayland compositor shows a window | |
 | 7 | Desktop applications: Wine, audio, USB, installer | |
@@ -119,8 +143,9 @@ journal/    development journal, one file per day
 - [Roadmap](docs/roadmap.md): the stages and their "Done when" checks
 - [Architecture](docs/architecture.md): kernel, filesystem layout, desktop, components
 - [VFS](docs/vfs.md) and [storage](docs/storage.md): files, page cache, disks
+- [Memory](docs/memory.md): running out of memory, the OOM killer and `ochra-oomd` (plan)
 - [Security](docs/security.md): Ochra Guard, USB protection, keys, supply chain
-- [Releases](docs/releases.md): channels, versions, codenames
+- [Releases](docs/releases.md): channels, versions, codenames, how a release is built and signed
 - [Branding](docs/branding.md): colours and the three cat mascots
 - [Design decisions](docs/decisions.md)
 - [Changelog](CHANGELOG.md)

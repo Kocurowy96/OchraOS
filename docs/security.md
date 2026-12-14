@@ -60,6 +60,9 @@ Security is priority number one.
   (`kstkeip`, `kstkesp`, `wchan` in `stat`); nothing in `/proc` or `/sys` reveals where the
   kernel lies (KASLR).
 - **Firewall:** at first no service listens externally; nftables compatibility later.
+- **Accessibility** is a requirement of the desktop from the start, not an add-on: a system
+  that some people cannot use safely is not secure for them. See `docs/architecture.md`
+  (Desktop).
 
 ## Ochra Guard
 
@@ -88,6 +91,9 @@ kernel, so it applies to root too.
 - Camera, microphone, screen capture, location: consent + indicator in the panel.
 - Clipboard: readable only by the focused application.
 - Ransomware: a process mass-rewriting private files is paused with a prompt.
+- **User namespaces** (stage 7) only with consent: inside one, a program is root over its
+  own namespace, which on Linux has exposed many kernel bugs to unprivileged users.
+  Flatpak and Chrome's sandbox get ready-made profiles; anything else asks.
 - Later: per-app outbound firewall (Little Snitch style).
 - Kernel hooks designed during stages 2–4; full Ochra Guard with the GUI at stages 6–7.
 
@@ -152,9 +158,37 @@ attacks can come through trust and pressure on a maintainer.
 - Hierarchy:
   1. **Root key** — generated offline, encrypted backups kept offline, used rarely. OchraOS
      trusts only this key.
-  2. **Release key** — on a YubiKey, certified by the root key, signs Stable releases.
-  3. **Nightly/Beta key** — in CI secrets; a CI compromise can only forge test builds.
+  2. **Release key** — offline, on a YubiKey, certified by the root key. Signs Stable and
+     Beta releases (their `SHA256SUMS`), only after the owner's local rebuild matched CI's
+     (`docs/releases.md`, "Release pipeline").
+  3. **Nightly key** — in CI secrets, signs only Nightly builds; a CI compromise can only
+     forge those. (Until 2026-12-14 this key signed Beta too.)
 - Lost YubiKey: revoke and certify a new release key with the root key.
 - Signing keys never live on any server (cloud or homelab).
 - Commits signed with an SSH key; GitHub login with a hardware key; signed commits required
   on `main`.
+
+### Key backups
+
+The general procedure; where the copies are and on what is never written down in the
+repository.
+
+- The root key exists only offline: it is made on a machine without a network, and only
+  encrypted copies leave it.
+- At least two encrypted copies, on different kinds of media, kept in different places, so
+  one fire or theft cannot take both.
+- The passphrase is kept apart from the copies.
+- A revocation statement for each key is prepared when the key is made and kept with the
+  copies, so a lost key can be revoked even without it.
+- Once a year a copy is restored on an offline machine and checked against the public key,
+  so a backup that no longer reads is found while the other one still does.
+
+## Secure Boot
+
+- First: OchraOS's own Secure Boot key, certified by the root key, is added to the
+  firmware's `db` next to Microsoft's keys (not instead of them, so Windows and option ROMs
+  keep booting). The user enrols it once in the firmware setup; the bootloader and the
+  kernel are signed with it.
+- Later: shim, signed by Microsoft, with a Machine Owner Key (MOK), so OchraOS boots on
+  Secure Boot machines without touching the firmware's keys. The user confirms the MOK once
+  at the next boot.

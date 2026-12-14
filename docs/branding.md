@@ -47,6 +47,31 @@ Tazi honours the owner's British Longhair, who passed away at just four years ol
   hand-tuned.
 - Artwork licence: CC BY-SA 4.0.
 
+## Boot splash from a template
+
+Status: plan. It is built once the template is in the repository.
+
+- **The template:** `art/templates/boot-splash.svg`, drawn by hand, with three text layers
+  that the build fills in:
+  - `codename`: the release's codename (`docs/releases.md`);
+  - `channel-chip`: a small rounded chip with the channel's name;
+  - `hash`: the short commit hash, shown only on Nightly.
+- **The build:** `cargo xtask` reads `release.toml` (version, channel, codename), fills in
+  the layers and renders the SVG with resvg and Roboto Flex to QOI images, one per common
+  screen resolution. They go into the ISO (Limine's boot screen) and into the release's
+  assets, next to `SHA256SUMS`, so they are signed with it.
+- **Channels:**
+
+  | Channel | Look |
+  | --- | --- |
+  | Stable | Pine `#047857`, the brand's main colour |
+  | Beta | Violet `#7C3AED` |
+  | Nightly | Midnight `#0F172A`, with the short commit hash |
+
+- To settle when it is built: resvg becomes an xtask dependency (to be approved then), and
+  the font is fetched pinned by its hash, like the other external sources, rather than kept
+  in the repository as a binary file.
+
 ## fastfetch
 
 - The image ships a fastfetch configuration with an OchraOS logo: Bursztyn in ASCII, in ochre

@@ -137,20 +137,27 @@ Checklist:
           sequences on the host checked by `e2fsck -fn`
     - [ ] P4b2: the kernel (page writeback, writable mounts, open unlinked files), write
           tests in QEMU, `e2fsck -fn` and `debugfs` on the images in CI
-  - [ ] P4c: `root=` on NVMe and SATA, init from the ext4 root, stage 3 "Done when" test
+  - [ ] P4c: `root=` on NVMe and SATA, init from the ext4 root, stage 3 "Done when" test;
+        a GIF of the boot for the README, recorded from the serial console with asciinema
+        and turned into a GIF with agg
 - [ ] P5: EROFS (read-only)
 
 ## Stage 4 — Full userspace
 
 Dynamic glibc, `futex`, threads, file-backed `mmap`, `epoll`.
 
-**Done when:** bash, coreutils and python run from an Alpine rootfs.
+**Done when:** bash, coreutils and python run from an Arch rootfs (glibc).
 
 ## Stage 5 — Network and init
 
-virtio-net, TCP/IP (e.g. smoltcp), sockets, own init in Rust (`ochra-init`).
+virtio-net, TCP/IP (e.g. smoltcp), sockets, own init in Rust (`ochra-init`), cgroups v2
+(`ochra-init` puts every service in a group of its own, so it can be limited and stopped
+whole).
 
-**Done when:** `apk add` downloads a package from the internet.
+**Done when:** `pacman -S` downloads a package from the internet and installs it. The
+kernel only has to run pacman and its libraries (libarchive, gpgme for the signatures)
+like any other Linux programs, so this is a test of the ABI and the network, not new
+kernel code for packages.
 
 ## Stage 6 — Graphics and sessions
 
@@ -164,11 +171,33 @@ next one, and tests a part of the system OchraWM will need:
 1. **weston, then sway**: DRM/KMS, evdev input, shared memory between client and compositor
    (`memfd`, `mmap` of shared buffers), the Wayland protocol over Unix sockets.
 
+Working well inside a virtual machine, where most people will first try OchraOS. Goal: the
+mouse moves smoothly in and out of the VM window, the resolution follows the window, and
+drag and drop works in VMware. In this order:
+
+1. **An absolute pointer**: vmmouse (VMware, VirtualBox) and virtio-tablet (QEMU). With it
+   the pointer is wherever the host's is, without grabbing the mouse.
+2. **vmwgfx**, VMware's graphics device (also VirtualBox's VMSVGA), with DRM/KMS.
+3. **open-vm-tools**: resolution following the window, clipboard, drag and drop, clean
+   shutdown from the host.
+4. **spice-vdagent** for QEMU/SPICE: resolution following the window, clipboard.
+5. **VirtualBox Guest Additions**: the same for VirtualBox.
+
+open-vm-tools, spice-vdagent and the userspace half of Guest Additions are Linux programs
+and run unchanged; their kernel halves (the vmmouse and virtio input drivers, vmwgfx,
+`vboxguest`) are OchraOS drivers that offer Linux's interfaces.
+
 ## Stage 7 — Desktop applications
 
 Wine, audio (PipeWire), USB, Arch packages, A/B updates, installer, Ochra Welcome. Ideas
 for this stage or later (`docs/architecture.md`): the `ochra-boot` picker, and
 `ochra-forge` for custom ISOs.
+
+Containers and sandboxes, which `ochra-box` (apk and apt in containers), Flatpak and
+Chrome's sandbox need: namespaces (mount, PID, network, IPC, UTS, cgroup), seccomp filters,
+and overlayfs. User namespaces let any program act as root inside its own namespace, a
+large attack surface on Linux, so a program gets one only with Ochra Guard's consent
+(`docs/security.md`); Flatpak and Chrome get it through ready-made profiles.
 
 **Done when:** a simple Windows program runs through Wine.
 
@@ -180,20 +209,69 @@ The test desktop ladder continues (rung 1 is in stage 6), then OchraWM:
 
 ## Stage 8 — Real hardware and GPU
 
-Linux driver compatibility layer (LinuxKPI-style), NVIDIA open kernel modules, cgroups v2,
-namespaces, seccomp.
+Linux driver compatibility layer (LinuxKPI-style), NVIDIA open kernel modules. (cgroups v2
+moved to stage 5, namespaces and seccomp to stage 7, where the first programs need them.)
 
 **Done when:** Steam with Proton runs a game on the RTX 4060.
 
 ## Stage 9 — Virtualisation and Windows in a VM
 
-KVM-style interface (`/dev/kvm`), virtual TPM and Secure Boot for the guest, Windows apps shown
-as individual OchraWM windows (RDP RemoteApp).
+KVM (Linux's `/dev/kvm` interface, so QEMU runs unchanged with hardware virtualisation),
+virtual TPM and Secure Boot for the guest, Windows apps shown as individual OchraWM windows
+(RDP RemoteApp).
 
 **Done when:** a Windows application inside the VM opens as a normal window on the OchraOS
 desktop.
 
-## In parallel
+## After stage 9: ongoing tracks
 
-OchraWM and the Settings app can be developed on the owner's Garuda Linux machine from day one:
-thanks to the Linux ABI they will run unchanged on OchraOS at stage 6.
+Stage 9 ends the roadmap, not the project. After it, development goes on in parallel
+tracks instead of numbered stages. Each track moves in small pitstops of its own, with the
+same rules as the stages: every step ends with something that can be run and checked, and
+a journal entry. A track may start earlier when a stage needs part of it.
+
+- **Kernel hardening:** fewer and smaller `unsafe` blocks in `ochra-frame`, fuzzing of
+  every parser that takes outside input, KPTI and IOMMU isolation (`docs/security.md`),
+  more of the kernel checked by tests and by Linux's own test suites.
+- **Hardware:** more devices and real machines (laptops first: power buttons, lids,
+  backlight, Wi-Fi, Bluetooth, sound), and drivers kept working as Linux's ABI moves on.
+- **Desktop and applications:** OchraWM, the shell, Settings and the Ochra SDK apps, grown
+  release by release. They do not wait for stage 6: they can be developed on the owner's
+  Garuda Linux machine from day one, and thanks to the Linux ABI they run unchanged on
+  OchraOS once stage 6 is done.
+- **Performance and power:** measured, not guessed; budgets checked in CI. Running out of
+  memory (OOM killer, `ochra-oomd`, "Force quit", memory compression): `docs/memory.md`.
+  - **A tickless kernel:** today every CPU takes a timer interrupt 100 times a second,
+    even when it has nothing to do. A CPU that idles should sleep until its next timer is
+    due (Linux's `NO_HZ_IDLE`), so it can reach deep sleep states and the battery lasts.
+  - **The kernel's memory budget checked in CI:** the boot test measures what the kernel
+    uses after boot (heap, page tables, caches) and fails over the budget, as the
+    lightness budget in `docs/architecture.md` asks (kernel and init under 64 MB).
+  - **Hibernation**, later: memory written to swap and restored at the next boot.
+  - **Boot time.** Targets: the kernel reaches init in under 1 second on an NVMe disk; the
+    login screen appears in under 3 seconds after the bootloader. Measured from the
+    start, not added at the end:
+    - the kernel records a TSC timestamp at each step of the boot (firmware hand-off,
+      memory, CPUs, disks, the root filesystem, init) and makes them readable from
+      userspace;
+    - `ochra-analyze`, a tool in the style of `systemd-analyze`, shows where the time went,
+      in the kernel and in the services after it;
+    - CI checks a boot time budget in QEMU, as it checks the memory budget. CI's QEMU runs
+      without KVM, and its timing varies (the boot tests check order, never timing), so
+      that budget is generous and catches large regressions; the targets themselves are
+      measured on real hardware.
+- **Security:** Ochra Guard, signing and supply chain (`docs/security.md`), and the
+  response to vulnerability reports (`SECURITY.md`).
+
+### Ideas for the tracks
+
+- **Ochra VM** (working name): a virtual machine manager built directly on QEMU, which it
+  drives through QMP (QEMU's JSON control protocol), without libvirt.
+  - A simple mode by default (name, system, memory, disk; the rest chosen for the user) and
+    an advanced mode with every setting.
+  - A wizard that downloads a system's ISO and checks it against the published checksums
+    before the first boot.
+  - Snapshots.
+  - Status: an idea. Not before stage 6 (it needs the desktop); on OchraOS itself only
+    with KVM (stage 9), as QEMU without it is too slow for a desktop guest. Until then it
+    could be developed on Linux, as OchraWM is.

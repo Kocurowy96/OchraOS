@@ -9,6 +9,8 @@ style), Wine/Proton, and Steam games on an RTX 4060.
 
 It is the successor of OxideOS (an archived C++ hobby OS). Owner: Kocurowy96.
 
+OchraOS is never finished: stage 9 ends the roadmap, not the project.
+
 The owner reads code very well but writes it from scratch less fluently, and is learning Rust
 through this project. So:
 - prefer clear, readable code over clever code,
@@ -117,6 +119,8 @@ the machine needed a reboot. On the owner's machine:
      `Co-Authored-By:` trailer.
    - Message: one `-m` per paragraph, each paragraph on a single line, no backticks, `$` or
      `!` inside the quotes.
+   - A pull request description ends with the line `Assisted-by: Claude:<model-id>`, as
+     the commits do (no other attribution line).
 10. **Journal.** Before the session ends, add an entry to `journal/YYYY-MM-DD.md`:
     what was done, what is broken, what is next.
 11. **Language:** every file in the repository is in English. Talk to the owner in Polish.
@@ -126,8 +130,9 @@ the machine needed a reboot. On the owner's machine:
 - `docs/roadmap.md` — stages 0–9 and their "Done when" checks
 - `docs/architecture.md` — kernel, filesystem layout, init, desktop, components
 - `docs/security.md` — Ochra Guard, USB protection, keys, supply chain
-- `docs/releases.md` — channels, versioning, codenames
+- `docs/releases.md` — channels, versioning, codenames, the release pipeline
 - `docs/vfs.md` — the VFS: inodes, dentries, mounts, page cache, permissions, locking
 - `docs/ext4.md` — ext2/ext4: parsing untrusted images, htree, checksums, fuzzing
+- `docs/memory.md` — running out of memory: OOM killer, `ochra-oomd`, ideas from macOS (plan)
 - `docs/decisions.md` — log of design decisions
 - `CONTRIBUTING.md` — DCO, AI-assisted contributions, code style
