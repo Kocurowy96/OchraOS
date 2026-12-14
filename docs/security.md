@@ -88,6 +88,9 @@ kernel, so it applies to root too.
 - Camera, microphone, screen capture, location: consent + indicator in the panel.
 - Clipboard: readable only by the focused application.
 - Ransomware: a process mass-rewriting private files is paused with a prompt.
+- **User namespaces** (stage 7) only with consent: inside one, a program is root over its
+  own namespace, which on Linux has exposed many kernel bugs to unprivileged users.
+  Flatpak and Chrome's sandbox get ready-made profiles; anything else asks.
 - Later: per-app outbound firewall (Little Snitch style).
 - Kernel hooks designed during stages 2–4; full Ochra Guard with the GUI at stages 6–7.
 

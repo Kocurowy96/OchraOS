@@ -148,7 +148,9 @@ Dynamic glibc, `futex`, threads, file-backed `mmap`, `epoll`.
 
 ## Stage 5 — Network and init
 
-virtio-net, TCP/IP (e.g. smoltcp), sockets, own init in Rust (`ochra-init`).
+virtio-net, TCP/IP (e.g. smoltcp), sockets, own init in Rust (`ochra-init`), cgroups v2
+(`ochra-init` puts every service in a group of its own, so it can be limited and stopped
+whole).
 
 **Done when:** `apk add` downloads a package from the internet.
 
@@ -170,6 +172,12 @@ Wine, audio (PipeWire), USB, Arch packages, A/B updates, installer, Ochra Welcom
 for this stage or later (`docs/architecture.md`): the `ochra-boot` picker, and
 `ochra-forge` for custom ISOs.
 
+Containers and sandboxes, which `ochra-box` (apk and apt in containers), Flatpak and
+Chrome's sandbox need: namespaces (mount, PID, network, IPC, UTS, cgroup), seccomp filters,
+and overlayfs. User namespaces let any program act as root inside its own namespace, a
+large attack surface on Linux, so a program gets one only with Ochra Guard's consent
+(`docs/security.md`); Flatpak and Chrome get it through ready-made profiles.
+
 **Done when:** a simple Windows program runs through Wine.
 
 The test desktop ladder continues (rung 1 is in stage 6), then OchraWM:
@@ -180,15 +188,16 @@ The test desktop ladder continues (rung 1 is in stage 6), then OchraWM:
 
 ## Stage 8 — Real hardware and GPU
 
-Linux driver compatibility layer (LinuxKPI-style), NVIDIA open kernel modules, cgroups v2,
-namespaces, seccomp.
+Linux driver compatibility layer (LinuxKPI-style), NVIDIA open kernel modules. (cgroups v2
+moved to stage 5, namespaces and seccomp to stage 7, where the first programs need them.)
 
 **Done when:** Steam with Proton runs a game on the RTX 4060.
 
 ## Stage 9 — Virtualisation and Windows in a VM
 
-KVM-style interface (`/dev/kvm`), virtual TPM and Secure Boot for the guest, Windows apps shown
-as individual OchraWM windows (RDP RemoteApp).
+KVM (Linux's `/dev/kvm` interface, so QEMU runs unchanged with hardware virtualisation),
+virtual TPM and Secure Boot for the guest, Windows apps shown as individual OchraWM windows
+(RDP RemoteApp).
 
 **Done when:** a Windows application inside the VM opens as a normal window on the OchraOS
 desktop.
