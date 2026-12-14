@@ -158,6 +158,14 @@ Users may swap in real systemd later; that requires cgroups v2, namespaces and f
   user.
 - **Widgets, desktop mascots, live wallpapers** — optional, off by default. Wallpapers are
   shaders + video + a scene manifest only (no HTML/JS), and pause when hidden or on battery.
+- **Accessibility** from the start, as a requirement of OchraWM and every system app: a
+  feature that cannot be used with it is not done.
+  - Screen readers: every app exposes its widgets through AT-SPI (iced through AccessKit),
+    so Orca works; the compositor's own dialogs too, Ochra Guard's prompts included.
+  - Everything works from the keyboard alone, with a visible focus.
+  - High contrast, large text, reduced motion, colour filters, a screen magnifier, sticky
+    and slow keys.
+  - Checked in tests, not only by hand.
 
 ## Windows applications
 

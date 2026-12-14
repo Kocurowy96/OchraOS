@@ -60,6 +60,9 @@ Security is priority number one.
   (`kstkeip`, `kstkesp`, `wchan` in `stat`); nothing in `/proc` or `/sys` reveals where the
   kernel lies (KASLR).
 - **Firewall:** at first no service listens externally; nftables compatibility later.
+- **Accessibility** is a requirement of the desktop from the start, not an add-on: a system
+  that some people cannot use safely is not secure for them. See `docs/architecture.md`
+  (Desktop).
 
 ## Ochra Guard
 
@@ -161,3 +164,28 @@ attacks can come through trust and pressure on a maintainer.
 - Signing keys never live on any server (cloud or homelab).
 - Commits signed with an SSH key; GitHub login with a hardware key; signed commits required
   on `main`.
+
+### Key backups
+
+The general procedure; where the copies are and on what is never written down in the
+repository.
+
+- The root key exists only offline: it is made on a machine without a network, and only
+  encrypted copies leave it.
+- At least two encrypted copies, on different kinds of media, kept in different places, so
+  one fire or theft cannot take both.
+- The passphrase is kept apart from the copies.
+- A revocation statement for each key is prepared when the key is made and kept with the
+  copies, so a lost key can be revoked even without it.
+- Once a year a copy is restored on an offline machine and checked against the public key,
+  so a backup that no longer reads is found while the other one still does.
+
+## Secure Boot
+
+- First: OchraOS's own Secure Boot key, certified by the root key, is added to the
+  firmware's `db` next to Microsoft's keys (not instead of them, so Windows and option ROMs
+  keep booting). The user enrols it once in the firmware setup; the bootloader and the
+  kernel are signed with it.
+- Later: shim, signed by Microsoft, with a Machine Owner Key (MOK), so OchraOS boots on
+  Secure Boot machines without touching the firmware's keys. The user confirms the MOK once
+  at the next boot.
