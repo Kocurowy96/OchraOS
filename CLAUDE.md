@@ -128,7 +128,7 @@ the machine needed a reboot. On the owner's machine:
 - `docs/roadmap.md` — stages 0–9 and their "Done when" checks
 - `docs/architecture.md` — kernel, filesystem layout, init, desktop, components
 - `docs/security.md` — Ochra Guard, USB protection, keys, supply chain
-- `docs/releases.md` — channels, versioning, codenames
+- `docs/releases.md` — channels, versioning, codenames, the release pipeline
 - `docs/vfs.md` — the VFS: inodes, dentries, mounts, page cache, permissions, locking
 - `docs/ext4.md` — ext2/ext4: parsing untrusted images, htree, checksums, fuzzing
 - `docs/memory.md` — running out of memory: OOM killer, `ochra-oomd`, ideas from macOS (plan)

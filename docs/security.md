@@ -158,8 +158,11 @@ attacks can come through trust and pressure on a maintainer.
 - Hierarchy:
   1. **Root key** — generated offline, encrypted backups kept offline, used rarely. OchraOS
      trusts only this key.
-  2. **Release key** — on a YubiKey, certified by the root key, signs Stable releases.
-  3. **Nightly/Beta key** — in CI secrets; a CI compromise can only forge test builds.
+  2. **Release key** — offline, on a YubiKey, certified by the root key. Signs Stable and
+     Beta releases (their `SHA256SUMS`), only after the owner's local rebuild matched CI's
+     (`docs/releases.md`, "Release pipeline").
+  3. **Nightly key** — in CI secrets, signs only Nightly builds; a CI compromise can only
+     forge those. (Until 2026-12-14 this key signed Beta too.)
 - Lost YubiKey: revoke and certify a new release key with the root key.
 - Signing keys never live on any server (cloud or homelab).
 - Commits signed with an SSH key; GitHub login with a hardware key; signed commits required

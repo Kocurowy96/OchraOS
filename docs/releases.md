@@ -25,6 +25,29 @@ The part after `+` is the short Git commit hash. The build machine goes into bui
 
 Kernel and components have their own SemVer versions (`0.x` until the first Stable).
 
+## Release pipeline
+
+No release is built only in one place: CI builds it, the owner builds it again, and the
+two must agree before the owner's offline key signs it.
+
+1. **CI builds** the release from its tag: the ISO, the artwork that goes with it (boot
+   splash and the release's images, `docs/branding.md`) and `SHA256SUMS`, and puts them
+   into a **draft** release. A draft is not public.
+2. **The owner rebuilds it locally** from the same commit. The build is reproducible
+   (`docs/security.md`, "Supply chain"), so every hash must equal the one in `SHA256SUMS`;
+   any difference stops the release until it is explained and fixed.
+3. **The owner signs `SHA256SUMS`** with the offline release key (Ed25519, minisign style)
+   and adds the signature to the draft.
+4. **Publish**, by hand.
+
+Rules:
+- A reproducible build is required for Stable and Beta: a release whose local rebuild does
+  not match is not published.
+- CI never publishes Stable or Beta by itself; it only makes the draft.
+- Nightly is the exception: CI builds it, signs `SHA256SUMS` with the Nightly key (a weaker
+  key kept in CI's secrets) and publishes it as a pre-release. A compromised CI can forge a
+  Nightly build, never a Stable or Beta one.
+
 ## Codenames
 
 One codename per quarter: first iron minerals (Hematyt, Magnetyt, Limonit, Goethyt, Syderyt…),

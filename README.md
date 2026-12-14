@@ -121,7 +121,7 @@ journal/    development journal, one file per day
 - [VFS](docs/vfs.md) and [storage](docs/storage.md): files, page cache, disks
 - [Memory](docs/memory.md): running out of memory, the OOM killer and `ochra-oomd` (plan)
 - [Security](docs/security.md): Ochra Guard, USB protection, keys, supply chain
-- [Releases](docs/releases.md): channels, versions, codenames
+- [Releases](docs/releases.md): channels, versions, codenames, how a release is built and signed
 - [Branding](docs/branding.md): colours and the three cat mascots
 - [Design decisions](docs/decisions.md)
 - [Changelog](CHANGELOG.md)
