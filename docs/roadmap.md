@@ -248,6 +248,18 @@ a journal entry. A track may start earlier when a stage needs part of it.
     uses after boot (heap, page tables, caches) and fails over the budget, as the
     lightness budget in `docs/architecture.md` asks (kernel and init under 64 MB).
   - **Hibernation**, later: memory written to swap and restored at the next boot.
+  - **Boot time.** Targets: the kernel reaches init in under 1 second on an NVMe disk; the
+    login screen appears in under 3 seconds after the bootloader. Measured from the
+    start, not added at the end:
+    - the kernel records a TSC timestamp at each step of the boot (firmware hand-off,
+      memory, CPUs, disks, the root filesystem, init) and makes them readable from
+      userspace;
+    - `ochra-analyze`, a tool in the style of `systemd-analyze`, shows where the time went,
+      in the kernel and in the services after it;
+    - CI checks a boot time budget in QEMU, as it checks the memory budget. CI's QEMU runs
+      without KVM, and its timing varies (the boot tests check order, never timing), so
+      that budget is generous and catches large regressions; the targets themselves are
+      measured on real hardware.
 - **Security:** Ochra Guard, signing and supply chain (`docs/security.md`), and the
   response to vulnerability reports (`SECURITY.md`).
 
