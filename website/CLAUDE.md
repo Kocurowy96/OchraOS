@@ -33,4 +33,9 @@ cd website && .tools/zola check --skip-external-links
 7. **Both themes** follow `prefers-color-scheme`; colours are CSS variables in `style.css`.
 8. **Devlog posts** are shown to the owner for approval before they are committed.
 9. The mascots' source is `art/mascots/` (linked into `static/mascots`); do not copy them.
-10. Pages deploys only from `main` (`.github/workflows/pages.yml`); the owner does the merge.
+10. **Link previews:** `base.html` writes the Open Graph and Twitter card tags. The default image
+    is `static/og.png` (1280×640, exported from Affinity by the owner, CC-BY-SA-4.0; a binary
+    that is artwork, not a build product, so it is committed). A page or section can use its
+    own with `extra.og_image` in its front matter (a path from the site root, or a full URL).
+    Keep the PNG under about 300 kB and do not change its size.
+11. Pages deploys only from `main` (`.github/workflows/pages.yml`); the owner does the merge.
