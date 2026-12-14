@@ -21,7 +21,11 @@ const DISK_BLOCKS: u64 = 131_072;
 const PATTERN_START: u64 = 2048;
 const PATTERN_BLOCKS: u64 = 32_768;
 const LINUX_FILESYSTEM: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
-const DISK_GUID: &str = "4F434852-4100-4000-8000-000000000000";
+/// The GUIDs of test disk `disk` (its index in [`TEST_DISKS`]): the disk's own (`number`
+/// 0) and its partitions' (`xtask/src/disk.rs`, `layout`).
+fn test_guid(disk: usize, number: u32) -> String {
+    format!("4F434852-4100-4000-8000-0000000000{disk}{number}")
+}
 const PARTITIONS: [(&str, u64, u64); 3] = [
     ("ochra-pattern", 2048, 34_815),
     ("ochra-scratch", 34_816, 51_199),
@@ -63,8 +67,8 @@ const BIG_MARKERS: [u64; 4] = [
     BIG_BLOCKS - 1,
 ];
 
-/// The test disks: name, whether it may be written, whether its primary GPT header is
-/// damaged. nvme1 claims to be Intel's and sdc has a model other than QEMU's: real disks
+/// The test disks 0 to 3: name, whether it may be written, whether its primary GPT
+/// header is damaged. nvme1 claims to be Intel's and sdc has a model other than QEMU's: real disks
 /// as far as the kernel knows, so never written.
 const TEST_DISKS: [(&str, bool, bool); 4] = [
     ("nvme0n1", true, false),
@@ -292,7 +296,7 @@ pub fn check_disks() {
         "self-test disks: sda is not FAT32"
     );
 
-    for (disk_name, writable, from_backup) in TEST_DISKS {
+    for (index, (disk_name, writable, from_backup)) in TEST_DISKS.into_iter().enumerate() {
         let disk = device(disk_name);
         assert_eq!((disk.blocks(), disk.block_size()), (DISK_BLOCKS, 512));
         assert_eq!(
@@ -302,22 +306,19 @@ pub fn check_disks() {
         );
         let table = gpt::read(&*disk).expect("self-test disks: no GPT");
         assert_eq!(table.primary_problem.is_some(), from_backup, "{disk_name}");
-        assert_eq!(guid(&table.disk_guid), DISK_GUID);
+        assert_eq!(guid(&table.disk_guid), test_guid(index, 0));
         assert_eq!(table.partitions.len(), 3);
-        for (index, (entry, (label, first, last))) in
+        for (position, (entry, (label, first, last))) in
             table.partitions.iter().zip(PARTITIONS).enumerate()
         {
-            let number = index as u32 + 1;
+            let number = position as u32 + 1;
             assert_eq!(entry.number, number);
             assert_eq!(
                 (entry.name.as_str(), entry.first_lba, entry.last_lba),
                 (label, first, last)
             );
             assert_eq!(guid(&entry.type_guid), LINUX_FILESYSTEM);
-            assert_eq!(
-                guid(&entry.unique_guid),
-                format!("4F434852-4100-4000-8000-00000000000{number}")
-            );
+            assert_eq!(guid(&entry.unique_guid), test_guid(index, number));
             let partition = device(&partition_name(disk_name, number));
             assert_eq!(partition.blocks(), last - first + 1);
         }

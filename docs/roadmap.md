@@ -140,6 +140,11 @@ Checklist:
   - [ ] P4c: `root=` on NVMe and SATA, init from the ext4 root, stage 3 "Done when" test;
         a GIF of the boot for the README, recorded from the serial console with asciinema
         and turned into a GIF with agg
+    - [x] P4c1: `root=` in Linux's forms (`/dev/…`, `PARTUUID=`, `PARTLABEL=`, numbers),
+          the root disk mounted in place of the initramfs, init as Linux chooses it,
+          Linux's messages and a panic for a bad `root=`; boot tests from NVMe (written,
+          then checked by `e2fsck -fn`) and from SATA (read-only)
+    - [ ] P4c2: the GIF of the boot for the README
 - [ ] P5: EROFS (read-only)
 
 ## Stage 4 — Full userspace

@@ -42,7 +42,9 @@ Security is priority number one.
   has a feature OchraOS only reads (`EROFS`), or one Linux would not write either: an
   unknown read-only compatible feature, or a journal that needs recovery (`EINVAL`). One
   marked read-only (the `read-only` feature) is mounted read-only. A filesystem mounted
-  for writing is marked "not clean" until it is unmounted cleanly.
+  for writing is marked "not clean" until it is unmounted cleanly. The same holds for the
+  root disk: `root=… rw` on a disk that is not QEMU's mounts it read-only, as Linux does
+  after `EACCES`.
 - **DMA without an IOMMU (known limitation):** devices (NVMe, AHCI, later network and GPU)
   can read and write any physical memory, since VT-d / AMD-Vi is not used yet. A malicious
   or broken device, or a Thunderbolt/PCIe device plugged in, is not contained. Planned:

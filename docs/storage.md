@@ -209,7 +209,11 @@ The exact errors are checked against Linux's source when each call is implemente
 kernel's code, so a misreading of GPT in the kernel cannot be hidden by the same misreading
 in the image builder:
 
-- `sfdisk` (util-linux) writes the GPT, from a script with fixed disk and partition GUIDs;
+- `sfdisk` (util-linux) writes the GPT, from a script with fixed disk and partition GUIDs.
+  Each of the four copies of the test disk (`nvme0n1`, `nvme1n1`, `sdb`, `sdc`) has GUIDs
+  of its own, which end in the disk's number and the partition's
+  (`4F434852-4100-4000-8000-000000000023` is partition 3 of disk 2, `sdb`), so
+  `root=PARTUUID=` names exactly one partition;
 - `mkfs.ext4 -d` (e2fsprogs) makes the ext4 partition from a directory, with every feature
   given by `-O` (none taken from the host's `mke2fs.conf`), a fixed UUID and hash seed, and
   `E2FSPROGS_FAKE_TIME` for the timestamps, so the image does not depend on the host;

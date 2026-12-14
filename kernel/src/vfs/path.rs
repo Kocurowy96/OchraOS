@@ -207,6 +207,56 @@ pub(super) fn set_root(inode: InodeRef, kind: &'static str) {
     });
 }
 
+/// Makes `new` the root of the tree in place of the tmpfs the initramfs was unpacked into,
+/// and attaches the kernel's own mounts (`/dev`, `/dev/pts`, `/tmp`, `/proc`, `/sys`) again
+/// on the same paths in it. Linux mounts the root disk on `/root`, moves it onto `/` and
+/// changes the root into it (`prepare_namespace`); with no process started yet, replacing
+/// `/` is the same. Returns the mounts that found no directory to go on, with the error.
+pub fn replace_root(new: NewMount) -> Vec<(String, Errno)> {
+    // Their names first, while the old root is still `/`.
+    let old: Vec<(String, Arc<Mount>)> = core::mem::take(&mut *MOUNTS.lock())
+        .into_iter()
+        .filter_map(|mount| {
+            let at = Path {
+                dentry: mount.root.clone(),
+                mount: mount.clone(),
+            };
+            Some((at.absolute_name().ok()?, mount))
+        })
+        .collect();
+    let root_mount = Arc::new(Mount {
+        root: Dentry::new("/", None, new.root),
+        kind: new.kind,
+        source: new.source,
+        read_only: new.read_only,
+        superblock: new.superblock,
+        mountpoint: None,
+        expiring: AtomicBool::new(false),
+    });
+    *ROOT.lock() = Some(Path {
+        dentry: root_mount.root.clone(),
+        mount: root_mount,
+    });
+    let credentials = Credentials::root();
+    let mut failed = Vec::new();
+    for (name, old) in old {
+        let again = NewMount {
+            root: old.root.inode.clone(),
+            kind: old.kind,
+            source: old.source.clone(),
+            read_only: old.read_only,
+            superblock: old.superblock.clone(),
+        };
+        let attached = root()
+            .walk(&name, Walk::Follow, &credentials)
+            .and_then(|at| mount(&at, again));
+        if let Err(error) = attached {
+            failed.push((name, error));
+        }
+    }
+    failed
+}
+
 /// `/`.
 pub fn root() -> Path {
     ROOT.lock().clone().expect("the root is mounted at boot")

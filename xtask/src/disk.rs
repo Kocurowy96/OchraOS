@@ -9,6 +9,10 @@
 //!
 //! Partition 3 holds the ext4 filesystem from `ext4.rs`.
 //!
+//! The four copies of the test disk (on `nvme0`, `nvme1`, SATA ports 1 and 2) hold the same
+//! bytes but for their GUIDs: each has GUIDs of its own ([`layout`]), so `root=PARTUUID=`
+//! names exactly one partition, as on a real machine.
+//!
 //! The kernel's self-tests (`kernel/src/selftest.rs`) know this layout and [`pattern`]; the
 //! two must change together.
 
@@ -29,22 +33,32 @@ const SECTORS: u64 = 64 * 1024 * 1024 / SECTOR;
 pub const PATTERN_START: u64 = 2048;
 pub const PATTERN_SECTORS: u64 = 32768;
 
-/// The partition table, as an `sfdisk` script. Partition 2 ("ochra-scratch") is for the
-/// kernel's write tests (P3b), partition 3 ("ochra-root") for ext4 (P3c).
-const LAYOUT: &str = "\
-label: gpt
-label-id: 4F434852-4100-4000-8000-000000000000
-unit: sectors
-sector-size: 512
-first-lba: 2048
-last-lba: 131038
-start=2048, size=32768, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, uuid=4F434852-4100-4000-8000-000000000001, name=\"ochra-pattern\"
-start=34816, size=16384, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, uuid=4F434852-4100-4000-8000-000000000002, name=\"ochra-scratch\"
-start=51200, size=77824, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, uuid=4F434852-4100-4000-8000-000000000003, name=\"ochra-root\"
-";
+/// The partition table of test disk `disk` (0 to 3), as an `sfdisk` script. Partition 2
+/// ("ochra-scratch") is for the kernel's write tests (P3b), partition 3 ("ochra-root") for
+/// ext4 (P3c). The disk's GUID ends in `{disk}0`, its partitions' in `{disk}{number}`; the
+/// kernel's self-test (`kernel/src/selftest/storage.rs`) expects the same.
+fn layout(disk: u32) -> String {
+    let guid = |number: u32| format!("4F434852-4100-4000-8000-0000000000{disk}{number}");
+    let partition = |start: u64, size: u64, number: u32, name: &str| {
+        format!(
+            "start={start}, size={size}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, \
+             uuid={}, name=\"{name}\"\n",
+            guid(number)
+        )
+    };
+    format!(
+        "label: gpt\nlabel-id: {}\nunit: sectors\nsector-size: 512\nfirst-lba: 2048\n\
+         last-lba: 131038\n{}{}{}",
+        guid(0),
+        partition(PATTERN_START, PATTERN_SECTORS, 1, "ochra-pattern"),
+        partition(SCRATCH_START, SCRATCH_SECTORS, 2, "ochra-scratch"),
+        partition(ROOT_START, ROOT_SECTORS, 3, "ochra-root"),
+    )
+}
 
 /// Partition 2, "ochra-scratch": the kernel's write test writes [`written`] here.
 const SCRATCH_START: u64 = 34816;
+const SCRATCH_SECTORS: u64 = 16384;
 
 /// Partition 3, "ochra-root": the ext4 filesystem.
 const ROOT_START: u64 = 51200;
@@ -71,18 +85,17 @@ const BIG_MARKERS: [u64; 4] = [
 
 /// The test disks.
 pub struct Disks {
-    /// The disk as `sfdisk` wrote it, never given to QEMU.
-    template: PathBuf,
-    /// A fresh, writable copy of the template for each boot ([`Disks::refresh`]), on NVMe.
-    pub boot: PathBuf,
-    /// The same on SATA, as a disk QEMU's model name says is virtual: writable.
-    pub sata: PathBuf,
-    /// The same on SATA, as a disk with another model name: the kernel must treat it as a
-    /// real disk and never write to it (`docs/security.md`). QEMU's SATA disks cannot be
-    /// read-only, so [`Disks::check_writes`] checks it after the boot.
-    pub sata_foreign: PathBuf,
-    /// The disk with a damaged primary GPT header, so the kernel must use the backup.
-    /// Always read-only (see `qemu.rs`).
+    /// The test disk on NVMe (disk 0), a fresh copy of its template for each boot
+    /// ([`Disks::refresh`]): writable, and the root disk of the boots from ext4.
+    pub boot: DiskCopy,
+    /// The same on SATA (disk 2), as a disk QEMU's model name says is virtual: writable.
+    pub sata: DiskCopy,
+    /// The same on SATA (disk 3), as a disk with another model name: the kernel must treat
+    /// it as a real disk and never write to it (`docs/security.md`). QEMU's SATA disks
+    /// cannot be read-only, so [`Disks::check_writes`] checks it after the boot.
+    pub sata_foreign: DiskCopy,
+    /// The test disk (disk 1) with a damaged primary GPT header, so the kernel must use the
+    /// backup. Always read-only (see `qemu.rs`).
     pub damaged: PathBuf,
     /// The large disk ([`BIG_SECTORS`]), twice: as an NVMe namespace (read-only) and on
     /// SATA, with a model other than QEMU's (so the kernel must not write it either; QEMU
@@ -97,7 +110,7 @@ pub struct Disks {
     pub marked: DiskCopy,
 }
 
-/// A disk image the kernel may write, and the template every boot starts from.
+/// A disk image QEMU gets, and the template every boot starts from.
 pub struct DiskCopy {
     template: PathBuf,
     pub disk: PathBuf,
@@ -123,10 +136,14 @@ impl Disks {
     /// Replaces the boot disk with a fresh copy of the template, so boots do not depend on
     /// each other.
     pub fn refresh(&self) -> Result<()> {
-        for disk in [&self.boot, &self.sata, &self.sata_foreign] {
-            std::fs::copy(&self.template, disk)?;
-        }
-        for copy in [&self.write_ext4, &self.write_ext2, &self.marked] {
+        for copy in [
+            &self.boot,
+            &self.sata,
+            &self.sata_foreign,
+            &self.write_ext4,
+            &self.write_ext2,
+            &self.marked,
+        ] {
             copy.refresh()?;
         }
         Ok(())
@@ -160,10 +177,27 @@ impl Disks {
     /// template in exactly the blocks the kernel wrote, and that those hold [`written`]: an
     /// independent check of what reached the disks, from the host. The foreign SATA disk
     /// must not have changed at all.
-    pub fn check_writes(&self) -> std::result::Result<(), String> {
-        compare(&self.boot, &self.template, true)?;
-        compare(&self.sata, &self.template, true)?;
-        compare(&self.sata_foreign, &self.template, false)?;
+    ///
+    /// After a boot from partition 3 of the NVMe disk mounted for writing (`root_written`),
+    /// that partition is checked on its own instead ([`check_root`]).
+    pub fn check_writes(&self, root_written: bool) -> std::result::Result<(), String> {
+        let root = (ROOT_START * SECTOR, (ROOT_START + ROOT_SECTORS) * SECTOR);
+        compare(
+            &self.boot.disk,
+            &self.boot.template,
+            true,
+            root_written.then_some(root),
+        )?;
+        if root_written {
+            check_root(&self.boot.disk)?;
+        }
+        compare(&self.sata.disk, &self.sata.template, true, None)?;
+        compare(
+            &self.sata_foreign.disk,
+            &self.sata_foreign.template,
+            false,
+            None,
+        )?;
         check_big(&self.big_sata)
     }
 
@@ -171,7 +205,7 @@ impl Disks {
     /// `sha256sum` (coreutils): what the kernel must give when the partition is read whole
     /// through `/dev` (`userspace/init.sh`).
     pub fn pattern_sha256(&self) -> Result<String> {
-        let image = std::fs::read(&self.template)?;
+        let image = std::fs::read(&self.boot.template)?;
         let start = (PATTERN_START * SECTOR) as usize;
         let partition = &image[start..start + (PATTERN_SECTORS * SECTOR) as usize];
         let mut sha256sum = Command::new("sha256sum")
@@ -233,10 +267,43 @@ fn check_big(path: &Path) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// What `/init` writes to the root disk when it boots from it mounted for writing
+/// (`userspace/init.sh`).
+pub const ROOT_MARKER: &str = "written by init from the root disk\n";
+
+/// Partition 3 of the disk image `disk` after a boot from it, mounted for writing:
+/// `e2fsck -fn` finds no problem, and `/written-at-boot` holds [`ROOT_MARKER`]. The
+/// partition is copied out to `build/` first, a megabyte at a time.
+fn check_root(disk: &Path) -> std::result::Result<(), String> {
+    let copy = disk.with_file_name("root-after-boot.img");
+    let extract = || -> std::io::Result<()> {
+        let mut from = File::open(disk)?;
+        from.seek(SeekFrom::Start(ROOT_START * SECTOR))?;
+        let mut to = File::create(&copy)?;
+        std::io::copy(&mut from.take(ROOT_SECTORS * SECTOR), &mut to)?;
+        Ok(())
+    };
+    extract().map_err(|error| format!("copying partition 3 out: {error}"))?;
+    ext4::check(&copy).map_err(|error| format!("the root partition: {error}"))?;
+    let marker = written::debugfs_read(&copy, "cat /written-at-boot")?;
+    if marker != ROOT_MARKER {
+        return Err(format!(
+            "/written-at-boot on the root partition holds {marker:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// Compares the disk image `path` with the template, with the kernel's writes put in if
-/// `with_writes` ([`WRITES`] of [`written`]), naming the first byte that differs. A
-/// megabyte at a time, never the whole image (CLAUDE.md).
-fn compare(path: &Path, template: &Path, with_writes: bool) -> std::result::Result<(), String> {
+/// `with_writes` ([`WRITES`] of [`written`]) and the bytes in `skip` (a range) left out,
+/// naming the first byte that differs. A megabyte at a time, never the whole image
+/// (CLAUDE.md).
+fn compare(
+    path: &Path,
+    template: &Path,
+    with_writes: bool,
+    skip: Option<(u64, u64)>,
+) -> std::result::Result<(), String> {
     const CHUNK: usize = 1 << 20;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let open = |path: &Path| File::open(path).map_err(|error| format!("{name}: {error}"));
@@ -263,7 +330,10 @@ fn compare(path: &Path, template: &Path, with_writes: bool) -> std::result::Resu
         if with_writes {
             put_writes(start, &mut expected[..count]);
         }
-        if let Some(at) = (0..count).find(|&at| actual[at] != expected[at]) {
+        let skipped = |at: usize| {
+            skip.is_some_and(|(first, end)| (first..end).contains(&(start + at as u64)))
+        };
+        if let Some(at) = (0..count).find(|&at| actual[at] != expected[at] && !skipped(at)) {
             let offset = start + at as u64;
             return Err(format!(
                 "byte {offset} (block {}) of {name} is {:#04x}, expected {:#04x}",
@@ -308,11 +378,20 @@ pub fn written(offset: u64) -> u64 {
 pub fn build(dir: &Path, tree: &Tree) -> Result<Disks> {
     let root = ext4::build(tree, dir)?;
     step("creating the test disks");
-    let template = dir.join("disk.img");
-    create(&template, &root)?;
+    let copy = |disk: u32, name: &str| -> Result<DiskCopy> {
+        let copy = DiskCopy {
+            template: dir.join(format!("template-{name}.img")),
+            disk: dir.join(format!("disk-{name}.img")),
+        };
+        create(&copy.template, disk, &root)?;
+        Ok(copy)
+    };
+    let boot = copy(0, "boot")?;
+    let sata = copy(2, "sata")?;
+    let sata_foreign = copy(3, "sata-foreign")?;
 
     let damaged = dir.join("disk-damaged-gpt.img");
-    std::fs::copy(&template, &damaged)?;
+    create(&damaged, 1, &root)?;
     // Flip one byte of the disk GUID in the primary header (LBA 1, offset 56): its CRC32 no
     // longer matches. The backup header at the last LBA is untouched.
     let mut file = OpenOptions::new().read(true).write(true).open(&damaged)?;
@@ -333,10 +412,9 @@ pub fn build(dir: &Path, tree: &Tree) -> Result<Disks> {
     let marked = DiskCopy::new(written::build(&written::MARKED, dir)?);
 
     let disks = Disks {
-        template,
-        boot: dir.join("disk-boot.img"),
-        sata: dir.join("disk-sata.img"),
-        sata_foreign: dir.join("disk-sata-foreign.img"),
+        boot,
+        sata,
+        sata_foreign,
         damaged,
         big_nvme,
         big_sata,
@@ -348,7 +426,9 @@ pub fn build(dir: &Path, tree: &Tree) -> Result<Disks> {
     Ok(disks)
 }
 
-fn create(path: &Path, root: &Path) -> Result<()> {
+/// Makes test disk `disk` ([`layout`]) in `path`, with the ext4 filesystem `root` in
+/// partition 3.
+fn create(path: &Path, disk: u32, root: &Path) -> Result<()> {
     let file = File::create(path)?;
     file.set_len(SECTORS * SECTOR)?;
     drop(file);
@@ -365,7 +445,7 @@ fn create(path: &Path, root: &Path) -> Result<()> {
         .stdin
         .take()
         .expect("stdin is piped")
-        .write_all(LAYOUT.as_bytes())?;
+        .write_all(layout(disk).as_bytes())?;
     let status = sfdisk.wait()?;
     if !status.success() {
         return Err(format!("sfdisk failed ({status})").into());
@@ -402,7 +482,8 @@ mod tests {
     /// The pattern is written where the partition table says partition 1 is.
     #[test]
     fn pattern_partition_matches_the_layout() {
-        let line = LAYOUT
+        let layout = layout(0);
+        let line = layout
             .lines()
             .find(|line| line.contains("name=\"ochra-pattern\""))
             .expect("partition 1 is in the layout");
@@ -412,12 +493,33 @@ mod tests {
     /// The ext4 filesystem fills partition 3 exactly.
     #[test]
     fn root_partition_matches_the_layout() {
-        let line = LAYOUT
+        let layout = layout(0);
+        let line = layout
             .lines()
             .find(|line| line.contains("name=\"ochra-root\""))
             .expect("partition 3 is in the layout");
         assert!(line.starts_with(&format!("start={ROOT_START}, size={ROOT_SECTORS},")));
         assert_eq!(ROOT_SECTORS * SECTOR, ext4::BYTES);
+    }
+
+    /// Every disk has GUIDs of its own, and each layout names each GUID once.
+    #[test]
+    fn guids_differ_between_disks() {
+        let guids: Vec<String> = (0..4)
+            .flat_map(|disk| {
+                layout(disk)
+                    .replace("label-id: ", "uuid=")
+                    .split([' ', '\n', ','])
+                    .filter_map(|word| word.strip_prefix("uuid="))
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut unique = guids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(guids.len(), 16);
+        assert_eq!(unique.len(), 16);
     }
 
     /// The markers are on the large disk, and between them every byte of a block number up

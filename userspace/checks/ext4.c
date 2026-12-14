@@ -137,10 +137,16 @@ static void free_names(char **all, int count) {
 }
 
 // Whether `name` is skipped at the top: only on the disk (lost+found, htree), or mounted
-// over in the running system (dev, tmp), so not the initramfs's directory any more.
+// over in the running system (dev, tmp, proc, sys), so not the initramfs's directory any
+// more.
 static int skipped_at_top(const char *name) {
-    return strcmp(name, "lost+found") == 0 || strcmp(name, "htree") == 0 ||
-           strcmp(name, "dev") == 0 || strcmp(name, "tmp") == 0;
+    static const char *const skipped[] = {"lost+found", "htree", "dev", "tmp", "proc", "sys"};
+    for (size_t index = 0; index < sizeof skipped / sizeof *skipped; index++) {
+        if (strcmp(name, skipped[index]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // Compares `relative` under the mount with the same path in /, and below it; returns how

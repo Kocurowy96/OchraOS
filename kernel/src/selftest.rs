@@ -29,6 +29,8 @@ mod ext4;
 #[cfg(feature = "selftest")]
 mod locks;
 #[cfg(feature = "selftest")]
+mod root;
+#[cfg(feature = "selftest")]
 mod storage;
 
 /// Runs the self-test `name`. Without the `selftest` feature it only logs a warning.
@@ -208,6 +210,7 @@ pub fn run_checks() {
     storage::check_pci();
     storage::check_block_layer();
     storage::check_disks();
+    root::check_root();
     ext4::check_ext4();
 }
 

@@ -72,7 +72,7 @@ pub fn command(image: &Path, disks: &Disks) -> Result<Command> {
     // write, before the kernel ever sees it; its failed attempt shows up as "aio failed" on
     // QEMU's error output.
     let drives = [
-        (0, &disks.boot, "", ""),
+        (0, &disks.boot.disk, "", ""),
         (1, &disks.damaged, ",readonly=on", ",mdts=2,use-intel-id=on"),
     ];
     for (index, disk, drive_options, device_options) in drives {
@@ -120,8 +120,13 @@ pub fn command(image: &Path, disks: &Disks) -> Result<Command> {
     // did not.
     let sata = [
         (0, image, "QEMU HARDDISK", "OCHRA-BOOT"),
-        (1, &disks.sata, "QEMU HARDDISK", "OCHRA-SATA-1"),
-        (2, &disks.sata_foreign, "OCHRA FOREIGN DISK", "OCHRA-SATA-2"),
+        (1, &disks.sata.disk, "QEMU HARDDISK", "OCHRA-SATA-1"),
+        (
+            2,
+            &disks.sata_foreign.disk,
+            "OCHRA FOREIGN DISK",
+            "OCHRA-SATA-2",
+        ),
         (3, &disks.big_sata, "OCHRA BIG DISK", "OCHRA-SATA-3"),
         (4, &disks.write_ext2.disk, "QEMU HARDDISK", "OCHRA-SATA-4"),
     ];

@@ -13,7 +13,9 @@
 //!
 //! ```text
 //! /init           userspace/init.sh (the first program the kernel starts: a shell script)
+//! /sbin/init      a symbolic link to it, for the boot from the root disk
 //! /dev, /tmp      empty: mount points for the tmpfs instances the kernel mounts there
+//! /proc, /sys     empty: mount points for procfs and sysfs
 //! /bin/busybox    BusyBox (see `busybox`), with a symbolic link per applet: /bin/sh, /bin/cat…
 //! /bin/<name>     userspace/<name>.c
 //! /tests/<name>   userspace/tests/<name>.c (syscall tests, compared with the host Linux)
@@ -80,9 +82,16 @@ pub fn build() -> Result<Built> {
 
     let mut tree = Tree::default();
     tree.directory("bin");
-    // Mount points: the kernel mounts a tmpfs on each (and makes the device nodes in /dev).
+    // Mount points: the kernel mounts a tmpfs on /dev (with the device nodes) and /tmp, and
+    // procfs and sysfs on /proc and /sys. A root disk made from this tree must have them,
+    // as the kernel cannot make them on a root mounted read-only.
     tree.directory("dev");
     tree.directory("tmp");
+    tree.directory("proc");
+    tree.directory("sys");
+    // Where Linux looks for init first on a root disk (`/sbin/init`).
+    tree.directory("sbin");
+    tree.symlink("sbin/init", "../init");
     tree.directory("tests");
     tree.directory("checks");
     tree.file(

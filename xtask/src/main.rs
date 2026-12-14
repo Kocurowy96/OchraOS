@@ -112,7 +112,7 @@ fn build(profile: Profile) -> Result<(PathBuf, userspace::Built)> {
     let bootloader = limine::build(&build_dir()?)?;
     let userspace = userspace::build()?;
     let image = build_dir()?.join("ochraos.img");
-    image::create(&image, &kernel, &bootloader, &userspace.initramfs, "")?;
+    image::create(&image, &kernel, &bootloader, Some(&userspace.initramfs), "")?;
     Ok((image, userspace))
 }
 

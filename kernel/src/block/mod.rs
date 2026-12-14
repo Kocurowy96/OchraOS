@@ -136,6 +136,21 @@ pub struct Node {
     pub start: u64,
     pub major: u32,
     pub minor: u32,
+    /// For a partition, what its GPT entry says (`None` for a whole disk).
+    pub partition: Option<PartitionInfo>,
+}
+
+/// What a partition's GPT entry says, for `root=` (Linux's `bd_meta_info`).
+pub struct PartitionInfo {
+    /// Its disk's name in `/dev`.
+    pub disk: String,
+    /// Linux's partition number (the entry's index plus 1).
+    pub number: u32,
+    /// The entry's unique partition GUID as Linux writes it ([`gpt::guid_text`]):
+    /// `root=PARTUUID=`.
+    pub uuid: String,
+    /// The partition's name in the entry: `root=PARTLABEL=`.
+    pub label: String,
 }
 
 /// Linux's major number for block devices numbered as they are found (NVMe disks and
@@ -243,6 +258,7 @@ fn add_node(
     cache: Arc<Cache>,
     start: u64,
     fixed: Option<(u32, u32)>,
+    partition: Option<PartitionInfo>,
 ) {
     let mut nodes = NODES.lock();
     let (major, minor) = fixed.unwrap_or_else(|| {
@@ -258,13 +274,14 @@ fn add_node(
         start,
         major,
         minor,
+        partition,
     }));
 }
 
 /// Adds a disk, reads its GPT, and adds its partitions.
 pub fn add_disk(disk: Arc<dyn BlockDevice>, numbering: Numbering) {
     let cache = Cache::new(disk.clone());
-    add_node(disk.clone(), cache.clone(), 0, numbering.fixed(0));
+    add_node(disk.clone(), cache.clone(), 0, numbering.fixed(0), None);
     let table = match gpt::read(&*disk) {
         Ok(table) => table,
         Err(problem) => {
@@ -294,11 +311,18 @@ pub fn add_disk(disk: Arc<dyn BlockDevice>, numbering: Numbering) {
             partition.size() / 1024
         ));
         let start = partition.start * u64::from(disk.block_size());
+        let info = PartitionInfo {
+            disk: String::from(disk.name()),
+            number: entry.number,
+            uuid: gpt::guid_text(&entry.unique_guid),
+            label: partition.label.clone(),
+        };
         add_node(
             Arc::new(partition),
             cache.clone(),
             start,
             numbering.fixed(entry.number),
+            Some(info),
         );
     }
     info!(

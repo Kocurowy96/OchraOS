@@ -9,7 +9,8 @@ of everything the driver writes.
 Status: plan accepted 2026-12-12 (decisions in `docs/decisions.md`); P4a (reading) done,
 see "As built in P4a"; P4b1 (writing in the crate) done, see "As built in P4b1"; P4b2 (the
 kernel side of writing, its tests in QEMU and the checks of the written images in CI) done,
-see "As built in P4b2". P4c (booting from ext4) is next.
+see "As built in P4b2". P4c1 (booting from ext4) done, see "As built in P4c1"; P4c2 (a
+GIF of the boot for the README) is next.
 
 ## Shape
 
@@ -423,6 +424,34 @@ Tests:
 - **`/checks/ext4`** mounts the disk marked read-only: as ext4 for writing it is read-only
   in `/proc/mounts` and every change is `EROFS`; as ext2 for writing it is `EINVAL`.
 
+## As built in P4c1
+
+The kernel boots from ext4 (`root=`, `docs/vfs.md` "As built in P4c"): the stage 3 "Done
+when" check, `cargo xtask test rootnvme`.
+
+- **The root partition** is partition 3 of the test disks, made from the same tree as the
+  initramfs, which now also has `/proc`, `/sys` and `/sbin/init` (a link to `/init`). Each
+  of the four copies of the test disk has GUIDs of its own (`docs/storage.md`), so a
+  PARTUUID names one partition.
+- **`/init`** sees `/dev/root` at `/` in `/proc/mounts` and checks the root instead of
+  running the initramfs checks: a program from the disk, the kernel's mounts on the new
+  root, and, mounted for writing, a file it writes and `sync`s. Then the shell, as always.
+- **Tests** (`cargo xtask test`, boots without an initramfs):
+  - `rootnvme`: `root=PARTUUID=… rootwait rw`, `/sbin/init` from the disk, a command typed
+    into the shell; after the boot xtask copies partition 3 out of the image, runs
+    `e2fsck -fn` on it and reads the file init wrote with `debugfs`. The rest of the disk
+    must be as after every boot.
+  - `rootsata`: `root=/dev/sdc3 rw init=/init` on the SATA disk that is not QEMU's: mounted
+    read-only after `EACCES`, nothing written (the image is compared byte for byte).
+  - `rootbad`, `rootuuid`, `rootnofs`, `initbad`: a PARTUUID that is not there, a
+    filesystem UUID, a partition without a filesystem, an `init=` that does not exist;
+    each ends in Linux's messages and a panic.
+  - The self-test `root` checks every form of `root=` on made-up devices and on the test
+    disks.
+- **Found on the way:** BusyBox had no `sync` applet, so `sync` in `/init` was "not found"
+  since P4b2 (the write checks unmount, so nothing was lost). It is in now, and the tests
+  fail on any `: not found` in the log.
+
 ## Not in P4
 
 - The journal (replaying it or writing through it). Until then OchraOS writes only to QEMU's
@@ -449,10 +478,11 @@ Tests:
   - the not-clean flag;
   - host operation sequences checked by `e2fsck`, kernel write tests, `e2fsck -fn` and
     `debugfs` in CI.
-- **P4c**:
+- **P4c** (two pitstops, decided 2026-12-14: P4c1 the boot from ext4, P4c2 the GIF):
   - `root=` (NVMe and SATA);
   - `/sbin/init` or `init=` from the ext4 root;
-  - final tests: the stage 3 "Done when" boot.
+  - final tests: the stage 3 "Done when" boot;
+  - a GIF of the boot for the README (asciinema and agg).
 
 ## Decided (2026-12-12)
 

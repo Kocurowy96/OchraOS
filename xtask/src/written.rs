@@ -490,7 +490,7 @@ fn compare_contents(
 
 /// Runs one read-only `debugfs` request; its error output must be empty but for the
 /// version line.
-fn debugfs_read(image: &Path, request: &str) -> std::result::Result<String, String> {
+pub fn debugfs_read(image: &Path, request: &str) -> std::result::Result<String, String> {
     tool(e2fsprogs("debugfs").args(["-R", request]).arg(image)).and_then(|output| {
         if output.is_empty() {
             Err(format!("debugfs {request}: no output"))

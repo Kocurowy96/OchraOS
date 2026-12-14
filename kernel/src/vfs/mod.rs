@@ -23,8 +23,8 @@ pub use file::{DeviceNode, VfsFile, touch_accessed, truncate};
 pub use inode::{DirectoryEntry, Inode, Metadata, NewNode, Timestamp};
 pub use page_cache::PageCache;
 pub use path::{
-    NewMount, PATH_MAX, Parent, Path, SuperBlock, Unmount, Walk, mount, mounts, rename, root,
-    unmount,
+    NewMount, PATH_MAX, Parent, Path, SuperBlock, Unmount, Walk, mount, mounts, rename,
+    replace_root, root, unmount,
 };
 pub use permission::{Access, Credentials, may_access, may_delete, may_own};
 
@@ -55,16 +55,19 @@ pub fn anonymous_device() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Mounts the root tmpfs, unpacks `initramfs` into it, then mounts `/dev` (with the device
-/// nodes) and `/tmp`. Call once at boot, before any process starts.
-pub fn init(initramfs: &'static [u8]) {
+/// Mounts the root tmpfs, unpacks `initramfs` (if one was loaded) into it, then mounts
+/// `/dev` (with the device nodes) and `/tmp`. Call once at boot, before any process starts.
+pub fn init(initramfs: Option<&'static [u8]>) {
     path::set_root(tmpfs::new(0o755), "tmpfs");
-    match crate::initramfs::unpack(initramfs, &root()) {
-        Ok(count) => log::info!(
+    match initramfs.map(|archive| (archive, crate::initramfs::unpack(archive, &root()))) {
+        Some((archive, Ok(count))) => log::info!(
             "vfs: root is a tmpfs, {count} initramfs entries ({} KiB) unpacked into it",
-            initramfs.len() / 1024
+            archive.len() / 1024
         ),
-        Err(error) => log::error!("vfs: unpacking the initramfs failed (errno {error})"),
+        Some((_, Err(error))) => {
+            log::error!("vfs: unpacking the initramfs failed (errno {error})")
+        }
+        None => log::info!("vfs: root is an empty tmpfs (no initramfs)"),
     }
     let credentials = Credentials::root();
     let mount_at = |path: &str, inode: InodeRef, kind: &'static str| {
@@ -93,6 +96,21 @@ pub fn init(initramfs: &'static [u8]) {
     // does (docs/decisions.md).
     mount_at("proc", crate::fs::procfs::root(), "proc");
     mount_at("sys", crate::fs::sysfs::root(), "sysfs");
+}
+
+/// Whether `path` is a file root could run (Linux's `init_eaccess`, which decides whether
+/// the initramfs's `/init` starts, or the root disk is mounted instead).
+pub fn is_executable(path: &str) -> bool {
+    let credentials = Credentials::root();
+    root()
+        .walk(path, Walk::Follow, &credentials)
+        .is_ok_and(|found| {
+            let metadata = found.metadata();
+            metadata.is_regular()
+                && found
+                    .may_access(&metadata, &credentials, Access::EXECUTE)
+                    .is_ok()
+        })
 }
 
 /// The `/dev` directory (mounted by [`init`]).

@@ -113,11 +113,8 @@ fn main(boot: &'static BootInfo) -> ! {
     );
     time::init_clocks();
     // The VFS stamps its files with the time, so it comes after the clocks.
-    if boot.initramfs().is_none() {
-        log::warn!("initramfs: none loaded");
-    }
     tty::init();
-    vfs::init(boot.initramfs().unwrap_or(&[]));
+    vfs::init(boot.initramfs());
     interrupts::enable();
     if acpi::init(boot) && ioapic::init() > 0 {
         tty::enable_serial_interrupt();
@@ -158,13 +155,49 @@ fn main(boot: &'static BootInfo) -> ! {
     sched::start(true);
 }
 
-/// Starts the first user program: `/init`, or the one named by `rdinit=` (as in Linux).
+/// Starts the first user program, as Linux's `kernel_init` chooses it:
+/// - the initramfs's `/init` (or the program `rdinit=` names) when it can run; then
+///   `root=` is left to it;
+/// - otherwise the kernel mounts the root disk (`fs::root`) in place of the initramfs;
+/// - then `init=`, which must start (a panic otherwise), or else the first of `/sbin/init`,
+///   `/etc/init`, `/bin/init` and `/bin/sh` that starts.
+///
 /// Like Linux, it gets `HOME=/` and `TERM=linux` as its environment.
 fn start_init(command_line: &str) {
-    let path = command_line
-        .split_whitespace()
-        .find_map(|argument| argument.strip_prefix("rdinit="))
-        .unwrap_or("/init");
+    let argument = |name: &str| {
+        command_line
+            .split_whitespace()
+            .find_map(|argument| argument.strip_prefix(name))
+    };
+    let ramdisk = argument("rdinit=").unwrap_or("/init");
+    if vfs::is_executable(ramdisk) {
+        match run_init(ramdisk) {
+            Ok(()) => return,
+            Err(errno) => log::error!("Failed to execute {ramdisk} (error -{errno})"),
+        }
+    } else {
+        fs::root::mount_root(&fs::root::options(command_line));
+    }
+    if let Some(init) = argument("init=") {
+        match run_init(init) {
+            Ok(()) => return,
+            Err(errno) => panic!("Requested init {init} failed (error -{errno})."),
+        }
+    }
+    for path in ["/sbin/init", "/etc/init", "/bin/init", "/bin/sh"] {
+        match run_init(path) {
+            Ok(()) => return,
+            Err(errno::ENOENT) => {}
+            Err(errno) => {
+                log::error!("Starting init: {path} exists but couldn't execute it (error -{errno})")
+            }
+        }
+    }
+    panic!("No working init found.  Try passing init= option to kernel. See docs/vfs.md.");
+}
+
+/// Starts `path` as process 1, with descriptors 0, 1 and 2 on the console.
+fn run_init(path: &str) -> Result<(), errno::Errno> {
     // Descriptors 0, 1 and 2 share one opening of the console, as after Linux opens
     // `/dev/console` for init.
     let console = file::OpenFile::new(tty::console_file(), 0);
@@ -177,13 +210,10 @@ fn start_init(command_line: &str) {
         let _ = files.insert_at(fd, descriptor);
     }
     let environment: [&[u8]; 2] = [b"HOME=/", b"TERM=linux"];
-    match process::spawn(path, &[path.as_bytes()], &environment, files) {
-        Ok(process) => {
-            process::set_init(&process);
-            info!("started {path} as process {}", process.id);
-        }
-        Err(errno) => log::error!("cannot start {path} (errno {errno})"),
-    }
+    let process = process::spawn(path, &[path.as_bytes()], &environment, files)?;
+    process::set_init(&process);
+    info!("started {path} as process {}", process.id);
+    Ok(())
 }
 
 /// Where the other CPUs (APs) arrive once their CPU state is set up. They start their timer

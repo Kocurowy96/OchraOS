@@ -19,6 +19,10 @@ Stage 3, files and disks (in progress).
 
 ### Added
 
+- OchraOS boots from an ext4 partition: without an initramfs, the kernel mounts the disk
+  given by `root=` (`root=PARTUUID=…`, `root=/dev/nvme0n1p3` and Linux's other forms; `ro`
+  or `rw`) and starts `/sbin/init` from it, or the program `init=` names. A wrong `root=`
+  shows Linux's error messages and the list of every partition with its PARTUUID.
 - Disks with ext2, ext3 or ext4 filesystems can be mounted with `mount` and read: files,
   directories (also very large ones with an index), symbolic links and programs on them.
   They can also be mounted for writing (only the QEMU emulator's disks, as with every

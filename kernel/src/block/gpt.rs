@@ -69,6 +69,25 @@ struct Header {
     entries_crc: u32,
 }
 
+/// A GUID as Linux writes it (`%pUl`): lowercase, the first three fields stored
+/// little-endian, the other two as bytes (`0fc63daf-8483-4772-8e79-3d69d8477de4`).
+pub fn guid_text(bytes: &[u8; 16]) -> String {
+    let [a0, a1, a2, a3, b0, b1, c0, c1, rest @ ..] = *bytes;
+    let mut text = alloc::format!(
+        "{:08x}-{:04x}-{:04x}-",
+        u32::from_le_bytes([a0, a1, a2, a3]),
+        u16::from_le_bytes([b0, b1]),
+        u16::from_le_bytes([c0, c1])
+    );
+    for (index, byte) in rest.iter().enumerate() {
+        if index == 2 {
+            text.push('-');
+        }
+        text.push_str(&alloc::format!("{byte:02x}"));
+    }
+    text
+}
+
 /// Reads the GPT of `disk`, or says why it has none.
 pub fn read(disk: &dyn BlockDevice) -> Result<Table, &'static str> {
     let mbr = read_blocks(disk, 0, 1)?;

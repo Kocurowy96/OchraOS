@@ -4,6 +4,7 @@
 
 pub mod ext4;
 pub mod procfs;
+pub mod root;
 pub mod synthetic;
 pub mod sysfs;
 pub mod tmpfs;

@@ -1,8 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# The first program the kernel starts (/init): a script for BusyBox's shell, which the kernel
-# runs through the `#!` line. It checks that the shell works (each check prints one line that
+# The first program the kernel starts (/init, also /sbin/init): a script for BusyBox's shell,
+# which the kernel runs through the `#!` line. It starts from the initramfs, or from the
+# root disk when the kernel mounted one (`root=`, docs/vfs.md). It checks that the shell works (each check prints one line that
 # `cargo xtask test` looks for), then starts an interactive shell on the console, again and
 # again: init must never exit (the kernel panics if it does, as Linux does).
 #
@@ -11,6 +12,55 @@
 # never gives /dev/console to a session by itself.
 
 echo "init: running as process $$"
+
+# Interactive shells on the console, one after another, forever.
+start_shells() {
+    while true; do
+        echo "init: starting a shell"
+        setsid -c /bin/sh
+        echo "init: the shell exited with status $?"
+    done
+}
+
+# The line of /proc/mounts for `/` (read by the shell itself: BusyBox here has no grep).
+root_mount() {
+    while read -r source target rest; do
+        if [ "$target" = / ]; then
+            echo "$source $target $rest"
+        fi
+    done < /proc/mounts
+}
+
+# Started from the root disk (the kernel mounted it as /dev/root): check that root, then
+# the shell. The checks below are for the boot from the initramfs.
+root=$(root_mount)
+case $root in
+/dev/root\ *)
+    echo "init: root $root"
+    /bin/hello
+    echo "init: /bin/hello from the root disk exited with status $?"
+    # The kernel's own mounts moved onto the new root.
+    targets=""
+    while read -r source target rest; do
+        targets="$targets$target "
+    done < /proc/mounts
+    echo "init: mounted on $targets"
+    case $root in
+    *" rw "*)
+        echo "written by init from the root disk" > /written-at-boot
+        sync
+        echo "init: wrote $(wc -c < /written-at-boot) bytes to the root disk"
+        ;;
+    *)
+        if ! touch /written-at-boot 2> /dev/null; then
+            echo "init: the root disk is read-only"
+        fi
+        ;;
+    esac
+    echo "init: checks done"
+    start_shells
+    ;;
+esac
 
 /bin/hello
 echo "init: /bin/hello exited with status $?"
@@ -86,8 +136,4 @@ if [ -e /dev/nvme0n1p1 ]; then
 fi
 
 echo "init: checks done"
-while true; do
-    echo "init: starting a shell"
-    setsid -c /bin/sh
-    echo "init: the shell exited with status $?"
-done
+start_shells

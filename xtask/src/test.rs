@@ -34,6 +34,9 @@ struct Case {
     command_line: &'static str,
     /// Extra QEMU arguments (a later `-cpu` replaces the default one).
     qemu_args: &'static [&'static str],
+    /// Whether the boot image has the initramfs; without it the kernel boots from the disk
+    /// `root=` names.
+    initramfs: bool,
     /// Lines that must appear in the log, in this order (each matched as a substring).
     expected: &'static [&'static str],
     /// Lines that must appear somewhere in the kernel log, in any order.
@@ -114,6 +117,7 @@ const BOOT: &[&str] = &[
     "self-test ahci error recovery: ok (sdb)",
     "self-test block cache: ok",
     "self-test disks: ok",
+    "self-test root: ok",
     "self-test ext4: ok (",
     "breakpoint (int3) at",
 ];
@@ -123,6 +127,7 @@ const CASES: &[Case] = &[
         name: "boot",
         command_line: "",
         qemu_args: &[],
+        initramfs: true,
         expected: &[
             "started /init as process 1",
             "init: running as process 1",
@@ -215,6 +220,7 @@ const CASES: &[Case] = &[
         name: "usertests",
         command_line: "test=usertests",
         qemu_args: &[],
+        initramfs: true,
         expected: &[
             "programs finished",
             "no frames or heap memory leaked",
@@ -227,6 +233,7 @@ const CASES: &[Case] = &[
         name: "initexit",
         command_line: "rdinit=/bin/hello",
         qemu_args: &[],
+        initramfs: true,
         expected: &[
             "started /bin/hello as process 1",
             "Hello from musl",
@@ -239,6 +246,7 @@ const CASES: &[Case] = &[
         name: "pagefault",
         command_line: "test=pagefault",
         qemu_args: &[],
+        initramfs: true,
         expected: &[
             "CPU EXCEPTION: Page fault (#PF, vector 14)",
             "stopped 3 other CPUs",
@@ -252,6 +260,7 @@ const CASES: &[Case] = &[
         name: "doublefault",
         command_line: "test=doublefault",
         qemu_args: &[],
+        initramfs: true,
         expected: &[
             "CPU EXCEPTION: Double fault (#DF, vector 8)",
             "stopped 3 other CPUs",
@@ -263,6 +272,7 @@ const CASES: &[Case] = &[
         name: "wx",
         command_line: "test=wx",
         qemu_args: &[],
+        initramfs: true,
         expected: &[
             "CPU EXCEPTION: Page fault (#PF, vector 14)",
             "write to a page without the needed permission, in kernel mode",
@@ -274,6 +284,7 @@ const CASES: &[Case] = &[
         name: "nx",
         command_line: "test=nx",
         qemu_args: &[],
+        initramfs: true,
         expected: &[
             "CPU EXCEPTION: Page fault (#PF, vector 14)",
             "instruction fetch from a page without the needed permission, in kernel mode",
@@ -285,6 +296,7 @@ const CASES: &[Case] = &[
         name: "guardpage",
         command_line: "test=guardpage",
         qemu_args: &[],
+        initramfs: true,
         expected: &[
             "CPU EXCEPTION: Page fault (#PF, vector 14)",
             "write to a non-present page, in kernel mode",
@@ -296,6 +308,7 @@ const CASES: &[Case] = &[
         name: "smep",
         command_line: "test=smep",
         qemu_args: &[],
+        initramfs: true,
         expected: &[
             "CPU EXCEPTION: Page fault (#PF, vector 14)",
             "instruction fetch from a page without the needed permission, in kernel mode",
@@ -308,6 +321,7 @@ const CASES: &[Case] = &[
         name: "smap",
         command_line: "test=smap",
         qemu_args: &[],
+        initramfs: true,
         expected: &[
             "CPU EXCEPTION: Page fault (#PF, vector 14)",
             "read from a page without the needed permission, in kernel mode",
@@ -321,6 +335,7 @@ const CASES: &[Case] = &[
         name: "userkernel",
         command_line: "test=userkernel",
         qemu_args: &[],
+        initramfs: true,
         expected: &["boot finished, idling"],
         anywhere: &["user task kernel killed: Page fault at 0xffff800000000000"],
     },
@@ -328,6 +343,7 @@ const CASES: &[Case] = &[
         name: "userhlt",
         command_line: "test=userhlt",
         qemu_args: &[],
+        initramfs: true,
         expected: &["boot finished, idling"],
         anywhere: &["user task hlt killed: General protection"],
     },
@@ -336,6 +352,7 @@ const CASES: &[Case] = &[
         name: "apdoublefault",
         command_line: "test=apdoublefault",
         qemu_args: &[],
+        initramfs: true,
         expected: &[
             "CPU EXCEPTION: Double fault (#DF, vector 8)",
             "on cpu 1",
@@ -349,6 +366,7 @@ const CASES: &[Case] = &[
         name: "taskstack",
         command_line: "test=taskstack",
         qemu_args: &[],
+        initramfs: true,
         expected: &[
             "CPU EXCEPTION: Double fault (#DF, vector 8)",
             "stopped 3 other CPUs",
@@ -361,6 +379,7 @@ const CASES: &[Case] = &[
         name: "onecpu",
         command_line: "",
         qemu_args: &["-smp", "1"],
+        initramfs: true,
         expected: &["boot finished, idling"],
         anywhere: &["smp: 1 CPUs, 0 started besides the boot CPU"],
     },
@@ -369,13 +388,132 @@ const CASES: &[Case] = &[
         name: "xapic",
         command_line: "",
         qemu_args: &["-cpu", "max,-x2apic"],
+        initramfs: true,
         expected: &["boot finished, idling"],
         anywhere: &["local APIC in xAPIC mode"],
     },
+    // Stage 3 "Done when": the system boots from ext4 on a virtual disk. No initramfs, so the
+    // kernel mounts the partition `root=` names (partition 3 of the NVMe test disk), for
+    // writing, and starts `/sbin/init` from it (`docs/vfs.md`); init writes a file there,
+    // which xtask finds in the image afterwards (`disk::check_root`).
+    Case {
+        name: ROOT_WRITTEN,
+        command_line: "root=PARTUUID=4f434852-4100-4000-8000-000000000003 rootwait rw",
+        qemu_args: &[],
+        initramfs: false,
+        expected: &[
+            "VFS: Mounted root (ext4 filesystem) on device 259:3.",
+            "started /sbin/init as process 1",
+            "init: running as process 1",
+            "init: root /dev/root / ext4 rw 0 0",
+            "Hello from musl",
+            "init: /bin/hello from the root disk exited with status 0",
+            // The log loses the space at the end of the line.
+            "init: mounted on / /dev /dev/pts /tmp /proc /sys",
+            "init: wrote 35 bytes to the root disk",
+            "init: checks done",
+            "init: starting a shell",
+            "written by init from the root disk",
+            "shell on the root disk 42",
+        ],
+        anywhere: &[
+            "vfs: root is an empty tmpfs (no initramfs)",
+            "boot finished, idling",
+        ],
+    },
+    // The root on a disk that may not be written (SATA, not QEMU's model), asked for
+    // writing: like Linux, the kernel mounts it read-only after `EACCES`. The name in /dev,
+    // and init named by `init=`.
+    Case {
+        name: "rootsata",
+        command_line: "root=/dev/sdc3 rw init=/init",
+        qemu_args: &[],
+        initramfs: false,
+        expected: &[
+            "VFS: Mounted root (ext4 filesystem) readonly on device 8:35.",
+            "started /init as process 1",
+            "init: root /dev/root / ext4 ro 0 0",
+            "init: the root disk is read-only",
+            "init: checks done",
+            "init: starting a shell",
+            "shell on the root disk 42",
+        ],
+        anywhere: &["boot finished, idling"],
+    },
+    // A `root=` that names no device: Linux's messages, every partition with its PARTUUID
+    // to choose from, and a panic.
+    Case {
+        name: "rootbad",
+        command_line: "root=PARTUUID=4f434852-4100-4000-8000-0000000000ff",
+        qemu_args: &[],
+        initramfs: false,
+        expected: &[
+            "VFS: Cannot open root device \"PARTUUID=4f434852-4100-4000-8000-0000000000ff\" \
+             or unknown-block(0,0): error -6",
+            "Please append a correct \"root=\" boot option; here are the available partitions:",
+            "103:00000      65536 nvme0n1  driver: nvme",
+            "  103:00003      38912 nvme0n1p3 4f434852-4100-4000-8000-000000000003",
+            "0810      65536 sdb  driver: sd",
+            "  0813      38912 sdb3 4f434852-4100-4000-8000-000000000023",
+            "  0823      38912 sdc3 4f434852-4100-4000-8000-000000000033",
+            "List of all bdev filesystems:",
+            " ext3",
+            " ext2",
+            " ext4",
+            "KERNEL PANIC",
+            "VFS: Unable to mount root fs on unknown-block(0,0)",
+        ],
+        anywhere: &[],
+    },
+    // `root=UUID=` is for an initramfs, as on Linux: the kernel says so.
+    Case {
+        name: "rootuuid",
+        command_line: "root=UUID=4f434852-0000-4000-8000-000000000003",
+        qemu_args: &[],
+        initramfs: false,
+        expected: &[
+            "VFS: Cannot open root device \"UUID=4f434852-0000-4000-8000-000000000003\" or \
+             unknown-block(0,0): error -6",
+            "VFS: root=UUID= names a filesystem, which an initramfs resolves (as on Linux); \
+             use root=PARTUUID=",
+            "KERNEL PANIC",
+            "VFS: Unable to mount root fs on unknown-block(0,0)",
+        ],
+        anywhere: &[],
+    },
+    // A partition without a filesystem: every type tried, then a panic.
+    Case {
+        name: "rootnofs",
+        command_line: "root=/dev/nvme0n1p1",
+        qemu_args: &[],
+        initramfs: false,
+        expected: &[
+            "List of all partitions:",
+            "  103:00001      16384 nvme0n1p1 4f434852-4100-4000-8000-000000000001",
+            "No filesystem could mount root, tried:  ext3 ext2 ext4",
+            "KERNEL PANIC",
+            "VFS: Unable to mount root fs on \"/dev/nvme0n1p1\" or unknown-block(259,1)",
+        ],
+        anywhere: &[],
+    },
+    // An `init=` that does not exist on the root: a panic, as on Linux.
+    Case {
+        name: "initbad",
+        command_line: "root=PARTUUID=4f434852-4100-4000-8000-000000000003 init=/missing",
+        qemu_args: &[],
+        initramfs: false,
+        expected: &[
+            "VFS: Mounted root (ext4 filesystem) readonly on device 259:3.",
+            "KERNEL PANIC",
+            "Requested init /missing failed (error -2).",
+        ],
+        anywhere: &[],
+    },
 ];
 
-/// Text that must never appear, except where a case expects it.
-const FORBIDDEN: &[&str] = &["KERNEL PANIC", "CPU EXCEPTION", "ERROR"];
+/// Text that must never appear, except where a case expects it. `: not found` is the
+/// shell's answer to a command that is not there (a BusyBox applet left out).
+const FORBIDDEN: &[&str] = &["KERNEL PANIC", "CPU EXCEPTION", "ERROR", ": not found"];
 
 /// After one of these lines the kernel prints nothing more (except, for a panic, the message).
 const FINAL_LINES: &[&str] = &["idling", "system halted", "KERNEL PANIC"];
@@ -407,61 +545,86 @@ const SETTLE: Duration = Duration::from_millis(1500);
 const SLEEPING_JOB: &str = "sh -c 'echo sleeping $((6*7)); exec sleep 100'\r";
 const STOPPING_JOB: &str = "sh -c 'echo stopping $((6*7)); exec sleep 100'\r";
 
-const TYPING: &[Typing] = &[Typing {
-    case: "boot",
-    // Enter sends a carriage return, as on a real terminal. Ctrl-C is 0x03, Ctrl-Z 0x1a.
-    steps: &[
-        Keys {
+const TYPING: &[Typing] = &[
+    Typing {
+        case: "boot",
+        // Enter sends a carriage return, as on a real terminal. Ctrl-C is 0x03, Ctrl-Z 0x1a.
+        steps: &[
+            Keys {
+                after: "init: starting a shell",
+                delay: NOW,
+                keys: SLEEPING_JOB,
+            },
+            Keys {
+                after: "sleeping 42",
+                delay: SETTLE,
+                keys: "\x03",
+            },
+            // The terminal echoes ^C; the shell ends the line.
+            Keys {
+                after: "^C",
+                delay: SETTLE,
+                keys: "echo interrupted $?\r",
+            },
+            Keys {
+                after: "interrupted 130",
+                delay: NOW,
+                keys: STOPPING_JOB,
+            },
+            Keys {
+                after: "stopping 42",
+                delay: SETTLE,
+                keys: "\x1a",
+            },
+            // ash reports the job as "[1]+  Stopped  sh -c ...".
+            Keys {
+                after: "Stopped",
+                delay: SETTLE,
+                keys: "jobs; echo listed $((1+1))\r",
+            },
+            Keys {
+                after: "listed 2",
+                delay: NOW,
+                keys: "fg\r",
+            },
+            // `fg` prints the job's command, then gives it the terminal and continues it.
+            Keys {
+                after: "exec sleep 100",
+                delay: SETTLE,
+                keys: "\x03",
+            },
+            Keys {
+                after: "^C",
+                delay: SETTLE,
+                keys: "echo shell got $((6 * 7)) after $?\rexit 3\r",
+            },
+        ],
+        until: &["init: the shell exited with status 3", "idling"],
+    },
+    // The shell on a root disk answers.
+    Typing {
+        case: ROOT_WRITTEN,
+        steps: &[Keys {
             after: "init: starting a shell",
             delay: NOW,
-            keys: SLEEPING_JOB,
-        },
-        Keys {
-            after: "sleeping 42",
-            delay: SETTLE,
-            keys: "\x03",
-        },
-        // The terminal echoes ^C; the shell ends the line.
-        Keys {
-            after: "^C",
-            delay: SETTLE,
-            keys: "echo interrupted $?\r",
-        },
-        Keys {
-            after: "interrupted 130",
+            keys: "cat /written-at-boot; echo shell on the root disk $((6 * 7))\r",
+        }],
+        until: &["shell on the root disk 42", "idling"],
+    },
+    Typing {
+        case: "rootsata",
+        steps: &[Keys {
+            after: "init: starting a shell",
             delay: NOW,
-            keys: STOPPING_JOB,
-        },
-        Keys {
-            after: "stopping 42",
-            delay: SETTLE,
-            keys: "\x1a",
-        },
-        // ash reports the job as "[1]+  Stopped  sh -c ...".
-        Keys {
-            after: "Stopped",
-            delay: SETTLE,
-            keys: "jobs; echo listed $((1+1))\r",
-        },
-        Keys {
-            after: "listed 2",
-            delay: NOW,
-            keys: "fg\r",
-        },
-        // `fg` prints the job's command, then gives it the terminal and continues it.
-        Keys {
-            after: "exec sleep 100",
-            delay: SETTLE,
-            keys: "\x03",
-        },
-        Keys {
-            after: "^C",
-            delay: SETTLE,
-            keys: "echo shell got $((6 * 7)) after $?\rexit 3\r",
-        },
-    ],
-    until: &["init: the shell exited with status 3", "idling"],
-}];
+            keys: "echo shell on the root disk $((6 * 7))\r",
+        }],
+        until: &["shell on the root disk 42", "idling"],
+    },
+];
+
+/// The case that boots from the NVMe disk's root partition mounted for writing; after it,
+/// xtask checks that partition on its own (`disk::check_root`).
+const ROOT_WRITTEN: &str = "rootnvme";
 
 /// Generous, so the test also passes without KVM (plain emulation on CI runners).
 const BOOT_TIMEOUT: Duration = Duration::from_secs(90);
@@ -529,7 +692,14 @@ pub fn run(selection: &Selection) -> Result<()> {
             String::new()
         };
         for case in &selection.cases {
-            image::create(&image, &kernel, &bootloader, &initramfs, case.command_line)?;
+            let with_initramfs = case.initramfs.then_some(initramfs.as_path());
+            image::create(
+                &image,
+                &kernel,
+                &bootloader,
+                with_initramfs,
+                case.command_line,
+            )?;
             step(&format!("test {}: booting{suffix}", case.name));
             let typing = TYPING.iter().find(|typing| typing.case == case.name);
             disks.refresh()?;
@@ -541,7 +711,7 @@ pub fn run(selection: &Selection) -> Result<()> {
             // Only the normal boot runs `/checks/write` (from `/init`); after the others the
             // filesystems it writes must be as they were.
             let disk = if log.contains("self-test disks: ok") {
-                disks.check_writes()
+                disks.check_writes(case.name == ROOT_WRITTEN)
             } else {
                 Ok(())
             }

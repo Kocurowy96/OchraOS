@@ -121,9 +121,10 @@ Rules that prevent deadlocks:
   `console`, `tty`, `ptmx` and `ttyS0`, and devpts at `/dev/pts`;
 - the kernel also mounts procfs at `/proc` and sysfs at `/sys` (`mount(2)` exists since
   P4a, but `/init` does not mount them yet);
-- in P4 the kernel mounts the disk given by `root=` (ext4) and starts `/sbin/init` or the
-  `init=` program from there; with an initramfs, `/init` can still mount it itself
-  (`switch_root`).
+- with no `/init` in the initramfs (or no initramfs), the kernel mounts the disk `root=`
+  names in place of the tmpfs and starts init from it (P4c, "As built in P4c" below); with
+  an `/init` in the initramfs, `root=` is left to it, as on Linux (`switch_root` from an
+  initramfs comes in stage 4, with mkinitcpio).
 
 ## Directory reading
 
@@ -250,6 +251,40 @@ and what is still missing:
 - **Unmounting** does not fail when writing back does (the mount is gone already, as on
   Linux); the filesystem logs the error.
 - **`mount(2)`** mounts ext2/3/4 for writing (`docs/ext4.md`).
+
+## As built in P4c
+
+The root disk, as Linux's `prepare_namespace` and `kernel_init` (`init/do_mounts.c`,
+`init/main.c`); code in `kernel/src/fs/root.rs` and `kernel/src/main.rs`.
+
+- **Which init.** The initramfs's `/init` (or `rdinit=`) when root can run it. Otherwise
+  the kernel mounts the root disk, then starts `init=`, which must start (a panic
+  otherwise: `Requested init … failed (error -2).`), or else the first of `/sbin/init`,
+  `/etc/init`, `/bin/init` and `/bin/sh` that starts (`No working init found` if none).
+- **`root=`** takes the forms Linux's kernel knows (`early_lookup_bdev`): `/dev/<name>`;
+  `PARTUUID=<guid>` (any case, the beginning of a GUID is enough, `/PARTNROFF=<n>` for
+  another partition of the same disk); `PARTLABEL=<name>`; `major:minor`, or an old
+  `dev_t` in hex (`0803`). Where several partitions match, the first is used, as on
+  Linux, with a warning Linux does not give. `UUID=` names a filesystem; on Linux an
+  initramfs resolves it, and the kernel says so and suggests `PARTUUID=`.
+- **Mounting.** Read-only unless `rw` is given (`ro` is the default, as on Linux). Each type
+  of `rootfstype=` in turn, or every block filesystem in Linux's order (ext3, ext2, ext4);
+  a type that does not fit (`EINVAL`) or a disk that may not be written (`EACCES`) moves
+  on to the next, and a writable mount that found none tries again read-only. So `rw` on
+  a disk that is not QEMU's mounts it read-only (`docs/security.md`). The log says
+  `VFS: Mounted root (ext4 filesystem) readonly on device 8:35.`, as Linux's.
+- **The new root.** It replaces the tmpfs at `/` (Linux mounts it on `/root`, moves it onto
+  `/` and changes the root into it; with no process started yet, replacing `/` is the
+  same). The kernel's own mounts (`/dev`, `/dev/pts`, `/tmp`, `/proc`, `/sys`) are attached
+  again at the same paths on it, so those directories must exist on the disk. In
+  `/proc/mounts` the root's source is `/dev/root`, as on Linux.
+- **When it fails**, the kernel prints Linux's messages and panics: `VFS: Cannot open root
+  device "…" or unknown-block(0,0): error -6` and the list of every disk and partition
+  with its size and PARTUUID (Linux's `printk_all_partitions`, with the driver's name for
+  disks) when the device is not found; `No filesystem could mount root, tried:  ext3 ext2
+  ext4` when no type mounts it.
+- **`rootwait`** is accepted and changes nothing: every disk is found before init starts,
+  so there is nothing to wait for. Linux would wait for a device that never comes.
 
 ## Not in stage 3
 

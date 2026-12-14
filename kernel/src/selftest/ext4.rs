@@ -76,7 +76,13 @@ pub fn check_ext4() {
         crate::file::device(u64::from(node.major), u64::from(node.minor)),
         "self-test ext4: st_dev is not the partition's"
     );
-    let compared = compare(mounted.inode(), vfs::root().inode(), "", true);
+    // Booted without an initramfs (from the root disk), the root tmpfs is still empty here:
+    // nothing to compare with.
+    let compared = if vfs::is_executable("/init") {
+        compare(mounted.inode(), vfs::root().inode(), "", true)
+    } else {
+        0
+    };
     let looked_up = check_htree(&mounted, &credentials);
     check_read_only(&mounted, &credentials);
 
