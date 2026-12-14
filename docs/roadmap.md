@@ -245,3 +245,16 @@ a journal entry. A track may start earlier when a stage needs part of it.
   - **Hibernation**, later: memory written to swap and restored at the next boot.
 - **Security:** Ochra Guard, signing and supply chain (`docs/security.md`), and the
   response to vulnerability reports (`SECURITY.md`).
+
+### Ideas for the tracks
+
+- **Ochra VM** (working name): a virtual machine manager built directly on QEMU, which it
+  drives through QMP (QEMU's JSON control protocol), without libvirt.
+  - A simple mode by default (name, system, memory, disk; the rest chosen for the user) and
+    an advanced mode with every setting.
+  - A wizard that downloads a system's ISO and checks it against the published checksums
+    before the first boot.
+  - Snapshots.
+  - Status: an idea. Not before stage 6 (it needs the desktop); on OchraOS itself only
+    with KVM (stage 9), as QEMU without it is too slow for a desktop guest. Until then it
+    could be developed on Linux, as OchraWM is.
