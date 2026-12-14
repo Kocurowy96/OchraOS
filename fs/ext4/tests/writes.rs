@@ -1785,3 +1785,63 @@ fn attributes_change() {
     assert_eq!(read_all(&filesystem, created.number), b"contents");
     filesystem.finish_writes(time(4)).unwrap();
 }
+
+/// Writing is refused where Linux refuses it, the filesystem can still be read, and
+/// nothing is written: a journal that needs recovery and a read-only compatible feature
+/// Linux does not know are `Unsupported` (the kernel answers `EINVAL`, as Linux); the
+/// `read-only` feature is `ReadOnly` (the kernel mounts such a filesystem read-only
+/// instead, as Linux).
+#[test]
+fn writes_refused_as_on_linux() {
+    type Expected = fn(&Error) -> bool;
+    let cases: [(&str, &str, Expected); 3] = [
+        ("refused-recovery", "needs_recovery", |error| {
+            matches!(error, Error::Unsupported(_))
+        }),
+        // e2fsprogs names a bit it does not know by its number: bit 20 of the read-only
+        // compatible features, which neither Linux nor e2fsprogs uses.
+        ("refused-unknown", "FEATURE_R20", |error| {
+            matches!(error, Error::Unsupported(_))
+        }),
+        ("refused-marked", "read-only", |error| {
+            matches!(error, Error::ReadOnly(_))
+        }),
+    ];
+    let features = format!("{EXT4_FEATURES},has_journal");
+    for (name, feature, expected) in cases {
+        let (work, image) = small_image(name, &features, 4, 128);
+        debugfs_write(&work, &image, &format!("feature {feature}\n"));
+        let before = fs::read(&image).unwrap();
+
+        let mut filesystem = open(&image);
+        let superblock = filesystem.superblock();
+        assert_eq!(superblock.needs_recovery(), feature == "needs_recovery");
+        assert_eq!(superblock.marked_read_only(), feature == "read-only");
+        let root = filesystem.root().unwrap();
+        assert!(
+            filesystem.lookup(&root, b"lost+found").unwrap().is_some(),
+            "{name}: cannot be read"
+        );
+        let refused = filesystem.enable_writes(time(1)).unwrap_err();
+        assert!(expected(&refused), "{name}: enable_writes gave {refused:?}");
+        assert!(!filesystem.is_writable(), "{name}: writable after all");
+        assert!(matches!(
+            filesystem.create(
+                root.number,
+                b"new",
+                new_file(FileType::Regular),
+                b"",
+                Context {
+                    now: time(2),
+                    privileged: true,
+                }
+            ),
+            Err(Error::ReadOnly(_))
+        ));
+        drop(filesystem);
+        assert!(
+            fs::read(&image).unwrap() == before,
+            "{name}: the image changed"
+        );
+    }
+}

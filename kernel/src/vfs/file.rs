@@ -82,12 +82,28 @@ impl VfsFile {
         if room == 0 && !data.is_empty() {
             return Err(EFBIG);
         }
-        let data = &data[..data.len().min(room as usize)];
-        let count = cache.write(inode.as_ref(), offset, data)?;
+        let mut data = &data[..data.len().min(room as usize)];
+        let size_before = inode.metadata().size;
+        if !data.is_empty() {
+            let reserved = inode.reserve(offset, data.len() as u64)?;
+            data = &data[..data.len().min(reserved as usize)];
+        }
+        let count = match cache.write(inode.as_ref(), offset, data) {
+            Ok(count) => count,
+            Err(error) => {
+                // Nothing went in: what `reserve` grew goes again.
+                if inode.metadata().size != size_before {
+                    let _ = inode.set_metadata(&mut |metadata| metadata.size = size_before);
+                }
+                return Err(error);
+            }
+        };
         let end = offset + count as u64;
         let now = Timestamp::now();
         inode.set_metadata(&mut |metadata| {
-            metadata.size = metadata.size.max(end);
+            // Not `metadata.size`: `reserve` may have grown the file for bytes that then did
+            // not fit in memory, and those go again.
+            metadata.size = size_before.max(end);
             metadata.modified = now;
             metadata.changed = now;
         })?;
@@ -281,13 +297,16 @@ pub fn truncate(path: &Path, size: u64) -> Result<(), Errno> {
         return Err(EFBIG);
     }
     let _writes = cache.lock_writes();
-    cache.truncate(size);
     let now = Timestamp::now();
+    // The size first: a read that comes between the two then stops at the new end, and so
+    // cannot bring a page past it back from the disk after the cache dropped it.
     inode.set_metadata(&mut |metadata| {
         metadata.size = size;
         metadata.modified = now;
         metadata.changed = now;
-    })
+    })?;
+    cache.truncate(size);
+    Ok(())
 }
 
 /// A device opened through its node: reads and writes go to the device, `fstat` and

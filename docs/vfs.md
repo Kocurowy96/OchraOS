@@ -229,6 +229,28 @@ and what is still missing:
 - **Tests:** `userspace/tests/mount_root.c` (compared with Linux under sudo in CI), the
   kernel's ext4 self-test and `/checks/ext4` (`docs/ext4.md`).
 
+## As built in P4b2
+
+- **Reserving before writing.** `Inode::reserve(offset, length)` runs before `write()`
+  puts bytes into the page cache, under the cache's write lock. A disk filesystem gives the
+  bytes blocks there and returns how many may be written, so a full filesystem fails the
+  write (`ENOSPC`) or makes it short, instead of losing a page at writeback. tmpfs keeps
+  the default (all of them). If nothing then fits in memory, the size goes back to what it
+  was.
+- **Writeback** is the filesystem's: `PageCache::dirty_pages` lists the dirty pages, and
+  `Page::take_for_writeback` copies one and marks it clean under its frame's lock, so a
+  write after the copy makes it dirty again. ext4 does it on `fsync`, `syncfs`, `sync`,
+  unmounting and every 5 seconds (`docs/ext4.md`). The `writeback` task moved from the
+  block layer to `kernel/src/fs/mod.rs`: it writes the filesystems back first, then the
+  disks' caches, and so does `sync()`.
+- **`truncate`** changes the size before it drops the pages past the end, so a read in
+  between stops at the new end and cannot bring such a page back from the disk.
+- **`syncfs`** writes back the superblock of the file's mount (nothing for filesystems in
+  memory).
+- **Unmounting** does not fail when writing back does (the mount is gone already, as on
+  Linux); the filesystem logs the error.
+- **`mount(2)`** mounts ext2/3/4 for writing (`docs/ext4.md`).
+
 ## Not in stage 3
 
 File locks (`flock`, `fcntl` locks), `inotify`, extended attributes and ACLs, quotas,

@@ -8,7 +8,8 @@ of everything the driver writes.
 
 Status: plan accepted 2026-12-12 (decisions in `docs/decisions.md`); P4a (reading) done,
 see "As built in P4a"; P4b1 (writing in the crate) done, see "As built in P4b1"; P4b2 (the
-kernel side of writing) next.
+kernel side of writing) in progress, see "As built in P4b2": the kernel writes, the write
+tests in QEMU and the `e2fsck`/`debugfs` checks of the images in CI come next.
 
 ## Shape
 
@@ -80,8 +81,13 @@ a crash.
   corruption becomes read-only (as with `errors=remount-ro`), and its superblock gets the
   error flag so that `e2fsck` checks it next time.
 - **Features.** Unknown `incompat` features refuse the mount. Unknown `ro_compat` features
-  allow a read-only mount only. A filesystem whose journal needs recovery
-  (`needs_recovery`) is mounted read-only, because OchraOS cannot replay a journal yet.
+  allow a read-only mount only (a writable one is `EINVAL`, as Linux's
+  `ext4_feature_set_ok`). A filesystem whose journal needs recovery (`needs_recovery`)
+  can only be mounted read-only, because OchraOS cannot replay a journal yet: it is read
+  as Linux's `norecovery` reads it, and a writable mount is `EINVAL`, as Linux answers
+  `norecovery` without `ro`. A filesystem with the `read-only` feature is mounted
+  read-only even when writing was asked for, as Linux does (`docs/decisions.md`,
+  2026-12-14).
 
 ### Fuzzing
 
@@ -229,8 +235,7 @@ Reading works; writing (P4b) does not exist yet, so every mount is read-only.
 
 ## As built in P4b1
 
-The crate writes ext2, ext3 and ext4; the kernel does not use it yet (P4b2), so every
-mount is still read-only.
+The crate writes ext2, ext3 and ext4; the kernel uses it from P4b2 on.
 
 - **Turning writes on** (`filesystem`): `enable_writes` checks the features (below),
   clears the "clean" state, counts the mount and writes the superblock; `sync` writes the
@@ -241,8 +246,10 @@ mount is still read-only.
 - **Features.** Written: `filetype`, `extent`, `64bit`, `flex_bg`, `metadata_csum_seed`;
   read-only compatible `sparse_super`, `large_file`, `dir_index`'s `btree_dir`,
   `huge_file`, `gdt_csum`, `dir_nlink`, `extra_isize`, `metadata_csum`. Read-only (`EROFS`):
-  a journal that needs recovery, `largedir`, quotas, `bigalloc`, the read-only flag,
-  project quotas, `verity`, an orphan file in use. Anything unknown is not mounted.
+  `largedir`, quotas, `bigalloc`, the read-only flag, project quotas, `verity`, an orphan
+  file in use. Refused for writing as by Linux (`Unsupported`, `EINVAL`): a journal that
+  needs recovery, an unknown read-only compatible feature. Anything else unknown is not
+  mounted. (Changed in P4b2: a journal that needs recovery was `EROFS`.)
 - **Encoders.** Superblock, group descriptor and inode are written back from the bytes
   read, with the fields the driver keeps put in and the checksum computed (crc32c, or crc16
   with `gdt_csum`), so fields the driver does not know survive.
@@ -338,6 +345,51 @@ mount is still read-only.
   on whatever the patches left, then the reading walk over the result. The regression
   tests replay every kept image through the changes as well. Three minutes before
   P4b1: no crash (about 2000 runs; the write path is slower to fuzz than reading).
+
+## As built in P4b2
+
+In progress: the kernel side is in (`kernel/src/fs/ext4.rs`); the write tests in QEMU and
+the checks of the written images in CI are next.
+
+- **Mounting for writing.** Without `MS_RDONLY`, ext2/3/4 mount for writing when the device
+  may be written (only QEMU's disks, `docs/security.md`; elsewhere `EACCES`, as Linux
+  answers for a read-only block device, and `mount(8)` retries read-only) and the crate can
+  write every feature (`EROFS` for one it only reads; `EINVAL` for a journal that needs
+  recovery or an unknown read-only compatible feature, as Linux). A filesystem with the
+  `read-only` feature is mounted read-only instead, with a line in the log. The host test
+  `writes_refused_as_on_linux` checks the three refusals and that nothing is written. A device already mounted gives the same volume
+  in the same mode; a second mount in the other mode is `EBUSY` (Linux's `get_tree_bdev`).
+  One sleeping lock serialises mounting, so one device never gets two volumes.
+- **One lock per volume**, as decided for P4b: every operation holds it, reads too. Each
+  inode in use keeps a copy of its on-disk inode (shared, behind a spin lock, for `stat`);
+  the copies change only under the volume's lock, from the inodes the crate returns. Root
+  may use the blocks kept for it (`Context::privileged`).
+- **Writing a file.** `write()` first asks the inode to reserve the bytes
+  (`Inode::reserve`, `docs/vfs.md`): the crate gives them unwritten extents (zeroed blocks
+  with a block map) and grows the file, so `ENOSPC` and `EFBIG` come from `write()`, and a
+  write that runs out part way is short. The bytes go into the page cache, and the inode
+  joins the volume's dirty list, which keeps it alive (the VFS forgets an inode as soon as
+  no one uses it) until its pages are written back with `write_data`.
+- **Writeback** of a file holds its page cache's write lock, so no `write` or `truncate`
+  comes between a page's copy and its blocks. Blocks of holes that a page would fill with
+  zeros only stay holes (`ZerosInHoles::Skip` in the crate): with 1 KiB blocks a page
+  spans four, and the zeros around the bytes written are not data. A page that cannot be
+  written is not tried again (as Linux): the error is logged and the next `fsync` of the
+  file reports it, once.
+- **When.** `fsync` writes the file's pages, the superblock and the disk's cache;
+  `syncfs` and unmounting the whole volume; `sync` and the `writeback` task (every 5
+  seconds) every volume, then every disk's cache.
+- **Unlinked while open.** An inode that loses its last name keeps its blocks while it is
+  in use. Its last user's `Drop` puts its number on the volume's orphan list (a `Drop` must
+  not wait for the lock or the disk), and the next operation on the volume, or the next
+  writeback, frees it. One not in use is freed at once.
+- **Unmounting.** The VFS writes the volume back; when its last user goes (at once after
+  a plain `umount2`, later after `MNT_DETACH`), the volume leaves its filesystem to be
+  finished: orphans freed, the state restored (clean, if it was) and the disk's cache
+  written. `umount2` does that before it returns; `sync`, the `writeback` task and the
+  next mount do it for a detached one.
+- **Errors.** A damaged structure or bad checksum found while changing the filesystem
+  marks it as having errors, and nothing more is written (Linux's `errors=remount-ro`).
 
 ## Not in P4
 

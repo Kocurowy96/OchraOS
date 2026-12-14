@@ -278,8 +278,10 @@ pub fn unmount(path: &Path, how: Unmount) -> Result<(), Errno> {
     }
     mounts.retain(|mount| !Arc::ptr_eq(mount, &path.mount) && !inside(mount, &path.mount));
     drop(mounts);
+    // As in Linux, unmounting does not fail when writing back does: the mount is gone
+    // already, and the filesystem logged the error.
     if let Some(superblock) = &path.mount.superblock {
-        superblock.sync()?;
+        let _ = superblock.sync();
     }
     Ok(())
 }

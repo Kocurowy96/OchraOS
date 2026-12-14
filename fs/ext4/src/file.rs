@@ -23,6 +23,17 @@ use crate::{Device, Error};
 /// 64 KiB blocks).
 const CHUNK_BLOCKS: u32 = 256;
 
+/// What a write does with a block of a hole that would get only zeros.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ZerosInHoles {
+    /// Gives it a block, as `write()` does.
+    Allocate,
+    /// Leaves it a hole: the page cache writes back whole pages, and the zeros of a page
+    /// around the bytes written are not data (they must not use space, or fail for want
+    /// of it).
+    Skip,
+}
+
 impl<D: Device> Filesystem<D> {
     /// The largest size `inode` may have: its map's reach, the 32-bit block count without
     /// `huge_file`, 2 GiB without `large_file`.
@@ -47,13 +58,15 @@ impl<D: Device> Filesystem<D> {
     /// Writes `data` at byte `offset` of `inode`'s data: into its blocks, into unwritten
     /// blocks (which become written), and into new blocks in holes. Leaves the size alone;
     /// the caller writes the inode. `done` counts the bytes written, also when a failure
-    /// (no space left) stops it part way.
+    /// (no space left) stops it part way. With [`ZerosInHoles::Skip`], a block of a hole that
+    /// would get only zeros stays a hole.
     pub(crate) fn write_into(
         &mut self,
         inode: &mut Inode,
         offset: u64,
         data: &[u8],
         reserve: Reserve,
+        zeros: ZerosInHoles,
         done: &mut usize,
     ) -> Result<(), Error> {
         *done = 0;
@@ -95,6 +108,14 @@ impl<D: Device> Filesystem<D> {
                     self.mark_written(inode, logical, blocks)?;
                     count
                 }
+                Run::Zeros { .. }
+                    if zeros == ZerosInHoles::Skip
+                        && Self::zero_block(rest, within, block_bytes) =>
+                {
+                    // The rest of this block: a hole reads as zeros already.
+                    usize::try_from(block_bytes.saturating_sub(within))
+                        .map_or(rest.len(), |room| room.min(rest.len()))
+                }
                 Run::Zeros { length } => {
                     let wanted = length.min(needed).min(MAX_WRITTEN);
                     let goal = self.block_goal(inode, logical)?;
@@ -113,6 +134,13 @@ impl<D: Device> Filesystem<D> {
             *done = done.saturating_add(written.max(1));
         }
         Ok(())
+    }
+
+    /// Whether the bytes of `rest` that go into the block they start in (at `within`) are
+    /// all zeros.
+    fn zero_block(rest: &[u8], within: u64, block_bytes: u64) -> bool {
+        let room = usize::try_from(block_bytes.saturating_sub(within)).unwrap_or(usize::MAX);
+        rest.iter().take(room).all(|&byte| byte == 0)
     }
 
     /// Gives blocks `first..first + count` of `inode` disk blocks where it has holes:

@@ -21,7 +21,9 @@ Stage 3, files and disks (in progress).
 
 - Disks with ext2, ext3 or ext4 filesystems can be mounted with `mount` and read: files,
   directories (also very large ones with an index), symbolic links and programs on them.
-  For now they are always mounted read-only. Damaged filesystems give an error message
+  They can also be mounted for writing (only the QEMU emulator's disks, as with every
+  write to a disk): files and directories can be created, written, renamed and removed,
+  and changes reach the disk within 5 seconds, or at once with `sync`. Damaged filesystems give an error message
   instead of a crash; the code that reads them is fuzzed for exactly that.
 - `mount` and `umount` work for disks, tmpfs, `/proc` and `/sys`, including lazy
   (`umount -l`) unmounts and the usual "target is busy" refusal.

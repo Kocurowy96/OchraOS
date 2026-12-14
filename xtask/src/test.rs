@@ -153,7 +153,7 @@ const CASES: &[Case] = &[
             "   8       48 2164260864 sdd",
             "blockdev: all 180 checks passed",
             "ext4: all checks passed (",
-            "/dev/sdb3 on /tmp/mnt type ext4 (ro)",
+            "/dev/sdc3 on /tmp/mnt type ext4 (ro)",
             "init: mounted one inode, many names, 5000 files",
             "init: nvme0n1p1 sha256 ",
             "init: nvme1n1p1 sha256 ",

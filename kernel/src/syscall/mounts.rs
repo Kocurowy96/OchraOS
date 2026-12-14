@@ -3,16 +3,16 @@
 //! `mount` and `umount2` (`man 2 mount`, `man 2 umount`): attaching a filesystem at a
 //! directory, and taking it away again.
 //!
-//! What can be mounted: ext2, ext3 and ext4 from a block device (read-only for now, so a
-//! mount without `MS_RDONLY` is `EROFS`, after which `mount(8)` retries read-only), and new
-//! instances of tmpfs, procfs and sysfs. Remounting, bind mounts, moving mounts and mount
+//! What can be mounted: ext2, ext3 and ext4 from a block device (for writing only on a disk
+//! that may be written, `docs/security.md`: elsewhere a mount without `MS_RDONLY` is
+//! `EACCES`, after which `mount(8)` retries read-only, as on Linux), and new instances of tmpfs, procfs and sysfs. Remounting, bind mounts, moving mounts and mount
 //! propagation are not there yet (`EINVAL`, `docs/decisions.md`).
 
 use alloc::string::String;
 
 use super::paths::{AT_FDCWD, credentials, lookup, read_path};
 use super::{SyscallResult, read_string};
-use crate::errno::{EFAULT, EINVAL, ENODEV, ENOTBLK, ENXIO, EPERM, EROFS, Errno};
+use crate::errno::{EFAULT, EINVAL, ENODEV, ENOTBLK, ENXIO, EPERM, Errno};
 use crate::fs::{ext4, procfs, sysfs, tmpfs};
 use crate::vfs::{self, NewMount, Unmount, mode};
 
@@ -114,18 +114,13 @@ fn mount_disk(
     let (major, minor) = crate::file::major_minor(device.rdev);
     let node = crate::block::find_number(major as u32, minor as u32).ok_or(ENXIO)?;
     let name = String::from(node.device.name());
-    let (root, superblock) = ext4::mount(node, &name, kind)?;
-    // Checked after reading the filesystem, as Linux refuses a writable mount of one with
-    // features it can only read.
-    if !read_only {
-        return Err(EROFS);
-    }
+    let mounted = ext4::mount(node, &name, kind, read_only)?;
     Ok(NewMount {
-        root,
+        root: mounted.root,
         kind,
         source,
-        read_only,
-        superblock: Some(superblock),
+        read_only: mounted.read_only,
+        superblock: Some(mounted.superblock),
     })
 }
 
@@ -181,5 +176,9 @@ pub fn umount2(target: u64, flags: u64) -> SyscallResult {
         expire: flags & MNT_EXPIRE != 0,
     };
     vfs::unmount(&found, how)?;
+    // The last user of the mount: once it goes, an ext4 volume nobody else uses is marked
+    // clean on the disk before `umount2` returns.
+    drop(found);
+    ext4::finish_closed();
     Ok(0)
 }

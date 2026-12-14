@@ -66,10 +66,11 @@ if [ -e /dev/nvme0n1p1 ]; then
     cat /proc/partitions
     /checks/blockdev
     /checks/ext4
-    # The same disk through BusyBox's mount, which retries read-only after EROFS (quietly),
-    # and lists the mounts from /proc/mounts.
+    # The same filesystem on the foreign SATA disk through BusyBox's mount, which retries
+    # read-only after EACCES (the kernel never writes that disk), and lists the mounts from
+    # /proc/mounts.
     mkdir /tmp/mnt
-    mount -t ext4 /dev/sdb3 /tmp/mnt
+    mount -t ext4 /dev/sdc3 /tmp/mnt
     mount
     echo "init: mounted $(cat /tmp/mnt/htree/target), $(ls /tmp/mnt/htree/many | wc -l) files"
     umount /tmp/mnt && rmdir /tmp/mnt

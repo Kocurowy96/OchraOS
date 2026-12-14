@@ -328,23 +328,6 @@ pub fn sync_all() -> Result<(), Errno> {
         .fold(Ok(()), Result::and)
 }
 
-/// How often the `writeback` task writes dirty pages to the disks.
-const WRITEBACK_INTERVAL_NS: u64 = 5 * crate::time::NANOSECONDS_PER_SECOND;
-
-/// Starts the `writeback` task: every 5 seconds it writes every cache back, so changes
-/// reach the disks without `sync` too.
-pub fn start_writeback_task() {
-    fn writeback() -> ! {
-        loop {
-            let deadline = crate::time::monotonic() + WRITEBACK_INTERVAL_NS;
-            // A kernel task gets no signals, so the sleep is never cut short.
-            let _ = crate::time::sleep_until(deadline);
-            let _ = sync_all();
-        }
-    }
-    crate::sched::spawn("writeback", writeback);
-}
-
 /// Linux's partition names: a `p` goes between a disk name that ends in a digit and the
 /// number (`nvme0n1p1`), none otherwise (`sda1`).
 fn partition_name(disk: &str, number: u32) -> String {

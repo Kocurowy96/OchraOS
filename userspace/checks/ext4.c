@@ -7,7 +7,8 @@
 // own results, prints a line for each check that fails, and ends with "ext4: all checks
 // passed (N of them)" (which `cargo xtask test` looks for) or how many failed.
 //
-// Covered: mount(2) errors (not ext4, a writable mount, options, ext2 and ext3), the mount
+// Covered: mount(2) errors (not ext4, a writable mount of a disk that may not be written, a
+// second mount in another mode, options, ext2 and ext3), the mount
 // in /proc/mounts, stat(2), getdents64(2) through readdir, read(2), readlink(2), execve(2)
 // of a program on the disk, the directories with an index (htree/), EROFS for every
 // change, EBUSY, a second mount of the same disk, the read-only NVMe disk, and umount2(2).
@@ -339,7 +340,12 @@ int main(void) {
     expect_error("mount the scratch partition", mount("/dev/sdb2", DISK, "ext4", MS_RDONLY, NULL),
                  EINVAL);
     expect_error("mount the whole disk", mount("/dev/sdb", DISK, "ext4", MS_RDONLY, NULL), EINVAL);
-    expect_error("mount it writable", mount("/dev/sdb3", DISK, "ext4", 0, NULL), EROFS);
+    // Only QEMU's own disks may be written (docs/security.md): a writable mount of another
+    // disk is EACCES, as Linux answers for a read-only block device.
+    expect_error("mount the foreign SATA disk writable", mount("/dev/sdc3", DISK, "ext4", 0, NULL),
+                 EACCES);
+    expect_error("mount the foreign NVMe disk writable",
+                 mount("/dev/nvme1n1p3", DISK, "ext4", 0, NULL), EACCES);
     expect_error("mount it with an unknown option", mount("/dev/sdb3", DISK, "ext4", MS_RDONLY, "bogus"),
                  EINVAL);
     expect_error("mount it as ext2", mount("/dev/sdb3", DISK, "ext2", MS_RDONLY, NULL), EINVAL);
@@ -362,6 +368,8 @@ int main(void) {
 
     // A second mount of the same disk shows the same inodes.
     subject = AGAIN;
+    // One volume per disk, in one mode (Linux's get_tree_bdev): not writable as well.
+    expect_error("mount it again writable", mount("/dev/sdb3", AGAIN, "ext4", 0, NULL), EBUSY);
     expect("mount it again", mount("/dev/sdb3", AGAIN, "ext4", MS_RDONLY, NULL) == 0);
     expect("the same inode", stat(DISK "/htree/target", &status) == 0 &&
                                  stat(AGAIN "/htree/target", &other) == 0 &&

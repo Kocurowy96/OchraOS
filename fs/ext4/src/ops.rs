@@ -14,6 +14,7 @@
 
 use crate::allocation::Reserve;
 use crate::directory::MAX_NAME;
+use crate::file::ZerosInHoles;
 use crate::filesystem::{Filesystem, ROOT};
 use crate::inode::{BLOCK_SIZE, FileType, Inode, Time, flags};
 use crate::superblock::incompat;
@@ -388,7 +389,14 @@ impl<D: Device> Filesystem<D> {
             self.zero_tail(&inode, inode.size)?;
         }
         let mut done = 0;
-        let result = self.write_into(&mut inode, offset, data, context.reserve(), &mut done);
+        let result = self.write_into(
+            &mut inode,
+            offset,
+            data,
+            context.reserve(),
+            ZerosInHoles::Allocate,
+            &mut done,
+        );
         if done > 0 {
             inode.size = inode.size.max(offset.saturating_add(done as u64));
             inode.modified = context.now;
@@ -451,7 +459,9 @@ impl<D: Device> Filesystem<D> {
     }
 
     /// Writes `data` back at byte `offset` of file `number` (the page cache's writeback):
-    /// only what is inside the file's size; neither the size nor the times change.
+    /// only what is inside the file's size; neither the size nor the times change. A block
+    /// of a hole that would get only zeros stays a hole: the zeros around the bytes a page
+    /// holds are not data, and must not use space.
     pub fn write_data(
         &mut self,
         number: u32,
@@ -467,7 +477,14 @@ impl<D: Device> Filesystem<D> {
             return Ok(inode);
         }
         let mut done = 0;
-        let result = self.write_into(&mut inode, offset, data, context.reserve(), &mut done);
+        let result = self.write_into(
+            &mut inode,
+            offset,
+            data,
+            context.reserve(),
+            ZerosInHoles::Skip,
+            &mut done,
+        );
         self.write_inode(&inode)?;
         result.map(|()| inode)
     }

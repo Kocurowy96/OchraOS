@@ -314,7 +314,8 @@ zeros instead. Each file takes a few KiB on the host.
 - Block cache (`kernel/src/block/cache.rs`): one per disk, at most 2048 pages (8 MiB); when
   full it drops pages used longest ago down to 7/8 of that, so the sort is not paid for
   every new page. A page has its own lock and an atomic dirty flag; the `writeback` task
-  runs every 5 seconds.
+  runs every 5 seconds (from P4b2 it lives in `kernel/src/fs/mod.rs` and writes the
+  filesystems back before the caches).
 - Block device files (`kernel/src/block/file.rs`): root's nodes in `/dev` with mode 0660,
   numbers 259:N in the order found; `read`, `write`, `pread`, `pwrite`, `lseek` (also
   `SEEK_DATA`/`SEEK_HOLE`), the six ioctls and `fsync`, with Linux's errors (`blkdev_*` in

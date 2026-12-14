@@ -153,7 +153,7 @@ fn main(boot: &'static BootInfo) -> ! {
         start_init(command_line);
     }
     tty::start_output_task();
-    block::start_writeback_task();
+    fs::start_writeback_task();
     sched::spawn_idle_tasks(idle);
     sched::start(true);
 }

@@ -344,8 +344,11 @@ impl Superblock {
     }
 
     /// Whether this driver may write the filesystem. A feature it can only read gives
-    /// [`Error::ReadOnly`] (the kernel answers `EROFS`, so `mount` tries read-only); one
-    /// Linux does not know either gives [`Error::Unsupported`], as Linux refuses it.
+    /// [`Error::ReadOnly`] (the kernel answers `EROFS`, so `mount` tries read-only). Two
+    /// cases give [`Error::Unsupported`] (`EINVAL`), as on Linux: a read-only compatible
+    /// feature Linux does not know either (`ext4_feature_set_ok` refuses to write it), and a
+    /// journal that needs recovery (this driver reads such a filesystem as Linux's
+    /// `norecovery` does, and Linux refuses `norecovery` for writing).
     pub fn check_writable(&self) -> Result<(), Error> {
         let incompat_writable = incompat::FILETYPE
             | incompat::EXTENTS
@@ -353,7 +356,9 @@ impl Superblock {
             | incompat::FLEX_BG
             | incompat::CSUM_SEED;
         if self.needs_recovery() {
-            return Err(Error::ReadOnly("the journal needs recovery"));
+            return Err(Error::Unsupported(
+                "writing before the journal is recovered",
+            ));
         }
         if self.incompat & !incompat_writable != 0 {
             return Err(Error::ReadOnly(
@@ -401,6 +406,12 @@ impl Superblock {
     /// so such a filesystem is mounted read-only.
     pub fn needs_recovery(&self) -> bool {
         self.has_incompat(incompat::RECOVER)
+    }
+
+    /// Whether the filesystem is marked read-only (the `read-only` feature): Linux then
+    /// mounts it read-only even when asked to write, and so does the kernel.
+    pub fn marked_read_only(&self) -> bool {
+        self.has_ro_compat(ro_compat::READONLY)
     }
 
     /// Whether group `group` has a backup of the superblock (Linux's `ext4_bg_has_super`).

@@ -215,6 +215,16 @@ pub trait Inode: Send + Sync {
         None
     }
 
+    /// Called before `length` bytes at `offset` go into the page cache, with the cache's
+    /// write lock held. A filesystem on a disk gives the bytes disk blocks now, so running
+    /// out of space is the write's error (`ENOSPC`), not a page that cannot be written back
+    /// later (Linux's delayed allocation reserves the blocks the same way). Returns how many
+    /// of the bytes may be written: fewer when the space or the largest file size runs out
+    /// part way, and the write is then short.
+    fn reserve(&self, _offset: u64, length: u64) -> Result<u64, Errno> {
+        Ok(length)
+    }
+
     /// Fills `frame` with page `index` of the file, for the page cache. Without a backing
     /// store (tmpfs), a page that is not cached is a hole: zeros.
     fn read_page(&self, _index: u64, frame: &mut Frame) -> Result<(), Errno> {

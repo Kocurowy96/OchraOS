@@ -251,18 +251,23 @@ pub fn fsync(fd: u64) -> SyscallResult {
     Ok(0)
 }
 
-/// `syncfs(fd)`: every filesystem is in memory (block device nodes live in the `/dev`
-/// tmpfs, whose `syncfs` does not touch the disks, as on Linux), so only the descriptor is
-/// checked.
+/// `syncfs(fd)`: writes back the filesystem the file is on. Those in memory have nothing to
+/// write (block device nodes live in the `/dev` tmpfs, whose `syncfs` does not touch the
+/// disks, as on Linux).
 pub fn syncfs(fd: u64) -> SyscallResult {
-    open_file(fd)?;
+    let file = open_file(fd)?;
+    if let Some(path) = file.file.path()
+        && let Some(superblock) = &path.mount.superblock
+    {
+        superblock.sync()?;
+    }
     Ok(0)
 }
 
-/// `sync()`: every disk's cache is written back. It cannot fail (as on Linux, errors are
-/// only logged).
+/// `sync()`: every filesystem and every disk's cache is written back. It cannot fail (as
+/// on Linux, errors are only logged).
 pub fn sync() -> SyscallResult {
-    let _ = crate::block::sync_all();
+    crate::fs::sync_all();
     Ok(0)
 }
 

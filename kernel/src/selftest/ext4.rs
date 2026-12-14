@@ -5,8 +5,8 @@
 //! must change together). It is made from the same files as the initramfs, so mounted, it
 //! must show what the root tmpfs shows: every name, type, mode, size, link target and byte.
 //! Besides, `htree/` holds directories with a directory index; every name in them is looked
-//! up through it. Changes are refused (`EROFS`), and so is mounting it as ext2 or ext3; a
-//! busy mount stays, and an unmount puts the directory under it back.
+//! up through it. Changes are refused (`EROFS`), and so is mounting it as ext2 or ext3, or
+//! for writing beside the read-only mount (`EBUSY`); a busy mount stays, and an unmount puts the directory under it back.
 
 use alloc::format;
 use alloc::string::String;
@@ -54,16 +54,15 @@ pub fn check_ext4() {
         .create(MOUNT_POINT, NewNode::Directory, 0o755, &credentials)
         .expect("self-test ext4: a mount point in /tmp");
     let node = crate::block::find_node(DEVICE).expect("self-test ext4: no partition 3");
-    let (root, superblock) =
-        ext4::mount(node.clone(), DEVICE, "ext4").expect("self-test ext4: mount");
+    let volume = ext4::mount(node.clone(), DEVICE, "ext4", true).expect("self-test ext4: mount");
     vfs::mount(
         &at,
         NewMount {
-            root,
+            root: volume.root,
             kind: "ext4",
             source: format!("/dev/{DEVICE}"),
-            read_only: true,
-            superblock: Some(superblock),
+            read_only: volume.read_only,
+            superblock: Some(volume.superblock),
         },
     )
     .expect("self-test ext4: attaching it");
@@ -82,17 +81,24 @@ pub fn check_ext4() {
     check_read_only(&mounted, &credentials);
 
     // Mounting the device again gives the same volume, so the same inodes.
-    let (again, _) =
-        ext4::mount(node.clone(), DEVICE, "ext4").expect("self-test ext4: second mount");
+    let again = ext4::mount(node.clone(), DEVICE, "ext4", true)
+        .expect("self-test ext4: second mount")
+        .root;
     assert!(
         Arc::ptr_eq(&again, mounted.inode()),
         "self-test ext4: a second mount has inodes of its own"
     );
     drop(again);
+    // One volume, one mode: not for writing while it is mounted read-only.
+    assert_eq!(
+        ext4::mount(node.clone(), DEVICE, "ext4", false).err(),
+        Some(EBUSY),
+        "self-test ext4: a writable mount beside a read-only one"
+    );
     // Linux mounts it as ext4 only: it has extents, 64-bit block numbers and more.
     for kind in ["ext2", "ext3"] {
         assert_eq!(
-            ext4::mount(node.clone(), DEVICE, kind).err(),
+            ext4::mount(node.clone(), DEVICE, kind, true).err(),
             Some(EINVAL),
             "self-test ext4: mounted as {kind}"
         );

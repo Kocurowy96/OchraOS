@@ -4,13 +4,15 @@
 //!
 //! Reads and writes of a file go through it: a page that is not cached is first filled by
 //! the filesystem (`Inode::read_page`: from the disk, or zeros for a tmpfs hole). A changed
-//! page is marked dirty until written back (disk filesystems, P4). Pages are shared through
+//! page is marked dirty until the filesystem writes it back ([`PageCache::dirty_pages`]; ext4
+//! does on `fsync`, `sync` and every few seconds). Pages are shared through
 //! `Arc`, so `mmap` (stage 4) can map the very same frames into processes.
 //!
 //! The file's size lives in its metadata, not here: these functions only move bytes.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use ochra_frame::mm::FRAME_SIZE;
@@ -32,9 +34,13 @@ pub struct Page {
 }
 
 impl Page {
-    #[expect(dead_code, reason = "for writeback to disks (P4)")]
-    pub fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Relaxed)
+    /// Copies the page into `bytes` for writing it back, and marks it clean. The flag is
+    /// cleared before the copy, under the frame's lock: a write that comes after the copy
+    /// makes the page dirty again, so it goes to the disk the next time.
+    pub fn take_for_writeback(&self, bytes: &mut [u8]) {
+        let frame = self.frame.lock();
+        self.dirty.store(false, Ordering::Relaxed);
+        frame.read_bytes(0, bytes);
     }
 }
 
@@ -127,6 +133,16 @@ impl PageCache {
             done += count;
         }
         Ok(done)
+    }
+
+    /// The pages changed since they were last written back, by index.
+    pub fn dirty_pages(&self) -> Vec<(u64, Arc<Page>)> {
+        self.pages
+            .lock()
+            .iter()
+            .filter(|(_, page)| page.dirty.load(Ordering::Relaxed))
+            .map(|(index, page)| (*index, page.clone()))
+            .collect()
     }
 
     /// The file is now `size` bytes: pages past the end go, and the rest of the last page is
