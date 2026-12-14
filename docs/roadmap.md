@@ -166,6 +166,22 @@ next one, and tests a part of the system OchraWM will need:
 1. **weston, then sway**: DRM/KMS, evdev input, shared memory between client and compositor
    (`memfd`, `mmap` of shared buffers), the Wayland protocol over Unix sockets.
 
+Working well inside a virtual machine, where most people will first try OchraOS. Goal: the
+mouse moves smoothly in and out of the VM window, the resolution follows the window, and
+drag and drop works in VMware. In this order:
+
+1. **An absolute pointer**: vmmouse (VMware, VirtualBox) and virtio-tablet (QEMU). With it
+   the pointer is wherever the host's is, without grabbing the mouse.
+2. **vmwgfx**, VMware's graphics device (also VirtualBox's VMSVGA), with DRM/KMS.
+3. **open-vm-tools**: resolution following the window, clipboard, drag and drop, clean
+   shutdown from the host.
+4. **spice-vdagent** for QEMU/SPICE: resolution following the window, clipboard.
+5. **VirtualBox Guest Additions**: the same for VirtualBox.
+
+open-vm-tools, spice-vdagent and the userspace half of Guest Additions are Linux programs
+and run unchanged; their kernel halves (the vmmouse and virtio input drivers, vmwgfx,
+`vboxguest`) are OchraOS drivers that offer Linux's interfaces.
+
 ## Stage 7 — Desktop applications
 
 Wine, audio (PipeWire), USB, Arch packages, A/B updates, installer, Ochra Welcome. Ideas
