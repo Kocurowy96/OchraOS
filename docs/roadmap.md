@@ -236,5 +236,12 @@ a journal entry. A track may start earlier when a stage needs part of it.
   OchraOS once stage 6 is done.
 - **Performance and power:** measured, not guessed; budgets checked in CI. Running out of
   memory (OOM killer, `ochra-oomd`, "Force quit", memory compression): `docs/memory.md`.
+  - **A tickless kernel:** today every CPU takes a timer interrupt 100 times a second,
+    even when it has nothing to do. A CPU that idles should sleep until its next timer is
+    due (Linux's `NO_HZ_IDLE`), so it can reach deep sleep states and the battery lasts.
+  - **The kernel's memory budget checked in CI:** the boot test measures what the kernel
+    uses after boot (heap, page tables, caches) and fails over the budget, as the
+    lightness budget in `docs/architecture.md` asks (kernel and init under 64 MB).
+  - **Hibernation**, later: memory written to swap and restored at the next boot.
 - **Security:** Ochra Guard, signing and supply chain (`docs/security.md`), and the
   response to vulnerability reports (`SECURITY.md`).
