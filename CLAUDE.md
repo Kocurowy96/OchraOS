@@ -119,6 +119,8 @@ the machine needed a reboot. On the owner's machine:
      `Co-Authored-By:` trailer.
    - Message: one `-m` per paragraph, each paragraph on a single line, no backticks, `$` or
      `!` inside the quotes.
+   - A pull request description ends with the line `Assisted-by: Claude:<model-id>`, as
+     the commits do (no other attribution line).
 10. **Journal.** Before the session ends, add an entry to `journal/YYYY-MM-DD.md`:
     what was done, what is broken, what is next.
 11. **Language:** every file in the repository is in English. Talk to the owner in Polish.
