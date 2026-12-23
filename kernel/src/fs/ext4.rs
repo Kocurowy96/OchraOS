@@ -39,6 +39,7 @@ use ochra_ext4::{
 use ochra_frame::mm::frames::Frame;
 use ochra_frame::sync::IrqMutex;
 
+use super::Mounted;
 use crate::block::Node;
 use crate::errno::{
     EACCES, EBADMSG, EBUSY, EEXIST, EFBIG, EINVAL, EIO, EISDIR, EMLINK, ENAMETOOLONG, ENOENT,
@@ -126,14 +127,6 @@ struct Closing {
 
 static CLOSING: IrqMutex<Vec<Closing>> = IrqMutex::new(Vec::new());
 
-/// What [`mount`] gives the VFS.
-pub struct Mounted {
-    pub root: InodeRef,
-    pub superblock: Arc<dyn SuperBlock>,
-    /// Read-only, also when writing was asked for but the filesystem is marked read-only.
-    pub read_only: bool,
-}
-
 /// Mounts the filesystem on `node` (named `name` in `/dev`) as `kind` ("ext2", "ext3" or
 /// "ext4"), read-only or for writing. A device already mounted gives the same volume, in
 /// the same mode (`EBUSY` otherwise, as Linux's `get_tree_bdev`).
@@ -150,15 +143,17 @@ pub fn mount(node: Arc<Node>, name: &str, kind: &str, read_only: bool) -> Result
     let _mounting = MOUNTING.lock();
     // A volume unmounted a moment ago must be finished before the disk is read again.
     finish_closed();
+    // Before anything else, also when the disk is mounted already: Linux opens the device
+    // first (`get_tree_bdev`).
+    if !read_only && !node.device.writable() {
+        return Err(EACCES);
+    }
     let device = file::device(u64::from(node.major), u64::from(node.minor));
     let existing = VOLUMES.lock().get(&device).and_then(Weak::upgrade);
     let (volume, fresh) = match existing {
         Some(volume) if volume.read_only != read_only => return Err(EBUSY),
         Some(volume) => (volume, false),
         None => {
-            if !read_only && !node.device.writable() {
-                return Err(EACCES);
-            }
             let disk = Disk {
                 node,
                 name: String::from(name),

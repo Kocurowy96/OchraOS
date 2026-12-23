@@ -35,12 +35,8 @@ use log::{info, warn};
 
 use crate::block::{self, PartitionInfo};
 use crate::errno::{EACCES, EINVAL, ENODEV, ENXIO, Errno};
-use crate::fs::ext4;
+use crate::fs::{self, DISK_FILESYSTEMS};
 use crate::vfs::{self, NewMount};
-
-/// The filesystems on block devices, in the order Linux registers them (its ext4 driver
-/// serves ext3 and ext2 too): what is tried when `rootfstype=` is not given.
-const FILESYSTEMS: [&str; 3] = ["ext3", "ext2", "ext4"];
 
 /// What the kernel command line says about the root.
 pub struct Options<'a> {
@@ -212,7 +208,7 @@ pub fn mount_root(options: &Options) {
     let block = alloc::format!("unknown-block({},{})", number.0, number.1);
     let types: Vec<&str> = match options.types {
         Some(types) => types.split(',').filter(|kind| !kind.is_empty()).collect(),
-        None => FILESYSTEMS.to_vec(),
+        None => DISK_FILESYSTEMS.to_vec(),
     };
 
     let mut read_only = options.read_only;
@@ -239,7 +235,7 @@ pub fn mount_root(options: &Options) {
                     );
                     list_partitions(&nodes);
                     warn!("List of all bdev filesystems:");
-                    for kind in FILESYSTEMS {
+                    for kind in DISK_FILESYSTEMS {
                         warn!(" {kind}");
                     }
                     panic!("VFS: Unable to mount root fs on {block}");
@@ -263,13 +259,13 @@ pub fn mount_root(options: &Options) {
 
 /// Mounts the device `number` as `kind` and makes it the root (Linux's `do_mount_root`).
 fn mount_as(number: (u32, u32), kind: &str, read_only: bool) -> Result<(), Errno> {
-    let kind = *FILESYSTEMS
+    let kind = *DISK_FILESYSTEMS
         .iter()
         .find(|known| **known == kind)
         .ok_or(ENODEV)?;
     let node = block::find_number(number.0, number.1).ok_or(ENXIO)?;
     let name = String::from(node.device.name());
-    let mounted = ext4::mount(node, &name, kind, read_only)?;
+    let mounted = fs::mount_device(node, &name, kind, read_only)?;
     info!(
         "VFS: Mounted root ({kind} filesystem){} on device {}:{}.",
         if mounted.read_only { " readonly" } else { "" },

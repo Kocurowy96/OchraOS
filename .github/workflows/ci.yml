@@ -36,22 +36,33 @@ jobs:
       # No `unsafe` outside frame/ (CLAUDE.md, rule 3).
       - run: cargo xtask check-unsafe
 
-  ext4:
-    name: ext4 crate
+  # The filesystem crates, each with the tools its tests make images with and check them
+  # (fs/*/tests/images.rs): mke2fs, e2fsck, debugfs and dumpe2fs; mkfs.erofs, fsck.erofs and
+  # setfattr.
+  fs:
+    name: ${{ matrix.format }} crate
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - format: ext4
+            tools: e2fsprogs
+          - format: erofs
+            tools: erofs-utils attr
+    env:
+      CRATE: ochra-${{ matrix.format }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The tests build filesystems with mke2fs and check them with e2fsck, debugfs and
-      # dumpe2fs (fs/ext4/tests/images.rs).
-      - name: Install e2fsprogs
+      - name: Install ${{ matrix.tools }}
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends e2fsprogs
+          sudo apt-get install --yes --no-install-recommends ${{ matrix.tools }}
       - run: rustup toolchain install
-      - run: cargo clippy --package ochra-ext4 --all-targets -- -D warnings
-      - run: cargo clippy --package ochra-ext4 --target x86_64-unknown-none -- -D warnings
-      # Also replays every crash the fuzzer found (fs/ext4/fuzz/regressions/).
-      - run: cargo test --package ochra-ext4
+      - run: cargo clippy --package "$CRATE" --all-targets -- -D warnings
+      - run: cargo clippy --package "$CRATE" --target x86_64-unknown-none -- -D warnings
+      # Also replays every crash the fuzzer found (fs/*/fuzz/regressions/).
+      - run: cargo test --package "$CRATE"
 
   test:
     name: build and boot test
@@ -59,12 +70,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # e2fsprogs makes the test disks' ext4 filesystem (mkfs.ext4, debugfs) and checks it
-      # with e2fsck -fn on every build (xtask/src/ext4.rs).
-      - name: Install QEMU, OVMF, the tools to build Limine, sfdisk and e2fsprogs
+      # with e2fsck -fn on every build (xtask/src/ext4.rs); erofs-utils the same for EROFS
+      # (xtask/src/erofs.rs).
+      - name: Install QEMU, OVMF, the tools to build Limine, sfdisk, e2fsprogs and erofs-utils
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends qemu-system-x86 ovmf nasm mtools fdisk \
-            e2fsprogs
+            e2fsprogs erofs-utils
       # GitHub's Linux runners support KVM, but /dev/kvm is not accessible by default.
       # Without it QEMU falls back to plain emulation, which also works, just slower.
       - name: Enable KVM

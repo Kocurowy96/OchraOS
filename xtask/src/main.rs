@@ -8,6 +8,7 @@ mod busybox;
 mod check_unsafe;
 mod cpio;
 mod disk;
+mod erofs;
 mod ext4;
 mod fuzz;
 mod git;
@@ -45,10 +46,10 @@ commands:
                      only those named (boot, usertests, onecpu…), each N times
   check-unsafe       fail if `unsafe` appears in code outside frame/, and check the
                      no-panic rules of the crates in fs/
-  fuzz [target…] [--time SECONDS]
-                     fuzz the ext4 crate (targets: image, patches, writes; 60 s each by
-                     default) with the nightly pinned in fs/ext4/fuzz/
-  fuzz --regression <target> <crash file>
+  fuzz [format [target…]] [--time SECONDS]
+                     fuzz the filesystem crates (ext4: image, patches, writes; erofs: image,
+                     patches; 60 s each by default) with the nightly pinned in fs/*/fuzz/
+  fuzz --regression <format> <target> <crash file>
                      keep a crash the fuzzer found as a regression test
 
 --release builds an optimised kernel without debug output (no addresses in the log).";

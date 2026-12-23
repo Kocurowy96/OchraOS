@@ -24,6 +24,9 @@ Stage 3, files and disks (in progress).
   or `rw`) and starts `/sbin/init` from it, or the program `init=` names. A wrong `root=`
   shows Linux's error messages and the list of every partition with its PARTUUID.
   `cargo xtask run --root` tries it in QEMU, and the README shows it as an animation.
+- EROFS filesystems (the read-only format Linux distributions use for system images) can be
+  mounted and read, and OchraOS boots from one. Compressed ones are refused with a message
+  for now.
 - Disks with ext2, ext3 or ext4 filesystems can be mounted with `mount` and read: files,
   directories (also very large ones with an index), symbolic links and programs on them.
   They can also be mounted for writing (only the QEMU emulator's disks, as with every

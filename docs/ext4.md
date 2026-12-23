@@ -10,7 +10,7 @@ Status: plan accepted 2026-12-12 (decisions in `docs/decisions.md`); P4a (readin
 see "As built in P4a"; P4b1 (writing in the crate) done, see "As built in P4b1"; P4b2 (the
 kernel side of writing, its tests in QEMU and the checks of the written images in CI) done,
 see "As built in P4b2". P4c1 (booting from ext4) done, see "As built in P4c1"; P4c2 (a
-GIF of the boot for the README) is next.
+GIF of the boot for the README) done.
 
 ## Shape
 
@@ -24,8 +24,8 @@ GIF of the boot for the README) is next.
 ```
 
 The format code lives in its own crate, `ochra-ext4` in `fs/ext4/` (`GPL-2.0-only`, part of
-the kernel), not in the kernel crate. Every filesystem crate in `fs/` (EROFS and FAT come
-later) follows the same rules: `no_std`, `forbid(unsafe_code)`, the no-panic lints below, no
+the kernel), not in the kernel crate. Every filesystem crate in `fs/` (EROFS too,
+`docs/erofs.md`; FAT comes later) follows the same rules: `no_std`, `forbid(unsafe_code)`, the no-panic lints below, no
 dependencies, fuzzing. The reason for a separate crate: the kernel only builds for bare metal, and the parser must also
 build on the host so that it can be unit-tested against images from `mkfs.ext4` and fuzzed.
 The crate knows nothing about the kernel. It reads and writes blocks through a small

@@ -237,6 +237,7 @@ pub fn check_disks() {
             "nvme1n2",
             "nvme2n1",
             "nvme2n2",
+            "nvme2n3",
             "sda",
             "sdb",
             "sdb1",

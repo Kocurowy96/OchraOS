@@ -11,6 +11,6 @@ mod walk;
 
 /// The base image, made by `cargo xtask fuzz` with mkfs.ext4 (no binaries in the
 /// repository, rule 6), which passes its path.
-static BASE: &[u8] = include_bytes!(env!("OCHRA_EXT4_FUZZ_BASE"));
+static BASE: &[u8] = include_bytes!(env!("OCHRA_FUZZ_BASE"));
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| walk::exercise(&walk::apply_patches(BASE, data)));

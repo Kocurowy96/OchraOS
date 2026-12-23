@@ -121,7 +121,7 @@ Checklist:
   - [x] P3c: AHCI with MSI; the ext4 partition made by `mkfs.ext4 -d` (every feature given
         with `-O`, fixed UUID, hash seed and time), `e2fsck -fn` in CI; final tests (SATA
         disks next to NVMe, a 2 TiB sparse disk for block numbers above 2^32)
-- [ ] P4: ext2 (read and write), then ext4 (extents, 64bit, flex_bg, metadata checksums),
+- [x] P4: ext2 (read and write), then ext4 (extents, 64bit, flex_bg, metadata checksums),
       writing without the journal (see `docs/decisions.md`); `mount`, `umount2`; the kernel
       mounts `root=`; boot test from ext4 on a virtual NVMe disk; in CI, after the write
       test, `e2fsck -fn` on the image and its contents compared through `debugfs`. Plan in
@@ -145,7 +145,12 @@ Checklist:
           Linux's messages and a panic for a bad `root=`; boot tests from NVMe (written,
           then checked by `e2fsck -fn`) and from SATA (read-only)
     - [x] P4c2: the GIF of the boot for the README (`cargo xtask record`, `art/boot.gif`)
-- [ ] P5: EROFS (read-only)
+- [ ] P5: EROFS (read-only), from `mkfs.erofs` images. Plan in `docs/erofs.md`:
+  - [x] P5a: `ochra-erofs` crate without compression (compact and extended inodes, inline
+        data, chunks, sorted directories), with ext4's rules: every field checked, no
+        panics, fuzzed; `mount -t erofs`, booting from it with `root=`
+  - [ ] P5b: LZ4 with our own decompressor (fuzzed too) and a cache of the last decompressed
+        extent; the boot test from an LZ4 image
 
 ## Stage 4 — Full userspace
 

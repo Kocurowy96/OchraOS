@@ -3,17 +3,18 @@
 //! `mount` and `umount2` (`man 2 mount`, `man 2 umount`): attaching a filesystem at a
 //! directory, and taking it away again.
 //!
-//! What can be mounted: ext2, ext3 and ext4 from a block device (for writing only on a disk
-//! that may be written, `docs/security.md`: elsewhere a mount without `MS_RDONLY` is
-//! `EACCES`, after which `mount(8)` retries read-only, as on Linux), and new instances of tmpfs, procfs and sysfs. Remounting, bind mounts, moving mounts and mount
-//! propagation are not there yet (`EINVAL`, `docs/decisions.md`).
+//! What can be mounted: ext2, ext3, ext4 and EROFS from a block device (for writing only on
+//! a disk that may be written, `docs/security.md`: elsewhere a mount without `MS_RDONLY` is
+//! `EACCES`, after which `mount(8)` retries read-only, as on Linux), and new instances of
+//! tmpfs, procfs and sysfs. Remounting, bind mounts, moving mounts and mount propagation are
+//! not there yet (`EINVAL`, `docs/decisions.md`).
 
 use alloc::string::String;
 
 use super::paths::{AT_FDCWD, credentials, lookup, read_path};
 use super::{SyscallResult, read_string};
 use crate::errno::{EFAULT, EINVAL, ENODEV, ENOTBLK, ENXIO, EPERM, Errno};
-use crate::fs::{ext4, procfs, sysfs, tmpfs};
+use crate::fs::{self, ext4, procfs, sysfs, tmpfs};
 use crate::vfs::{self, NewMount, Unmount, mode};
 
 /// `mount` flags (`include/uapi/linux/mount.h`).
@@ -82,6 +83,7 @@ pub fn mount(source: u64, target: u64, kind: u64, flags: u64, data: u64) -> Sysc
         "ext2" => mount_disk("ext2", source, read_only, &data)?,
         "ext3" => mount_disk("ext3", source, read_only, &data)?,
         "ext4" => mount_disk("ext4", source, read_only, &data)?,
+        "erofs" => mount_disk("erofs", source, read_only, &data)?,
         "tmpfs" => NewMount {
             read_only,
             source: source.unwrap_or_default(),
@@ -95,14 +97,14 @@ pub fn mount(source: u64, target: u64, kind: u64, flags: u64, data: u64) -> Sysc
     Ok(0)
 }
 
-/// An ext2/3/4 filesystem on the block device at the path `source`.
+/// A filesystem of type `kind` on the block device at the path `source`.
 fn mount_disk(
     kind: &'static str,
     source: Option<String>,
     read_only: bool,
     data: &str,
 ) -> Result<NewMount, Errno> {
-    // Linux's ext4 refuses options it does not know; OchraOS knows none yet.
+    // Linux's ext4 and EROFS refuse options they do not know; OchraOS knows none yet.
     if !data.is_empty() {
         return Err(EINVAL);
     }
@@ -114,7 +116,7 @@ fn mount_disk(
     let (major, minor) = crate::file::major_minor(device.rdev);
     let node = crate::block::find_number(major as u32, minor as u32).ok_or(ENXIO)?;
     let name = String::from(node.device.name());
-    let mounted = ext4::mount(node, &name, kind, read_only)?;
+    let mounted = fs::mount_device(node, &name, kind, read_only)?;
     Ok(NewMount {
         root: mounted.root,
         kind,

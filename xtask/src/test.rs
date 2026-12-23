@@ -77,12 +77,15 @@ const BOOT: &[&str] = &[
     "nvme1n1: GPT (backup header), 3 partitions",
     "nvme1n2: no partitions",
     // The filesystems `/checks/write` changes (`written.rs`): ext4 on nvme2's first
-    // namespace, one marked read-only on its second, and ext2 on SATA port 4.
+    // namespace, one marked read-only on its second, and ext2 on SATA port 4. The EROFS
+    // disk is nvme2's third namespace (`erofs.rs`).
     "nvme2: QEMU NVMe Ctrl (serial OCHRA-DISK-2",
     "nvme2n1: 32768 blocks of 512 bytes (16 MiB), writable",
     "nvme2n2: 8192 blocks of 512 bytes (4 MiB), writable",
+    "nvme2n3: 16384 blocks of 512 bytes (8 MiB), writable",
     "nvme2n1: no partitions",
     "nvme2n2: no partitions",
+    "nvme2n3: no partitions",
     // The q35 machine's SATA controller: the boot image on port 0, then the test disks; the
     // second one has a model other than QEMU's.
     "ahci0: AHCI 1.0, 6 ports implemented",
@@ -102,7 +105,7 @@ const BOOT: &[&str] = &[
     "sdc: GPT (primary header), 3 partitions",
     "sdd: no partitions",
     "sde: no partitions",
-    "storage: 22 block devices",
+    "storage: 23 block devices",
     "self-test random: ok",
     "self-test frames: ok",
     "self-test heap: ok",
@@ -159,6 +162,7 @@ const CASES: &[Case] = &[
             " 259        8 2164260864 nvme1n2",
             " 259        9      16384 nvme2n1",
             " 259       10       4096 nvme2n2",
+            " 259       11       8192 nvme2n3",
             "   8        0      65536 sda",
             "   8       16      65536 sdb",
             "   8       17      16384 sdb1",
@@ -172,6 +176,7 @@ const CASES: &[Case] = &[
             "   8       64      16384 sde",
             "blockdev: all 180 checks passed",
             "ext4: all checks passed (",
+            "erofs: all checks passed (",
             "/dev/sdc3 on /tmp/mnt type ext4 (ro)",
             "init: mounted one inode, many names, 5000 files",
             "write (nvme2n1, ext4): all ",
@@ -441,6 +446,27 @@ const CASES: &[Case] = &[
         ],
         anywhere: &["boot finished, idling"],
     },
+    // The root on EROFS, asked for writing: mounted, but read-only, as on Linux. The type is
+    // found by trying each.
+    Case {
+        name: "rooterofs",
+        command_line: "root=/dev/nvme2n3 rw",
+        qemu_args: &[],
+        initramfs: false,
+        expected: &[
+            "VFS: Mounted root (erofs filesystem) readonly on device 259:11.",
+            "started /sbin/init as process 1",
+            "init: root /dev/root / erofs ro 0 0",
+            "Hello from musl",
+            "init: /bin/hello from the root disk exited with status 0",
+            "init: mounted on / /dev /dev/pts /tmp /proc /sys",
+            "init: the root disk is read-only",
+            "init: checks done",
+            "init: starting a shell",
+            "shell on the root disk 42",
+        ],
+        anywhere: &["boot finished, idling"],
+    },
     // A `root=` that names no device: Linux's messages, every partition with its PARTUUID
     // to choose from, and a panic.
     Case {
@@ -461,6 +487,7 @@ const CASES: &[Case] = &[
             " ext3",
             " ext2",
             " ext4",
+            " erofs",
             "KERNEL PANIC",
             "VFS: Unable to mount root fs on unknown-block(0,0)",
         ],
@@ -491,7 +518,7 @@ const CASES: &[Case] = &[
         expected: &[
             "List of all partitions:",
             "  103:00001      16384 nvme0n1p1 4f434852-4100-4000-8000-000000000001",
-            "No filesystem could mount root, tried:  ext3 ext2 ext4",
+            "No filesystem could mount root, tried:  ext3 ext2 ext4 erofs",
             "KERNEL PANIC",
             "VFS: Unable to mount root fs on \"/dev/nvme0n1p1\" or unknown-block(259,1)",
         ],
@@ -614,6 +641,15 @@ const TYPING: &[Typing] = &[
     },
     Typing {
         case: "rootsata",
+        steps: &[Keys {
+            after: "init: starting a shell",
+            delay: NOW,
+            keys: "echo shell on the root disk $((6 * 7))\r",
+        }],
+        until: &["shell on the root disk 42", "idling"],
+    },
+    Typing {
+        case: "rooterofs",
         steps: &[Keys {
             after: "init: starting a shell",
             delay: NOW,

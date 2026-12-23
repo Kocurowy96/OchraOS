@@ -96,7 +96,7 @@ pub fn command(image: &Path, disks: &Disks) -> Result<Command> {
         .args(["-device", "nvme-ns,drive=nvme1n2,bus=nvmectl1,nsid=2"]);
     // A third controller, QEMU's own (so writable), with the filesystems of the boot test
     // (`written.rs`): the ext4 one `/checks/write` changes as namespace 1, the one marked
-    // read-only as namespace 2.
+    // read-only as namespace 2; and the EROFS one (`erofs.rs`) as namespace 3.
     qemu.arg("-drive")
         .arg(format!(
             "if=none,id=nvme2,format=raw,file={}",
@@ -111,7 +111,16 @@ pub fn command(image: &Path, disks: &Disks) -> Result<Command> {
             "if=none,id=nvme2n2,format=raw,file={}",
             disks.marked.disk.display()
         ))
-        .args(["-device", "nvme-ns,drive=nvme2n2,bus=nvmectl2,nsid=2"]);
+        .args([
+            "-device",
+            "nvme-ns,drive=nvme2n2,bus=nvmectl2,nsid=2",
+            "-drive",
+        ])
+        .arg(format!(
+            "if=none,id=nvme2n3,format=raw,file={}",
+            disks.erofs.disk.display()
+        ))
+        .args(["-device", "nvme-ns,drive=nvme2n3,bus=nvmectl2,nsid=3"]);
     // The q35 machine's own SATA controller (ICH9 AHCI): the boot image on port 0, the
     // firmware boots from it; the test disks on ports 1 and 2, the large disk on port 3,
     // and the ext2 filesystem `/checks/write` changes on port 4. The models of ports 1 and

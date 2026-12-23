@@ -2,12 +2,46 @@
 
 //! Filesystems: the implementations of the VFS's [`Inode`](crate::vfs::Inode).
 
+pub mod erofs;
 pub mod ext4;
 pub mod procfs;
 pub mod root;
 pub mod synthetic;
 pub mod sysfs;
 pub mod tmpfs;
+
+use alloc::sync::Arc;
+
+use crate::block::Node;
+use crate::errno::{ENODEV, Errno};
+use crate::vfs::{InodeRef, SuperBlock};
+
+/// A filesystem on a block device, ready for the VFS to attach.
+pub struct Mounted {
+    pub root: InodeRef,
+    pub superblock: Arc<dyn SuperBlock>,
+    /// Read-only, also when writing was asked for but the filesystem cannot be written.
+    pub read_only: bool,
+}
+
+/// The types of filesystem a block device can hold, in the order Linux registers them (its
+/// ext4 driver serves ext3 and ext2 too).
+pub const DISK_FILESYSTEMS: [&str; 4] = ["ext3", "ext2", "ext4", "erofs"];
+
+/// Mounts the filesystem on `node` (named `name` in `/dev`) as `kind`, one of
+/// [`DISK_FILESYSTEMS`] (`ENODEV` otherwise), read-only or for writing.
+pub fn mount_device(
+    node: Arc<Node>,
+    name: &str,
+    kind: &str,
+    read_only: bool,
+) -> Result<Mounted, Errno> {
+    match kind {
+        "ext2" | "ext3" | "ext4" => ext4::mount(node, name, kind, read_only),
+        "erofs" => erofs::mount(node, name, read_only),
+        _ => Err(ENODEV),
+    }
+}
 
 /// How often the `writeback` task writes changes to the disks.
 const WRITEBACK_INTERVAL_NS: u64 = 5 * crate::time::NANOSECONDS_PER_SECOND;

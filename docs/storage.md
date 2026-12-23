@@ -242,6 +242,7 @@ The test machine (`xtask/src/qemu.rs`):
 | `nvme1`, namespace 2 (`nvme1n2`) | the large disk, QEMU `readonly=on` | no |
 | `nvme2`, namespace 1 (`nvme2n1`) | ext4 for `/checks/write` (`docs/ext4.md`), no partition table | yes |
 | `nvme2`, namespace 2 (`nvme2n2`) | ext2 marked read-only, no partition table | yes |
+| `nvme2`, namespace 3 (`nvme2n3`) | EROFS (`docs/erofs.md`), no partition table | yes, but nothing ever writes it |
 | SATA port 0 (`sda`) | the boot image (FAT32, no partition table) | yes ("QEMU HARDDISK") |
 | SATA port 1 (`sdb`) | fresh copy of the test disk | yes ("QEMU HARDDISK") |
 | SATA port 2 (`sdc`) | fresh copy of the test disk, model "OCHRA FOREIGN DISK" | no |

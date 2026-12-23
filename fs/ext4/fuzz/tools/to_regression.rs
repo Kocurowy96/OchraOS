@@ -9,7 +9,7 @@ mod walk;
 
 use std::process::ExitCode;
 
-static BASE: &[u8] = include_bytes!(env!("OCHRA_EXT4_FUZZ_BASE"));
+static BASE: &[u8] = include_bytes!(env!("OCHRA_FUZZ_BASE"));
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();

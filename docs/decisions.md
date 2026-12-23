@@ -4,6 +4,10 @@ Short record of what was decided and why. Newest first.
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| 2026-12-23 | P5 (EROFS) in two pitstops: P5a without compression, P5b with LZ4, then the tag `stage-3`. LZ4 is the only algorithm; its decompressor is our own code, in `ochra-erofs` | measured on `/usr/lib/qt6`: 258 MB plain, 142 LZ4, 111 LZ4HC with 64 KiB clusters, 112 zstd with 64 KiB clusters; so LZ4 loses nothing here and is by far the simplest to decompress and to check |
+| 2026-12-23 | erofs-utils (`mkfs.erofs`, `fsck.erofs`) and `setfattr` are test tools, as e2fsprogs is; options are limited to those that 1.7 (CI) and 1.9 (the owner's machine) both have | an independent implementation judges ours; nothing of them goes into the kernel or the boot image |
+| 2026-12-23 | An EROFS feature Linux knows and OchraOS does not read is `EOPNOTSUPP` with a line in the log; one Linux does not know either is `EINVAL` | what Linux answers when it was built without the feature, so the two cases can be told apart |
+| 2026-12-23 | `fs/testing/` holds the code the tests and fuzz targets of the crates in `fs/` share, included with `#[path]`; it is not a crate | the crates in `fs/` have no dependencies, not even on each other |
 | 2026-12-23 | Debug builds are compiled with `opt-level = 1`; debug assertions and overflow checks stay on | the tests boot debug builds, and unoptimised code made scanning directories and their checksums about five times slower: the `boot` test took 85 of its 90 s in CI |
 | 2026-12-23 | `/checks/write` runs only when the kernel command line has `ochra.checks=write` (the `boot` test); `/init` reads it from the new `/proc/cmdline` | the other tests stop QEMU at any moment: on one CPU that was in the middle of a write, and the check that their disks did not change failed in CI |
 | 2026-12-14 | The boot GIF (`art/boot.gif`) is made by `cargo xtask record` from a text recording kept beside it (`art/boot.cast`, asciicast v3); binary files carry their licence in a `<file>.license` beside them (REUSE) | rule 6: the GIF is explained and can be made again from the repository; a GIF or JSON lines cannot hold an SPDX comment |

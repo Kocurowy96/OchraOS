@@ -109,13 +109,14 @@ echo "init: /tmp holds $(ls -a /tmp | wc -l) entries again"
 cd /
 
 # Disks, when the test disks of `cargo xtask` are there: the partitions the kernel found, the
-# block device files (/checks/blockdev checks its own results), the ext4 filesystem on them
-# mounted (/checks/ext4, the same), and the pattern partition of every test disk (NVMe and
+# block device files (/checks/blockdev checks its own results), the ext4 and EROFS
+# filesystems on them mounted (/checks/ext4 and /checks/erofs, the same), and the pattern partition of every test disk (NVMe and
 # SATA) read whole through /dev, whose checksums xtask compares with the disk image.
 if [ -e /dev/nvme0n1p1 ]; then
     cat /proc/partitions
     /checks/blockdev
     /checks/ext4
+    /checks/erofs
     # The same filesystem on the foreign SATA disk through BusyBox's mount, which retries
     # read-only after EACCES (the kernel never writes that disk), and lists the mounts from
     # /proc/mounts.

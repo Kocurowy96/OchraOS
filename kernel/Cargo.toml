@@ -23,6 +23,7 @@ selftest = ["ochra-frame/selftest"]
 
 [dependencies]
 log = { version = "0.4", default-features = false }
+ochra-erofs = { path = "../fs/erofs" }
 ochra-ext4 = { path = "../fs/ext4" }
 ochra-frame = { path = "../frame" }
 

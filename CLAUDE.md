@@ -45,7 +45,7 @@ Between pitstops, stop right away only when:
 ```
 kernel/     the kernel crate (no_std, target x86_64-unknown-none), safe Rust only
 frame/      ochra-frame: boot entry, arch code, drivers' register access — all low-level unsafe
-fs/         filesystem formats as no_std crates (fs/ext4; later fs/erofs, fs/fat): no unsafe,
+fs/         filesystem formats as no_std crates (fs/ext4, fs/erofs; later fs/fat): no unsafe,
             no panics, no dependencies, fuzzed on the host (fs/*/fuzz/)
 xtask/      build / run / test helper, used as `cargo xtask <cmd>`
 art/        artwork (SVG mascots), the boot GIF and its recording (cargo xtask record)
@@ -66,8 +66,10 @@ cargo xtask record   # record the boot from ext4: art/boot.cast (asciinema), art
 cargo xtask test     # boot in QEMU headless and check the serial log
 cargo xtask test onecpu --repeat 20  # only the named cases, each N times (flaky hunts)
 cargo xtask check-unsafe  # fail if `unsafe` appears in code outside frame/
-cargo xtask fuzz --time 600  # fuzz the ext4 crate, reading and writing (pinned nightly + cargo-fuzz 0.13.2)
+cargo xtask fuzz --time 600  # fuzz the ext4 and EROFS crates (pinned nightly + cargo-fuzz 0.13.2)
+cargo xtask fuzz erofs patches  # only one format, or only the named targets
 cargo test -p ochra-ext4  # host tests of the ext4 crate (images from mkfs, regressions)
+cargo test -p ochra-erofs  # the same for the EROFS crate
 ```
 
 The owner's machine is Garuda Linux (Arch-based). OVMF lives in `/usr/share/edk2/x64/`.
@@ -135,6 +137,7 @@ the machine needed a reboot. On the owner's machine:
 - `docs/releases.md` — channels, versioning, codenames, the release pipeline
 - `docs/vfs.md` — the VFS: inodes, dentries, mounts, page cache, permissions, locking
 - `docs/ext4.md` — ext2/ext4: parsing untrusted images, htree, checksums, fuzzing
+- `docs/erofs.md` — EROFS: the format in short, what is refused, tests, the LZ4 plan
 - `docs/memory.md` — running out of memory: OOM killer, `ochra-oomd`, ideas from macOS (plan)
 - `docs/decisions.md` — log of design decisions
 - `CONTRIBUTING.md` — DCO, AI-assisted contributions, code style

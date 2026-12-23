@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Every crash the fuzzer found, kept as text in `fuzz/regressions/` and replayed by the
+//! ordinary `cargo test` (on stable, without the fuzzer). `cargo xtask fuzz --regression`
+//! adds them.
+
+#![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
+
+mod walk;
+
+use std::path::Path;
+
+#[test]
+fn crashes_found_by_the_fuzzer_stay_fixed() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/regressions");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "txt"))
+        .collect();
+    files.sort();
+    for file in files {
+        let image = walk::from_text(&std::fs::read_to_string(&file).unwrap());
+        eprintln!("replaying {}", file.display());
+        walk::exercise(&image);
+    }
+}

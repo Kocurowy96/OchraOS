@@ -17,21 +17,23 @@ You need:
 - for building Limine from source: `gcc`, GNU `ld`, `make`, `nasm`, `curl`, `tar`,
 - `mtools` for writing the FAT boot image,
 - `sfdisk` (util-linux) for the partition tables of the test disks,
-- e2fsprogs 1.47 or newer (`mkfs.ext4`, `debugfs`, `e2fsck`) for their ext4 filesystem.
+- e2fsprogs 1.47 or newer (`mkfs.ext4`, `debugfs`, `e2fsck`) for their ext4 filesystem,
+- erofs-utils 1.7 or newer (`mkfs.erofs`, `fsck.erofs`) for their EROFS filesystem,
+- `setfattr` (attr) for `cargo test -p ochra-erofs`.
 
 For `cargo xtask fuzz` (fuzzing the filesystem parsers in `fs/`) also:
 
-- the nightly compiler pinned in `fs/ext4/fuzz/rust-toolchain.toml` (rustup installs it
+- the nightly compiler pinned in `fs/*/fuzz/rust-toolchain.toml` (rustup installs it
   when a command runs there; it is used for nothing else),
 - `cargo install cargo-fuzz --version 0.13.2 --locked`.
 
-A crash it finds is kept as a regression test with `cargo xtask fuzz --regression <target>
-<file>`, which `cargo test -p ochra-ext4` then replays.
+A crash it finds is kept as a regression test with `cargo xtask fuzz --regression <format>
+<target> <file>`, which `cargo test -p ochra-<format>` then replays.
 
 On Arch / Garuda:
 
 ```
-sudo pacman -S --needed qemu-system-x86 edk2-ovmf gcc make nasm mtools curl util-linux e2fsprogs
+sudo pacman -S --needed qemu-system-x86 edk2-ovmf gcc make nasm mtools curl util-linux e2fsprogs erofs-utils attr
 ```
 
 ## Code style

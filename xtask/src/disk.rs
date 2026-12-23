@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::tree::Tree;
-use crate::{Result, ext4, step, written};
+use crate::{Result, erofs, ext4, step, written};
 
 /// Disk size: 64 MiB in 512-byte sectors.
 const SECTOR: u64 = 512;
@@ -108,6 +108,9 @@ pub struct Disks {
     pub write_ext4: DiskCopy,
     pub write_ext2: DiskCopy,
     pub marked: DiskCopy,
+    /// The EROFS filesystem (`erofs.rs`), on `nvme2n3`: a disk the kernel may write, but
+    /// never has a reason to.
+    pub erofs: DiskCopy,
 }
 
 /// A disk image QEMU gets, and the template every boot starts from.
@@ -143,6 +146,7 @@ impl Disks {
             &self.write_ext4,
             &self.write_ext2,
             &self.marked,
+            &self.erofs,
         ] {
             copy.refresh()?;
         }
@@ -151,7 +155,7 @@ impl Disks {
 
     /// Checks the filesystems of the boot test after a boot (`written.rs`): what
     /// `/checks/write` left on the two writable ones if it ran (`written`), or that they
-    /// did not change; and that the one marked read-only never changes.
+    /// did not change; and that the one marked read-only and the EROFS one never change.
     pub fn check_filesystems(&self, written: bool) -> std::result::Result<(), String> {
         written::check_disk(
             &written::EXT4,
@@ -170,7 +174,8 @@ impl Disks {
             &self.marked.template,
             &self.marked.disk,
             false,
-        )
+        )?;
+        compare(&self.erofs.disk, &self.erofs.template, false, None)
     }
 
     /// Checks, after a boot whose write tests ran, that the writable disks differ from the
@@ -401,6 +406,7 @@ pub fn build(dir: &Path, tree: &Tree) -> Result<Disks> {
     for spec in [&written::EXT4, &written::EXT2, &written::MARKED] {
         written::build(spec, dir)?;
     }
+    erofs::build(dir)?;
     disks.refresh()?;
     Ok(disks)
 }
@@ -422,6 +428,7 @@ impl Disks {
             write_ext4: DiskCopy::new(dir.join(written::EXT4.file)),
             write_ext2: DiskCopy::new(dir.join(written::EXT2.file)),
             marked: DiskCopy::new(dir.join(written::MARKED.file)),
+            erofs: DiskCopy::new(dir.join("erofs.img")),
         }
     }
 }

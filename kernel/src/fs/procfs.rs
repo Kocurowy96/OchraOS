@@ -624,11 +624,11 @@ fn cpuinfo() -> Result<String, Errno> {
 }
 
 /// `/proc/filesystems`: the kinds of filesystems the kernel has (`nodev`: not on a disk).
+/// `mount` without `-t` tries those on disks in this order.
 fn filesystems() -> Result<String, Errno> {
-    Ok(["tmpfs", "proc", "sysfs", "devpts"]
-        .iter()
-        .map(|kind| format!("nodev\t{kind}\n"))
-        .collect())
+    let without_disk = ["tmpfs", "proc", "sysfs", "devpts"].map(|kind| format!("nodev\t{kind}\n"));
+    let on_disk = super::DISK_FILESYSTEMS.map(|kind| format!("\t{kind}\n"));
+    Ok(without_disk.into_iter().chain(on_disk).collect())
 }
 
 /// `/proc/meminfo`: physical memory, in kB, as Linux formats it.

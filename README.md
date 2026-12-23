@@ -38,11 +38,11 @@ Wine and Proton.
 | Memory | own page tables, frame allocator and heap, guard pages, per-process address spaces |
 | CPUs | SMP, local APIC and timer on every CPU, preemptive scheduler |
 | Processes | `fork`, `execve` of static ELF programs (PIE or not), `wait4`, signals, sessions and job control |
-| Files | VFS with a page cache, tmpfs, procfs, sysfs, initramfs, pipes, terminals with termios; ext2, ext3 and ext4, read and written (`mount`, `umount`; only QEMU's disks are written); booting from ext4 (`root=`) |
+| Files | VFS with a page cache, tmpfs, procfs, sysfs, initramfs, pipes, terminals with termios; ext2, ext3 and ext4, read and written (`mount`, `umount`; only QEMU's disks are written); EROFS without compression, read-only; booting from either (`root=`) |
 | Disks | ACPI, PCI, NVMe (MSI-X interrupts) and SATA through AHCI (MSI), reads and writes, GPT partitions, block cache, `/dev/nvme*` and `/dev/sd*` |
 | Userspace | BusyBox shell and tools on musl, with Ctrl-C, Ctrl-Z, `jobs` and `fg` |
 
-Next: EROFS (stage 3), then dynamic glibc programs, threads and `epoll` (stage 4).
+Next: EROFS with LZ4 compression (stage 3), then dynamic glibc programs, threads and `epoll` (stage 4).
 
 ## How it fits together
 
@@ -50,7 +50,7 @@ Next: EROFS (stage 3), then dynamic glibc programs, threads and `epoll` (stage 4
 flowchart TB
     user["Userspace: unchanged Linux programs<br/>BusyBox and musl today, glibc and Wayland apps later"]
     kernel["kernel/: system calls, processes, VFS, page cache, drivers' logic<br/>safe Rust only (forbid unsafe_code)"]
-    fs["fs/ext4: filesystem formats<br/>no unsafe, no panics, fuzzed"]
+    fs["fs/ext4, fs/erofs: filesystem formats<br/>no unsafe, no panics, fuzzed"]
     frame["frame/ (ochra-frame): boot, CPU, page tables, interrupts, registers<br/>all of the unsafe code, each block with a SAFETY comment"]
     hw[("Hardware, or QEMU")]
 
@@ -101,10 +101,12 @@ You need Linux on x86_64 and:
   installed by itself),
 - QEMU (`qemu-system-x86_64`) and OVMF (UEFI firmware for QEMU),
 - GCC, make, git, curl and tar (to build musl, BusyBox and Limine from source),
-- `sfdisk` (util-linux) and e2fsprogs 1.47 or newer for the test disks, and coreutils.
+- `sfdisk` (util-linux), e2fsprogs 1.47 or newer and erofs-utils 1.7 or newer for the test
+  disks, and coreutils.
 
-On Arch: `pacman -S qemu-full edk2-ovmf gcc make git curl util-linux e2fsprogs`. On Debian
-or Ubuntu: `apt install qemu-system-x86 ovmf gcc make git curl fdisk e2fsprogs`.
+On Arch: `pacman -S qemu-full edk2-ovmf gcc make git curl util-linux e2fsprogs erofs-utils`. On
+Debian or Ubuntu: `apt install qemu-system-x86 ovmf gcc make git curl fdisk e2fsprogs
+erofs-utils`.
 
 ```bash
 cargo xtask run
@@ -123,10 +125,10 @@ window to stop it.
 | `cargo xtask test` | boots in QEMU without a window, many times, and checks the log (self-tests, crash reports, Linux ABI comparison) |
 | `cargo xtask test boot --repeat 5` | only the named test cases, each booted N times |
 | `cargo xtask check-unsafe` | fails if `unsafe` appears outside `frame/`, and checks the rules of the crates in `fs/` |
-| `cargo xtask fuzz --time 600` | fuzzes the ext4 crate, reading and writing (needs `cargo-fuzz`; see below) |
+| `cargo xtask fuzz --time 600` | fuzzes the ext4 and EROFS crates, 10 minutes per target (`fuzz erofs` for one of them; needs `cargo-fuzz`; see below) |
 | `cargo xtask record` | records the boot from ext4 into `art/boot.cast` and `art/boot.gif` (needs asciinema 3 and agg; see [art/](art/README.md)) |
 
-Fuzzing needs the nightly compiler pinned in `fs/ext4/fuzz/rust-toolchain.toml` (rustup
+Fuzzing needs the nightly compiler pinned in `fs/*/fuzz/rust-toolchain.toml` (rustup
 installs it there by itself) and `cargo install cargo-fuzz --version 0.13.2 --locked`.
 Nothing it builds goes into OchraOS.
 
@@ -135,7 +137,7 @@ Nothing it builds goes into OchraOS.
 ```text
 kernel/     the kernel (no_std, safe Rust only)
 frame/      ochra-frame: boot entry, CPU and memory code, register access (all the unsafe)
-fs/         filesystem formats (ext4) as crates without unsafe code or panics, fuzzed
+fs/         filesystem formats (ext4, EROFS) as crates without unsafe code or panics, fuzzed
 xtask/      build, run and test helper (cargo xtask)
 userspace/  /init script, BusyBox configuration, test programs
 art/        mascots (SVG) and the boot GIF, with the recording it is made from

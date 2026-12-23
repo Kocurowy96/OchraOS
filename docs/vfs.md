@@ -131,8 +131,8 @@ Rules that prevent deadlocks:
 `getdents64` returns entries with an offset cookie (`d_off`) that later calls continue from.
 tmpfs gives every entry a stable cookie at creation (an increasing counter), so entries
 created or removed during a listing neither repeat nor hide others; `.` and `..` are 1 and
-2. ext2/ext4 use the byte offset within the directory, as Linux does (hashed `dir_index`
-directories are read linearly, which is still correct).
+2. ext2/ext4 and EROFS use the byte offset within the directory, as Linux does (hashed
+`dir_index` directories are read linearly, which is still correct).
 
 ## Time
 
@@ -250,7 +250,8 @@ and what is still missing:
   memory).
 - **Unmounting** does not fail when writing back does (the mount is gone already, as on
   Linux); the filesystem logs the error.
-- **`mount(2)`** mounts ext2/3/4 for writing (`docs/ext4.md`).
+- **`mount(2)`** mounts ext2/3/4 for writing (`docs/ext4.md`), and since P5a EROFS, always
+  read-only (`docs/erofs.md`).
 
 ## As built in P4c
 
@@ -268,7 +269,8 @@ The root disk, as Linux's `prepare_namespace` and `kernel_init` (`init/do_mounts
   Linux, with a warning Linux does not give. `UUID=` names a filesystem; on Linux an
   initramfs resolves it, and the kernel says so and suggests `PARTUUID=`.
 - **Mounting.** Read-only unless `rw` is given (`ro` is the default, as on Linux). Each type
-  of `rootfstype=` in turn, or every block filesystem in Linux's order (ext3, ext2, ext4);
+  of `rootfstype=` in turn, or every block filesystem in Linux's order (ext3, ext2, ext4,
+  erofs);
   a type that does not fit (`EINVAL`) or a disk that may not be written (`EACCES`) moves
   on to the next, and a writable mount that found none tries again read-only. So `rw` on
   a disk that is not QEMU's mounts it read-only (`docs/security.md`). The log says
@@ -282,7 +284,7 @@ The root disk, as Linux's `prepare_namespace` and `kernel_init` (`init/do_mounts
   device "…" or unknown-block(0,0): error -6` and the list of every disk and partition
   with its size and PARTUUID (Linux's `printk_all_partitions`, with the driver's name for
   disks) when the device is not found; `No filesystem could mount root, tried:  ext3 ext2
-  ext4` when no type mounts it.
+  ext4 erofs` when no type mounts it.
 - **`rootwait`** is accepted and changes nothing: every disk is found before init starts,
   so there is nothing to wait for. Linux would wait for a device that never comes.
 

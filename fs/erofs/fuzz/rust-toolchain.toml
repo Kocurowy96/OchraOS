@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# The one exception to rule 7 (docs/decisions.md, 2026-12-12): libFuzzer's instrumentation
+# (-Z sanitizer, -C passes=sancov) needs a nightly compiler. It is pinned to a date like
+# the stable toolchain, and it builds only this fuzzing crate: nothing from here goes into
+# the kernel or the image.
+
+[toolchain]
+channel = "nightly-2026-11-26"
+profile = "minimal"

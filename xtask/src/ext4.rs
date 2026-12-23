@@ -88,7 +88,7 @@ pub const CONFIG: &str = "\
 /// of the image file.
 pub fn build(tree: &Tree, dir: &Path) -> Result<PathBuf> {
     step("creating the ext4 filesystem");
-    let files = dir.join("ext4-files");
+    let files = files(dir);
     if files.exists() {
         std::fs::remove_dir_all(&files)?;
     }
@@ -127,6 +127,12 @@ pub fn build(tree: &Tree, dir: &Path) -> Result<PathBuf> {
 
     check(&image)?;
     Ok(image)
+}
+
+/// Where [`build`] leaves the files it makes the filesystem from; the EROFS test disk is
+/// made from the same ones (`erofs.rs`).
+pub fn files(dir: &Path) -> PathBuf {
+    dir.join("ext4-files")
 }
 
 /// Gives a directory index to every directory longer than a block: `mkfs -d` writes them
