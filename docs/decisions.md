@@ -4,6 +4,8 @@ Short record of what was decided and why. Newest first.
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| 2026-12-23 | Debug builds are compiled with `opt-level = 1`; debug assertions and overflow checks stay on | the tests boot debug builds, and unoptimised code made scanning directories and their checksums about five times slower: the `boot` test took 85 of its 90 s in CI |
+| 2026-12-23 | `/checks/write` runs only when the kernel command line has `ochra.checks=write` (the `boot` test); `/init` reads it from the new `/proc/cmdline` | the other tests stop QEMU at any moment: on one CPU that was in the middle of a write, and the check that their disks did not change failed in CI |
 | 2026-12-14 | `root=` takes only the forms Linux's kernel knows (`/dev/…`, `PARTUUID=`, `PARTLABEL=`, `major:minor`); `UUID=` gets a message that an initramfs resolves it. The path through an initramfs and `switch_root` comes in stage 4 with mkinitcpio | rule 2: on Linux `root=UUID=` works only through an initramfs (`blkid`, then `switch_root`), which needs `MS_MOVE`, `chroot` and `statfs(2)` |
 | 2026-12-14 | Each copy of the test disk has GUIDs of its own (disk number and partition number in the last digits) | duplicate PARTUUIDs are a situation the tests must not depend on: `root=PARTUUID=` must name one partition |
 | 2026-12-14 | The root disk replaces the tmpfs at `/` and the kernel's mounts (`/dev`, `/dev/pts`, `/tmp`, `/proc`, `/sys`) are attached again on it; a failed root mount panics after Linux's messages and the list of partitions with their PARTUUIDs | the same result as Linux's mount on `/root`, move and `chroot` while no process exists yet; the messages are what people search for, and the list shows the right `root=` |

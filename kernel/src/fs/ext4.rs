@@ -50,8 +50,8 @@ use crate::vfs::{
     DirectoryEntry, Inode, InodeRef, Metadata, NewNode, PageCache, SuperBlock, Timestamp, mode,
 };
 
-/// Entries `read_directory` hands out per call: `getdents64` asks again for the rest, so a
-/// huge directory is not listed whole for every call.
+/// The most entries `read_directory` hands out per call, however large the caller's buffer:
+/// `getdents64` asks again for the rest, so a huge directory is never listed whole at once.
 const ENTRIES_PER_CALL: usize = 1024;
 /// The bytes of one page of the page cache.
 const PAGE: usize = 4096;
@@ -742,7 +742,8 @@ impl Inode for Ext4Inode {
     /// The entries from byte `after` of the directory on: an entry's cookie is where the
     /// next one starts, as Linux's (`docs/vfs.md`). Names that are not UTF-8 cannot be
     /// looked up in the VFS yet, so they are left out.
-    fn read_directory(&self, after: u64) -> Result<Vec<DirectoryEntry>, Errno> {
+    fn read_directory(&self, after: u64, limit: usize) -> Result<Vec<DirectoryEntry>, Errno> {
+        let limit = limit.min(ENTRIES_PER_CALL);
         let mut entries = Vec::new();
         let filesystem = self.volume.lock();
         filesystem
@@ -758,7 +759,7 @@ impl Inode for Ext4Inode {
                         name: String::from(name),
                     });
                 }
-                entries.len() < ENTRIES_PER_CALL
+                entries.len() < limit
             })
             .map_err(|problem| self.volume.errno(problem))?;
         Ok(entries)

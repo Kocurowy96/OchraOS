@@ -50,8 +50,9 @@ use crate::sync::IrqMutex;
 use crate::user_mode::{self, UserContext};
 
 /// Stack size of a task: 32 KiB, and 60 KiB (the most a stack slot holds beside its guard
-/// page) in debug builds. Their frames are far larger, with nothing inlined and a slot for
-/// every temporary: writing to ext4 took between 32 and 40 KiB there (`/checks/write`).
+/// page) in debug builds. Their frames are larger: without optimisation, writing to
+/// ext4 took between 32 and 40 KiB (`/checks/write`); at `opt-level = 1`, which debug builds
+/// have now (`Cargo.toml`), it has not been measured yet.
 const STACK_PAGES: u64 = if cfg!(debug_assertions) { 15 } else { 8 };
 
 /// The kernel's own record of a task, opaque to `ochra-frame`.

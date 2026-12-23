@@ -321,11 +321,12 @@ impl Inode for TmpInode {
         Ok(())
     }
 
-    fn read_directory(&self, after: u64) -> Result<Vec<DirectoryEntry>, Errno> {
+    fn read_directory(&self, after: u64, limit: usize) -> Result<Vec<DirectoryEntry>, Errno> {
         let directory = self.directory()?.lock();
         let entries = directory
             .names
             .range(after + 1..)
+            .take(limit)
             .map(|(&cookie, name)| {
                 let (_, inode) = &directory.entries[name];
                 let metadata = inode.metadata();

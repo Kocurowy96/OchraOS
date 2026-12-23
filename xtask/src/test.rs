@@ -125,7 +125,8 @@ const BOOT: &[&str] = &[
 const CASES: &[Case] = &[
     Case {
         name: "boot",
-        command_line: "",
+        // `/init` runs `/checks/write` only when asked.
+        command_line: "ochra.checks=write",
         qemu_args: &[],
         initramfs: true,
         expected: &[
@@ -708,8 +709,8 @@ pub fn run(selection: &Selection) -> Result<()> {
             kernel_addresses.extend(kernel_virtual_address(&log));
 
             // What the kernel wrote must be on the disk, and nothing else may have changed.
-            // Only the normal boot runs `/checks/write` (from `/init`); after the others the
-            // filesystems it writes must be as they were.
+            // Only the normal boot asks `/init` for `/checks/write` (on its command line); after
+            // the others the filesystems it writes must be as they were.
             let disk = if log.contains("self-test disks: ok") {
                 disks.check_writes(case.name == ROOT_WRITTEN)
             } else {

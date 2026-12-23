@@ -53,6 +53,7 @@ Stage 3, files and disks (in progress).
   boot and listed in the log.
 - Terminals work as on Linux: line editing, Ctrl+C, Ctrl+Z, `jobs` and `fg` in the shell,
   and pseudo-terminals (`/dev/ptmx`) for terminal programs.
+- `/proc/cmdline` shows the options the kernel was started with.
 - A first `/proc` and `/sys`, with basic information about processes and the system.
 - Files and folders in memory: create, write, rename and delete them, list folders; the clock
   (date and time from the computer's clock, timers, `sleep`).
@@ -61,6 +62,8 @@ Stage 3, files and disks (in progress).
 
 ### Changed
 
+- Listing a large directory on a disk is faster: the kernel no longer prepares names that do
+  not fit in the program's buffer.
 - A disk nothing was written to is no longer asked to flush its cache every 5 seconds.
 - Programs that wait for each other (pipes, `poll`, a parent waiting for its child) react in
   microseconds instead of up to 10 milliseconds, and the system log no longer slows programs

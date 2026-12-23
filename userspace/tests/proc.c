@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
 // /proc and /sys: what a process sees about itself (self, stat, status, cmdline, exe, cwd,
-// fd, maps), about a stopped and an exited child, and about the system (version, uptime,
-// meminfo, cpuinfo, filesystems, mounts, the CPU lists). Only facts that hold on every Linux
+// fd, maps), about a stopped and an exited child, and about the system (version, cmdline,
+// uptime, meminfo, cpuinfo, filesystems, mounts, the CPU lists). Only facts that hold on every Linux
 // are printed: no numbers that differ between machines or runs.
 
 #define _GNU_SOURCE
@@ -207,6 +207,8 @@ static void children(void) {
 static void system_files(void) {
     slurp("/proc/version", text, sizeof text);
     check("version", strncmp(text, "Linux version ", 14) == 0);
+    long length = slurp("/proc/cmdline", text, sizeof text);
+    check("cmdline is one line", length > 0 && strchr(text, '\n') == text + length - 1);
     slurp("/proc/uptime", text, sizeof text);
     double up = 0;
     double idle = -1;

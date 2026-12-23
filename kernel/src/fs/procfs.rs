@@ -76,6 +76,7 @@ const SYSTEM: &[(&str, Maker)] = &[
             }),
         )
     }),
+    ("cmdline", || system_file(10, command_line)),
     ("cpuinfo", || system_file(3, cpuinfo)),
     ("filesystems", || system_file(4, filesystems)),
     ("meminfo", || system_file(5, meminfo)),
@@ -663,6 +664,19 @@ fn mounts_file() -> Result<String, Errno> {
             )
         })
         .collect())
+}
+
+/// The kernel's command line, for `/proc/cmdline`.
+static COMMAND_LINE: IrqMutex<&'static str> = IrqMutex::new("");
+
+/// Keeps the kernel's command line for `/proc/cmdline`. Call once, before init starts.
+pub fn set_command_line(command_line: &'static str) {
+    *COMMAND_LINE.lock() = command_line;
+}
+
+/// `/proc/cmdline`: what the bootloader passed to the kernel.
+fn command_line() -> Result<String, Errno> {
+    Ok(format!("{}\n", *COMMAND_LINE.lock()))
 }
 
 /// `/proc/uptime`: seconds since boot, and seconds the CPUs were idle (not counted yet).

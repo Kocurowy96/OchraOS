@@ -15,6 +15,12 @@ version = "0.0.0"
 repository = "https://github.com/Kocurowy96/OchraOS"
 publish = false
 
+# Debug builds are what `cargo xtask test` boots. Without any optimisation the kernel is about
+# five times slower (scanning directories and their checksums), and the boot test ran into its
+# time limit. Level 1 keeps what the tests are for: debug assertions and overflow checks.
+[profile.dev]
+opt-level = 1
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

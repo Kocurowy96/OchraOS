@@ -126,8 +126,16 @@ if [ -e /dev/nvme0n1p1 ]; then
     umount /tmp/mnt && rmdir /tmp/mnt
     # The two writable filesystems changed in every way the kernel can (xtask checks them
     # with e2fsprogs after the boot), and everything on the disks before the shell starts.
-    /checks/write /dev/nvme2n1 ext4
-    /checks/write /dev/sde ext2
+    # Only when the kernel command line asks for it, as the `boot` test does: the other tests
+    # stop QEMU at any moment, which may be in the middle of a write.
+    # (`cat`, not the shell's `read`: after a trap has run, as for USR1 above, BusyBox 1.38's
+    # `read` spins forever, on Linux too.)
+    case " $(cat /proc/cmdline) " in
+    *" ochra.checks=write "*)
+        /checks/write /dev/nvme2n1 ext4
+        /checks/write /dev/sde ext2
+        ;;
+    esac
     sync
     for partition in nvme0n1p1 nvme1n1p1 sdb1 sdc1; do
         set -- $(dd if=/dev/$partition bs=65536 2>/dev/null | sha256sum)

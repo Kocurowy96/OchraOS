@@ -143,7 +143,7 @@ fn entries(inode: &InodeRef, path: &str) -> Vec<vfs::DirectoryEntry> {
     let mut after = 0;
     loop {
         let more = inode
-            .read_directory(after)
+            .read_directory(after, 1000)
             .unwrap_or_else(|error| panic!("self-test ext4: listing /{path}: errno {error}"));
         let Some(last) = more.last() else {
             return all;

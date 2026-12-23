@@ -162,12 +162,13 @@ impl Inode for Node {
         false
     }
 
-    fn read_directory(&self, after: u64) -> Result<Vec<DirectoryEntry>, Errno> {
+    fn read_directory(&self, after: u64, limit: usize) -> Result<Vec<DirectoryEntry>, Errno> {
         Ok(self
             .listing()?
             .entries()?
             .into_iter()
             .filter(|entry| entry.cookie > after)
+            .take(limit)
             .map(|entry| {
                 let metadata = entry.inode.metadata();
                 DirectoryEntry {

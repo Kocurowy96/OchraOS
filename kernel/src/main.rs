@@ -59,6 +59,7 @@ fn main(boot: &'static BootInfo) -> ! {
     log_boot_info(boot);
     let command_line = boot.command_line();
     info!("command line: \"{command_line}\"");
+    fs::procfs::set_command_line(command_line);
 
     let protections = arch::init();
     info!("GDT, TSS and IDT loaded");

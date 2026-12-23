@@ -194,8 +194,9 @@ pub trait Inode: Send + Sync {
     }
 
     /// The entries after the one with cookie `after` (0: from the start), without `.` and
-    /// `..`, in cookie order.
-    fn read_directory(&self, _after: u64) -> Result<Vec<DirectoryEntry>, Errno> {
+    /// `..`, in cookie order; at most `limit` of them (at least 1), as the caller has no room
+    /// for more. No entries mean the end of the directory.
+    fn read_directory(&self, _after: u64, _limit: usize) -> Result<Vec<DirectoryEntry>, Errno> {
         Err(ENOTDIR)
     }
 

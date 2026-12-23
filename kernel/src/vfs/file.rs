@@ -253,7 +253,10 @@ impl File for VfsFile {
             put_record(&mut records, parent, 2, DIRECTORY_TYPE, "..");
             *position = 2;
         }
-        for entry in self.path.inode().read_directory(*position)? {
+        // No more than could fit if every name had one byte: programs read a directory in
+        // pieces (musl 2 KiB at a time), and entries past the buffer would be made for nothing.
+        let limit = (size / record_size(1)).max(1);
+        for entry in self.path.inode().read_directory(*position, limit)? {
             if !fits(&records, &entry.name)? {
                 break;
             }
