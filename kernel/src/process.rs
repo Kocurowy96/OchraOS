@@ -37,7 +37,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use log::info;
+use log::debug;
 use ochra_frame::mm::FRAME_SIZE;
 use ochra_frame::mm::user::{USER_END, UserAccess, UserSpace};
 use ochra_frame::random;
@@ -492,7 +492,9 @@ pub fn exit(process: Arc<Process>, exit: Exit) -> ! {
     if INIT.load(Ordering::Relaxed) == id {
         panic!("init (process {id}) {exit}");
     }
-    info!("process {id} ({}) {exit}", process.name());
+    // In debug builds only: Linux logs no process's end either, and on the console it would
+    // come between a program's output and the shell's prompt.
+    debug!("process {id} ({}) {exit}", process.name());
     // A session leader's exit hangs up its controlling terminal (`man 2 _exit`).
     if process.session() == id
         && let Some(tty) = controlling_tty(&process)
@@ -646,7 +648,7 @@ pub fn stop(process: &Arc<Process>, signal: u8) {
         job.stopped = true;
         job.report = Some(Report::Stopped(signal));
     }
-    info!(
+    debug!(
         "process {} ({}) stopped by signal {signal}",
         process.id,
         process.name()
@@ -671,7 +673,7 @@ pub fn resume(process: &Process) {
         was_stopped
     };
     if was_stopped {
-        info!("process {} ({}) continued", process.id, process.name());
+        debug!("process {} ({}) continued", process.id, process.name());
         process.resumed.wake_all();
         notify_parent(process, signal::child_stopped(process.id, None));
     }

@@ -13,6 +13,8 @@ Wine and Proton.
 > is not something to use on a real computer. See [what works today](#what-works-today) and
 > the [roadmap](docs/roadmap.md).
 
+![OchraOS boots in QEMU from an ext4 partition (root=PARTUUID=…), then a BusyBox shell shows /proc/mounts, lists the root, reads a file init wrote to the disk and runs a musl program](art/boot.gif)
+
 ## Highlights
 
 - **Linux programs, unchanged.** The kernel implements Linux's system calls (the
@@ -117,10 +119,12 @@ window to stop it.
 | --- | --- |
 | `cargo xtask build` | builds the kernel and a bootable image (`--release` for an optimised one) |
 | `cargo xtask run` | boots the image in QEMU |
+| `cargo xtask run --root` | boots without the initramfs, from the ext4 partition of the test disk (`root=PARTUUID=…`) |
 | `cargo xtask test` | boots in QEMU without a window, many times, and checks the log (self-tests, crash reports, Linux ABI comparison) |
 | `cargo xtask test boot --repeat 5` | only the named test cases, each booted N times |
 | `cargo xtask check-unsafe` | fails if `unsafe` appears outside `frame/`, and checks the rules of the crates in `fs/` |
 | `cargo xtask fuzz --time 600` | fuzzes the ext4 crate, reading and writing (needs `cargo-fuzz`; see below) |
+| `cargo xtask record` | records the boot from ext4 into `art/boot.cast` and `art/boot.gif` (needs asciinema 3 and agg; see [art/](art/README.md)) |
 
 Fuzzing needs the nightly compiler pinned in `fs/ext4/fuzz/rust-toolchain.toml` (rustup
 installs it there by itself) and `cargo install cargo-fuzz --version 0.13.2 --locked`.
@@ -134,6 +138,7 @@ frame/      ochra-frame: boot entry, CPU and memory code, register access (all t
 fs/         filesystem formats (ext4) as crates without unsafe code or panics, fuzzed
 xtask/      build, run and test helper (cargo xtask)
 userspace/  /init script, BusyBox configuration, test programs
+art/        mascots (SVG) and the boot GIF, with the recording it is made from
 docs/       design documents
 journal/    development journal, one file per day
 ```

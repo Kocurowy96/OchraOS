@@ -86,7 +86,9 @@ pub fn poll() {
 pub fn enable_input_interrupt() {
     let handler = alloc::sync::Arc::new(|| {
         if !FIRST_INTERRUPT.swap(true, core::sync::atomic::Ordering::Relaxed) {
-            log::info!("ttyS0: first input interrupt");
+            // For `cargo xtask test` (a debug build): it comes right after the shell's
+            // prompt, where it is noise for anyone typing.
+            log::debug!("ttyS0: first input interrupt");
         }
         receive();
     });

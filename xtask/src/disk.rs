@@ -378,23 +378,17 @@ pub fn written(offset: u64) -> u64 {
 pub fn build(dir: &Path, tree: &Tree) -> Result<Disks> {
     let root = ext4::build(tree, dir)?;
     step("creating the test disks");
-    let copy = |disk: u32, name: &str| -> Result<DiskCopy> {
-        let copy = DiskCopy {
-            template: dir.join(format!("template-{name}.img")),
-            disk: dir.join(format!("disk-{name}.img")),
-        };
-        create(&copy.template, disk, &root)?;
-        Ok(copy)
-    };
-    let boot = copy(0, "boot")?;
-    let sata = copy(2, "sata")?;
-    let sata_foreign = copy(3, "sata-foreign")?;
-
-    let damaged = dir.join("disk-damaged-gpt.img");
-    create(&damaged, 1, &root)?;
+    let disks = Disks::at(dir);
+    create(&disks.boot.template, 0, &root)?;
+    create(&disks.damaged, 1, &root)?;
+    create(&disks.sata.template, 2, &root)?;
+    create(&disks.sata_foreign.template, 3, &root)?;
     // Flip one byte of the disk GUID in the primary header (LBA 1, offset 56): its CRC32 no
     // longer matches. The backup header at the last LBA is untouched.
-    let mut file = OpenOptions::new().read(true).write(true).open(&damaged)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&disks.damaged)?;
     let offset = SECTOR + 56;
     let mut byte = [0];
     file.seek(SeekFrom::Start(offset))?;
@@ -402,28 +396,34 @@ pub fn build(dir: &Path, tree: &Tree) -> Result<Disks> {
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(&[byte[0] ^ 0xff])?;
 
-    let big_nvme = dir.join("disk-big-nvme.img");
-    let big_sata = dir.join("disk-big-sata.img");
-    create_big(&big_nvme)?;
-    create_big(&big_sata)?;
-
-    let write_ext4 = DiskCopy::new(written::build(&written::EXT4, dir)?);
-    let write_ext2 = DiskCopy::new(written::build(&written::EXT2, dir)?);
-    let marked = DiskCopy::new(written::build(&written::MARKED, dir)?);
-
-    let disks = Disks {
-        boot,
-        sata,
-        sata_foreign,
-        damaged,
-        big_nvme,
-        big_sata,
-        write_ext4,
-        write_ext2,
-        marked,
-    };
+    create_big(&disks.big_nvme)?;
+    create_big(&disks.big_sata)?;
+    for spec in [&written::EXT4, &written::EXT2, &written::MARKED] {
+        written::build(spec, dir)?;
+    }
     disks.refresh()?;
     Ok(disks)
+}
+
+impl Disks {
+    /// Where [`build`] puts the disks in `dir` (nothing is made here).
+    pub fn at(dir: &Path) -> Self {
+        let copy = |name: &str| DiskCopy {
+            template: dir.join(format!("template-{name}.img")),
+            disk: dir.join(format!("disk-{name}.img")),
+        };
+        Self {
+            boot: copy("boot"),
+            sata: copy("sata"),
+            sata_foreign: copy("sata-foreign"),
+            damaged: dir.join("disk-damaged-gpt.img"),
+            big_nvme: dir.join("disk-big-nvme.img"),
+            big_sata: dir.join("disk-big-sata.img"),
+            write_ext4: DiskCopy::new(dir.join(written::EXT4.file)),
+            write_ext2: DiskCopy::new(dir.join(written::EXT2.file)),
+            marked: DiskCopy::new(dir.join(written::MARKED.file)),
+        }
+    }
 }
 
 /// Makes test disk `disk` ([`layout`]) in `path`, with the ext4 filesystem `root` in

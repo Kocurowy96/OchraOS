@@ -23,6 +23,7 @@ Stage 3, files and disks (in progress).
   given by `root=` (`root=PARTUUID=…`, `root=/dev/nvme0n1p3` and Linux's other forms; `ro`
   or `rw`) and starts `/sbin/init` from it, or the program `init=` names. A wrong `root=`
   shows Linux's error messages and the list of every partition with its PARTUUID.
+  `cargo xtask run --root` tries it in QEMU, and the README shows it as an animation.
 - Disks with ext2, ext3 or ext4 filesystems can be mounted with `mount` and read: files,
   directories (also very large ones with an index), symbolic links and programs on them.
   They can also be mounted for writing (only the QEMU emulator's disks, as with every
@@ -64,6 +65,9 @@ Stage 3, files and disks (in progress).
 
 - Listing a large directory on a disk is faster: the kernel no longer prepares names that do
   not fit in the program's buffer.
+- The console no longer shows a kernel line each time a program ends, stops or continues
+  (Linux shows none either); it came between a program's output and the shell's prompt.
+  Debug builds still show it.
 - A disk nothing was written to is no longer asked to flush its cache every 5 seconds.
 - Programs that wait for each other (pipes, `poll`, a parent waiting for its child) react in
   microseconds instead of up to 10 milliseconds, and the system log no longer slows programs

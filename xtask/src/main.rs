@@ -15,6 +15,7 @@ mod image;
 mod limine;
 mod musl;
 mod qemu;
+mod record;
 mod test;
 mod tree;
 mod userspace;
@@ -33,7 +34,12 @@ usage: cargo xtask <command>
 
 commands:
   build [--release]  build the kernel and the bootable image
-  run [--release]    boot in QEMU (UEFI via OVMF), serial output in the terminal
+  run [--release] [--root]
+                     boot in QEMU (UEFI via OVMF), serial output in the terminal;
+                     --root: without the initramfs, from the ext4 partition of the
+                     test disk (root=PARTUUID=…)
+  record             record the boot from ext4 into art/boot.cast (asciinema) and
+                     make art/boot.gif from it (agg)
   test [case…] [--repeat N]
                      boot in QEMU headless and check the serial log: every case, or
                      only those named (boot, usertests, onecpu…), each N times
@@ -64,31 +70,55 @@ fn main() -> ExitCode {
             }
         };
     }
-    let profile = match arguments.get(1).map(String::as_str) {
-        None => Profile::Debug,
-        Some("--release") if matches!(command, Some("build" | "run")) => Profile::Release,
-        Some(_) => {
+    // `demo` is what `record` has asciinema run: not for people.
+    if command == Some("demo") {
+        return match arguments.get(1) {
+            Some(image) if arguments.len() == 2 => finish(record::demo(Path::new(image))),
+            _ => {
+                eprintln!("{USAGE}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let flags = &arguments[arguments.len().min(1)..];
+    let allowed: &[&str] = match command {
+        Some("build") => &["--release"],
+        Some("run") => &["--release", "--root"],
+        _ => &[],
+    };
+    let mut seen = Vec::new();
+    for flag in flags {
+        if !allowed.contains(&flag.as_str()) || seen.contains(&flag) {
             eprintln!("{USAGE}");
             return ExitCode::FAILURE;
         }
-    };
-    if arguments.len() > 2 {
-        eprintln!("{USAGE}");
-        return ExitCode::FAILURE;
+        seen.push(flag);
     }
+    let has = |flag: &str| flags.iter().any(|given| given == flag);
+    let profile = if has("--release") {
+        Profile::Release
+    } else {
+        Profile::Debug
+    };
     let result = match command {
-        Some("build") => build(profile).map(|_| ()),
-        Some("run") => build(profile).and_then(|(image, userspace)| {
+        Some("build") => build(profile, false).map(|_| ()),
+        Some("run") => build(profile, has("--root")).and_then(|(image, userspace)| {
             // Fresh disks for every run (`disk::build` copies the template).
             let disks = disk::build(&build_dir()?, &userspace.tree)?;
             qemu::run(&image, &disks)
         }),
         Some("check-unsafe") => check_unsafe::run(),
+        Some("record") => record::record(),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::FAILURE;
         }
     };
+    finish(result)
+}
+
+/// The exit code for `result`, with the error printed.
+fn finish(result: Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -98,6 +128,10 @@ fn main() -> ExitCode {
     }
 }
 
+/// The kernel command line of a boot from the ext4 partition of the NVMe test disk (as the
+/// test `rootnvme`): no initramfs, so the kernel mounts it, for writing.
+const ROOT_COMMAND_LINE: &str = "root=PARTUUID=4f434852-4100-4000-8000-000000000003 rw";
+
 /// Which cargo profile the kernel is built with.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Profile {
@@ -105,14 +139,19 @@ enum Profile {
     Release,
 }
 
-/// Builds the kernel, Limine and the boot image `build/ochraos.img`. Returns the image path
-/// and the user programs in it.
-fn build(profile: Profile) -> Result<(PathBuf, userspace::Built)> {
+/// Builds the kernel, Limine and the boot image `build/ochraos.img`, with the initramfs or,
+/// for `from_disk`, without it and with [`ROOT_COMMAND_LINE`]. Returns the image path and
+/// the user programs.
+fn build(profile: Profile, from_disk: bool) -> Result<(PathBuf, userspace::Built)> {
     let kernel = build_kernel(&[], profile)?;
     let bootloader = limine::build(&build_dir()?)?;
     let userspace = userspace::build()?;
     let image = build_dir()?.join("ochraos.img");
-    image::create(&image, &kernel, &bootloader, Some(&userspace.initramfs), "")?;
+    if from_disk {
+        image::create(&image, &kernel, &bootloader, None, ROOT_COMMAND_LINE)?;
+    } else {
+        image::create(&image, &kernel, &bootloader, Some(&userspace.initramfs), "")?;
+    }
     Ok((image, userspace))
 }
 

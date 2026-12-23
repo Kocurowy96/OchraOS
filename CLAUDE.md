@@ -48,7 +48,7 @@ frame/      ochra-frame: boot entry, arch code, drivers' register access — all
 fs/         filesystem formats as no_std crates (fs/ext4; later fs/erofs, fs/fat): no unsafe,
             no panics, no dependencies, fuzzed on the host (fs/*/fuzz/)
 xtask/      build / run / test helper, used as `cargo xtask <cmd>`
-art/        artwork (SVG mascots)
+art/        artwork (SVG mascots), the boot GIF and its recording (cargo xtask record)
 website/    the project website (Zola); its rules are in website/CLAUDE.md
 docs/       design documents — read the relevant one before a larger change
 journal/    session journal, one file per day (journal/YYYY-MM-DD.md)
@@ -61,6 +61,8 @@ Created during stage 0; keep this list up to date:
 ```
 cargo xtask build    # build the kernel and the bootable image (--release: optimised)
 cargo xtask run      # boot in QEMU (UEFI via OVMF), 4 cores, serial in the terminal
+cargo xtask run --root  # boot without the initramfs, from the test disk's ext4 (root=PARTUUID=…)
+cargo xtask record   # record the boot from ext4: art/boot.cast (asciinema), art/boot.gif (agg)
 cargo xtask test     # boot in QEMU headless and check the serial log
 cargo xtask test onecpu --repeat 20  # only the named cases, each N times (flaky hunts)
 cargo xtask check-unsafe  # fail if `unsafe` appears in code outside frame/
