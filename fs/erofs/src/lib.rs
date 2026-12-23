@@ -11,6 +11,9 @@
 //! index to build or check. The last, partial block of a file can sit right behind its inode,
 //! where reading the inode has already brought it into the cache.
 //!
+//! Files can be compressed with LZ4, in pieces of their own ("extents"), so that a read in the
+//! middle of a file need not start at its beginning.
+//!
 //! Everything read from the disk is checked before it is used: a field that is out of range
 //! gives [`Error::Corrupted`]. Only the superblock has a checksum, so unlike on ext4 most
 //! damage can only be noticed by what it breaks. The crate never panics on bad data; the
@@ -18,7 +21,8 @@
 //!
 //! The crate knows nothing about the kernel: it reads through a [`Device`] (the kernel's
 //! block cache, or an image in memory for tests and fuzzing). Nothing in it changes after
-//! [`Filesystem::open`], so any number of threads may read at once without a lock.
+//! [`Filesystem::open`], so any number of threads may read at once without a lock. What is
+//! worth keeping of a decompressed file is up to the caller ([`Cache`]).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -28,14 +32,19 @@ extern crate alloc;
 extern crate std;
 
 mod bytes;
+mod cache;
 mod checksum;
+mod compressed;
 mod data;
 mod directory;
 mod error;
 mod filesystem;
 mod inode;
+pub mod lz4;
 mod superblock;
 
+pub use cache::{Cache, NoCache, Recent};
+pub use compressed::Decompressed;
 pub use directory::DirectoryEntry;
 pub use error::{Error, Problem};
 pub use filesystem::Filesystem;

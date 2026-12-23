@@ -6,6 +6,8 @@
 
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
 
+#[path = "walk/lz4.rs"]
+mod lz4;
 mod walk;
 
 use std::path::Path;
@@ -22,6 +24,12 @@ fn crashes_found_by_the_fuzzer_stay_fixed() {
     for file in files {
         let image = walk::from_text(&std::fs::read_to_string(&file).unwrap());
         eprintln!("replaying {}", file.display());
-        walk::exercise(&image);
+        // The file's name starts with that of the target.
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("lz4-") {
+            lz4::exercise(&image);
+        } else {
+            walk::exercise(&image);
+        }
     }
 }

@@ -145,12 +145,12 @@ Checklist:
           Linux's messages and a panic for a bad `root=`; boot tests from NVMe (written,
           then checked by `e2fsck -fn`) and from SATA (read-only)
     - [x] P4c2: the GIF of the boot for the README (`cargo xtask record`, `art/boot.gif`)
-- [ ] P5: EROFS (read-only), from `mkfs.erofs` images. Plan in `docs/erofs.md`:
+- [x] P5: EROFS (read-only), from `mkfs.erofs` images. Plan in `docs/erofs.md`:
   - [x] P5a: `ochra-erofs` crate without compression (compact and extended inodes, inline
         data, chunks, sorted directories), with ext4's rules: every field checked, no
         panics, fuzzed; `mount -t erofs`, booting from it with `root=`
-  - [ ] P5b: LZ4 with our own decompressor (fuzzed too) and a cache of the last decompressed
-        extent; the boot test from an LZ4 image
+  - [x] P5b: LZ4 with our own decompressor (fuzzed too) and a cache of the last decompressed
+        extents; the boot test from an LZ4 image
 
 ## Stage 4 — Full userspace
 

@@ -37,6 +37,14 @@ test = false
 doc = false
 bench = false
 
+# The fuzzer's bytes are LZ4 data.
+[[bin]]
+name = "lz4"
+path = "fuzz_targets/lz4.rs"
+test = false
+doc = false
+bench = false
+
 # Turns a crash into a regression test (`cargo xtask fuzz --regression`).
 [[bin]]
 name = "to-regression"

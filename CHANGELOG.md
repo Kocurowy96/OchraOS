@@ -25,8 +25,8 @@ Stage 3, files and disks (in progress).
   shows Linux's error messages and the list of every partition with its PARTUUID.
   `cargo xtask run --root` tries it in QEMU, and the README shows it as an animation.
 - EROFS filesystems (the read-only format Linux distributions use for system images) can be
-  mounted and read, and OchraOS boots from one. Compressed ones are refused with a message
-  for now.
+  mounted and read, and OchraOS boots from one. Files in them can be compressed with LZ4;
+  images with another compression are refused with a message.
 - Disks with ext2, ext3 or ext4 filesystems can be mounted with `mount` and read: files,
   directories (also very large ones with an index), symbolic links and programs on them.
   They can also be mounted for writing (only the QEMU emulator's disks, as with every

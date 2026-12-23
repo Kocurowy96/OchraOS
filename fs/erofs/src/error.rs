@@ -14,8 +14,8 @@ pub enum Error {
     Invalid(&'static str),
     /// Incompatible features neither this driver nor Linux knows, as bits (`EINVAL`).
     UnknownFeatures(u32),
-    /// Something Linux knows but this driver does not read, such as a compressed file
-    /// (`EOPNOTSUPP`, Linux's answer when it was built without that part).
+    /// Something Linux knows but this driver does not read, such as a file compressed with
+    /// zstd (`EOPNOTSUPP`, Linux's answer when it was built without that part).
     Unsupported(&'static str),
     /// A structure on the disk is inconsistent (Linux: `EFSCORRUPTED`, `EUCLEAN`).
     Corrupted(Problem),
@@ -26,6 +26,8 @@ pub enum Error {
     PastTheEnd(u64),
     /// The device could not be read (`EIO`).
     Io,
+    /// No memory for a decompressed extent (`ENOMEM`).
+    NoMemory,
     /// Something else where a directory is needed (`ENOTDIR`).
     NotDirectory,
     /// Something else where a symbolic link is needed (`EINVAL`).
@@ -41,7 +43,7 @@ pub struct Problem {
 }
 
 impl Error {
-    pub(crate) fn corrupted(what: &'static str) -> Self {
+    pub(crate) const fn corrupted(what: &'static str) -> Self {
         Self::Corrupted(Problem { what, nid: None })
     }
 
@@ -77,6 +79,7 @@ impl fmt::Display for Error {
             Self::BadChecksum => f.write_str("bad checksum: superblock"),
             Self::PastTheEnd(offset) => write!(f, "byte {offset} is past the end of the device"),
             Self::Io => f.write_str("I/O error"),
+            Self::NoMemory => f.write_str("out of memory"),
             Self::NotDirectory => f.write_str("not a directory"),
             Self::NotSymlink => f.write_str("not a symbolic link"),
         }

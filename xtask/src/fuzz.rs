@@ -43,7 +43,7 @@ impl Format {
     fn targets(self) -> &'static [&'static str] {
         match self {
             Self::Ext4 => &["image", "patches", "writes"],
-            Self::Erofs => &["image", "patches"],
+            Self::Erofs => &["image", "patches", "lz4"],
         }
     }
 
@@ -308,7 +308,7 @@ mod tests {
     #[test]
     fn requests_are_parsed() {
         let ext4 = (Format::Ext4, vec!["image", "patches", "writes"]);
-        let erofs = (Format::Erofs, vec!["image", "patches"]);
+        let erofs = (Format::Erofs, vec!["image", "patches", "lz4"]);
         assert_eq!(
             parse(&[]).unwrap(),
             Request::Run {

@@ -4,7 +4,7 @@
 
 use crate::bytes::u32_at;
 use crate::inode::{HOLE, Layout};
-use crate::{Device, Error, FileType, Filesystem, Inode};
+use crate::{Cache, Device, Error, FileType, Filesystem, Inode, NoCache};
 
 /// Consecutive bytes of a file.
 struct Extent {
@@ -18,6 +18,18 @@ impl<D: Device> Filesystem<D> {
     /// Reads from byte `offset` of `inode` into `buffer`; returns how many bytes there were,
     /// fewer than asked for only at the end of the file.
     pub fn read(&self, inode: &Inode, offset: u64, buffer: &mut [u8]) -> Result<usize, Error> {
+        self.read_cached(inode, offset, buffer, &NoCache)
+    }
+
+    /// [`read`](Self::read) for a caller that reads a file in small pieces: `cache` keeps what
+    /// a piece of a compressed file made the crate decompress.
+    pub fn read_cached(
+        &self,
+        inode: &Inode,
+        offset: u64,
+        buffer: &mut [u8],
+        cache: &impl Cache,
+    ) -> Result<usize, Error> {
         if !matches!(
             inode.file_type,
             FileType::Regular | FileType::Directory | FileType::Symlink
@@ -29,22 +41,50 @@ impl<D: Device> Filesystem<D> {
         let mut rest = buffer.get_mut(..wanted).unwrap_or_default();
         let mut position = offset;
         while !rest.is_empty() {
-            let extent = self
-                .map(inode, position)
-                .map_err(|error| error.in_inode(inode.nid))?;
-            let count =
-                usize::try_from(extent.length).map_or(rest.len(), |length| length.min(rest.len()));
-            let (piece, after) = rest
-                .split_at_mut_checked(count)
-                .ok_or(Error::corrupted("extent length"))?;
-            match extent.start {
-                Some(start) => self.read_at(start, piece)?,
-                None => piece.fill(0),
+            let count = if inode.is_compressed() {
+                self.read_compressed(inode, position, rest, cache)
+            } else {
+                self.read_extent(inode, position, rest)
             }
-            rest = after;
+            .map_err(|error| error.in_inode(inode.nid))?;
+            // Never 0: an extent has at least one byte.
+            rest = rest.get_mut(count..).unwrap_or_default();
             position = position.saturating_add(count as u64);
         }
         Ok(wanted)
+    }
+
+    /// Reads from byte `offset` of a compressed file to the end of its extent, or as much as
+    /// `buffer` takes; returns how much that was.
+    fn read_compressed(
+        &self,
+        inode: &Inode,
+        offset: u64,
+        buffer: &mut [u8],
+        cache: &impl Cache,
+    ) -> Result<usize, Error> {
+        let extent = cache.get(inode.nid, offset, &mut || self.decompress(inode, offset))?;
+        let bytes = extent
+            .bytes_from(inode.nid, offset)
+            .ok_or(Error::corrupted("extent length"))?;
+        let count = bytes.len().min(buffer.len());
+        if let (Some(to), Some(from)) = (buffer.get_mut(..count), bytes.get(..count)) {
+            to.copy_from_slice(from);
+        }
+        Ok(count)
+    }
+
+    /// The same for a file that is not compressed.
+    fn read_extent(&self, inode: &Inode, offset: u64, buffer: &mut [u8]) -> Result<usize, Error> {
+        let extent = self.map(inode, offset)?;
+        let count =
+            usize::try_from(extent.length).map_or(buffer.len(), |length| length.min(buffer.len()));
+        let piece = buffer.get_mut(..count).unwrap_or_default();
+        match extent.start {
+            Some(start) => self.read_at(start, piece)?,
+            None => piece.fill(0),
+        }
+        Ok(count)
     }
 
     /// The extent of `inode` that byte `offset` (inside the file) is in, from that byte on.
@@ -93,6 +133,8 @@ impl<D: Device> Filesystem<D> {
                     start => self.consecutive(start, inside, length),
                 }
             }
+            // Its bytes are nowhere on the device as they are (`compressed.rs`).
+            Layout::Compressed { .. } => Err(Error::corrupted("a compressed file")),
         }
     }
 

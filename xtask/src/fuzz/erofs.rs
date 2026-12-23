@@ -52,15 +52,34 @@ const SEEDS: &[Layout] = &[
         options: &[],
         many: 20,
     },
+    Layout {
+        name: "4k-lz4",
+        block_size: 4096,
+        options: &["-zlz4"],
+        many: 20,
+    },
+    Layout {
+        name: "4k-lz4-large",
+        block_size: 4096,
+        options: &["-zlz4hc", "-C16384"],
+        many: 20,
+    },
+    Layout {
+        name: "512-lz4-full",
+        block_size: 512,
+        options: &["-zlz4hc", "-C2048", "-Elegacy-compress"],
+        many: 20,
+    },
 ];
 
 /// The base image of the `patches` target: no checksum, so patches to the superblock get
-/// past it, and a directory of several blocks.
+/// past it, a directory of several blocks, and compressed files beside plain ones. (Blocks of
+/// 4 KiB: with smaller ones, `mkfs.erofs` 1.7 writes broken compact indexes.)
 const BASE: Layout = Layout {
     name: "base",
-    block_size: 1024,
-    options: &["-Enosbcrc"],
-    many: 300,
+    block_size: 4096,
+    options: &["-Enosbcrc", "-zlz4hc", "-C16384"],
+    many: 250,
 };
 
 /// The seeds: each one's name and image.
@@ -100,6 +119,7 @@ fn write_files(files: &Path, layout: &Layout) -> Result<()> {
     std::fs::write(files.join("hello.txt"), "Hello, EROFS!\n")?;
     std::fs::write(files.join("empty"), "")?;
     std::fs::write(files.join("medium.bin"), vec![b'm'; 20_000])?;
+    std::fs::write(files.join("numbers.txt"), numbers())?;
     std::fs::write(files.join("dir/nested/deep.txt"), "deep\n")?;
     std::os::unix::fs::symlink("hello.txt", files.join("link-short"))?;
     std::os::unix::fs::symlink("x/".repeat(400), files.join("link-long"))?;
@@ -113,4 +133,22 @@ fn write_files(files: &Path, layout: &Layout) -> Result<()> {
     sparse[30_000..30_100].fill(b's');
     std::fs::write(files.join("sparse.bin"), sparse)?;
     Ok(())
+}
+
+/// 30 KB or so for the layouts with LZ4: text, which it makes smaller, around bytes that it
+/// cannot, which stay as they are.
+fn numbers() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut random = 1u32;
+    for number in 0..900u32 {
+        bytes.extend(format!("{number} squared is {}\n", number * number).bytes());
+        if (300..450).contains(&number) {
+            for _ in 0..25 {
+                // A linear congruential generator: its upper bits look random to LZ4.
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                bytes.extend(&random.to_be_bytes()[..2]);
+            }
+        }
+    }
+    bytes
 }

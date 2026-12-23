@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! `to-regression <target> <crash file> <output>`: writes the image a crash input stands for
-//! (for `patches`, the base image with the patches applied) in the text form of
-//! `fuzz/regressions/`, so the ordinary `cargo test` replays it.
+//! (for `patches`, the base image with the patches applied; for `lz4`, the input itself) in
+//! the text form of `fuzz/regressions/`, so the ordinary `cargo test` replays it.
 
 #[path = "../../tests/walk/mod.rs"]
 mod walk;
@@ -14,7 +14,7 @@ static BASE: &[u8] = include_bytes!(env!("OCHRA_FUZZ_BASE"));
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let [target, crash, output] = arguments.as_slice() else {
-        eprintln!("usage: to-regression <image|patches> <crash file> <output>");
+        eprintln!("usage: to-regression <image|patches|lz4> <crash file> <output>");
         return ExitCode::FAILURE;
     };
     let data = match std::fs::read(crash) {
@@ -25,7 +25,7 @@ fn main() -> ExitCode {
         }
     };
     let image = match target.as_str() {
-        "image" => data,
+        "image" | "lz4" => data,
         "patches" => walk::apply_patches(BASE, &data),
         _ => {
             eprintln!("to-regression: unknown target {target}");

@@ -48,7 +48,7 @@ commands:
                      no-panic rules of the crates in fs/
   fuzz [format [target…]] [--time SECONDS]
                      fuzz the filesystem crates (ext4: image, patches, writes; erofs: image,
-                     patches; 60 s each by default) with the nightly pinned in fs/*/fuzz/
+                     patches, lz4; 60 s each by default) with the nightly pinned in fs/*/fuzz/
   fuzz --regression <format> <target> <crash file>
                      keep a crash the fuzzer found as a regression test
 

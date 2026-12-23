@@ -19,11 +19,13 @@ const COMPAT_CHECKSUM: u32 = 1 << 0;
 
 /// Incompatible features: a driver that does not know one must not mount the filesystem.
 ///
-/// This one is about where LZ4 data stands in its blocks. `mkfs.erofs` before 1.8 sets it on
-/// every image, compressed or not, so it does not mean that any file is compressed: the
-/// inodes say that, each for itself.
+/// This one is about where LZ4 data stands in its blocks: at their end, behind zeros, and
+/// without it at their start. `mkfs.erofs` before 1.8 sets it on every image, compressed or
+/// not, so it does not mean that any file is compressed: the inodes say that, each for
+/// itself.
 const LZ4_ZERO_PADDING: u32 = 1 << 0;
-/// Compression settings, and clusters larger than a block (one bit for both).
+/// Settings for each compression algorithm in use, and compressed data that takes more than
+/// one block (one bit for both).
 const COMPRESSION_CONFIGS: u32 = 1 << 1;
 const CHUNKED_FILES: u32 = 1 << 2;
 /// More devices, or a second compression head (one bit for both).
@@ -39,17 +41,29 @@ const WIDE_ADDRESSES: u32 = 1 << 7;
 const METADATA_BOX: u32 = 1 << 8;
 
 /// The features this crate reads.
-const SUPPORTED: u32 = LZ4_ZERO_PADDING | CHUNKED_FILES | XATTR_PREFIXES;
+const SUPPORTED: u32 = LZ4_ZERO_PADDING | COMPRESSION_CONFIGS | CHUNKED_FILES | XATTR_PREFIXES;
 
 /// The features Linux reads and this crate does not, with what to say about them.
-const REFUSED: [(u32, &str); 6] = [
-    (COMPRESSION_CONFIGS, "compressed files"),
+const REFUSED: [(u32, &str); 5] = [
     (DEVICE_TABLE, "more than one device"),
     (TAIL_PACKING, "compressed tails beside the inode"),
     (FRAGMENTS, "packed fragments or shared data"),
     (WIDE_ADDRESSES, "48-bit block numbers"),
     (METADATA_BOX, "a metadata box"),
 ];
+
+/// The compression algorithms, by their bits in the superblock: LZ4, which this crate reads,
+/// and what to say about the others.
+const LZ4: u16 = 1 << 0;
+const OTHER_ALGORITHMS: [(u16, &str); 3] = [
+    (1 << 1, "LZMA compression"),
+    (1 << 2, "deflate compression"),
+    (1 << 3, "zstd compression"),
+];
+/// LZ4's settings: 14 bytes.
+const LZ4_SETTINGS: u16 = 14;
+/// The most compressed data an extent may have (`Z_EROFS_PCLUSTER_MAX_SIZE`).
+pub(crate) const MAX_COMPRESSED: u64 = 1 << 20;
 
 /// A time as EROFS stores it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,6 +90,10 @@ pub struct Superblock {
     pub time: Time,
     /// The first block of the metadata area, which nids count from.
     pub(crate) metadata: u32,
+    /// Whether zeros fill up the blocks of LZ4 data in front of it (else behind it).
+    pub(crate) zeros_first: bool,
+    /// Whether compressed data may take more than one block.
+    pub(crate) large_clusters: bool,
 }
 
 impl Superblock {
@@ -116,6 +134,10 @@ impl Superblock {
         if extra.saturating_add(SIZE as u64) > 4096 - OFFSET {
             return Err(Error::Invalid("a superblock longer than a page"));
         }
+        if features & COMPRESSION_CONFIGS != 0 {
+            let settings = OFFSET.saturating_add(SIZE as u64).saturating_add(extra);
+            check_algorithms(device, u16_at(&bytes, 84)?, settings, block_size)?;
+        }
 
         Ok(Self {
             block_size,
@@ -129,6 +151,8 @@ impl Superblock {
                 nanoseconds: u32_at(&bytes, 32)?,
             },
             metadata: u32_at(&bytes, 40)?,
+            zeros_first: features & LZ4_ZERO_PADDING != 0,
+            large_clusters: features & COMPRESSION_CONFIGS != 0,
         })
     }
 
@@ -143,6 +167,44 @@ impl Superblock {
         let whole = size / self.block_size;
         whole.saturating_add(u64::from(size % self.block_size != 0))
     }
+}
+
+/// Refuses every algorithm but LZ4, and LZ4's settings where Linux does. The settings of each
+/// algorithm in `algorithms`, in order, follow the superblock at byte `offset`: their length
+/// in two bytes, then they themselves.
+fn check_algorithms(
+    device: &impl Device,
+    algorithms: u16,
+    offset: u64,
+    block_size: NonZeroU64,
+) -> Result<(), Error> {
+    let known = OTHER_ALGORITHMS.iter().fold(LZ4, |all, (bit, _)| all | bit);
+    if algorithms & !known != 0 {
+        return Err(Error::Unsupported("an unknown compression algorithm"));
+    }
+    if let Some((_, what)) = OTHER_ALGORITHMS
+        .iter()
+        .find(|(bit, _)| algorithms & bit != 0)
+    {
+        return Err(Error::Unsupported(what));
+    }
+    if algorithms & LZ4 == 0 {
+        return Ok(());
+    }
+    // The length, the largest distance of a match, and the most blocks compressed data takes.
+    let mut settings = [0; 6];
+    if device.size() < offset.saturating_add(settings.len() as u64) {
+        return Err(Error::PastTheEnd(offset));
+    }
+    device.read(offset, &mut settings)?;
+    // A length of 0 stands for 65536.
+    if (1..LZ4_SETTINGS).contains(&u16_at(&settings, 0)?) {
+        return Err(Error::Invalid("LZ4 settings that are too short"));
+    }
+    if u64::from(u16_at(&settings, 4)?) > MAX_COMPRESSED / block_size {
+        return Err(Error::Invalid("LZ4 data of more than 1 MiB in one piece"));
+    }
+    Ok(())
 }
 
 /// The checksum covers the superblock's block from byte 1024 on (with 512-byte and 1 KiB

@@ -8,7 +8,8 @@
 //! to a file share its page cache.
 //!
 //! Nothing on the disk ever changes, so unlike ext4 there is no volume lock: any number of
-//! tasks read at once. Only the table of inodes in use has one.
+//! tasks read at once. Only the table of inodes in use has one, and decompressing: one extent
+//! at a time per volume ([`Extents`]).
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -18,14 +19,16 @@ use alloc::vec::Vec;
 use core::any::Any;
 
 use log::{error, info};
-use ochra_erofs::{Device, Error, FileType, Filesystem, Inode as DiskInode};
+use ochra_erofs::{
+    Cache, Decompressed, Device, Error, FileType, Filesystem, Inode as DiskInode, Recent,
+};
 use ochra_frame::mm::frames::Frame;
 use ochra_frame::sync::IrqMutex;
 
 use super::Mounted;
 use crate::block::Node;
 use crate::errno::{
-    EACCES, EBADMSG, EBUSY, EINVAL, EIO, ENOENT, ENOTDIR, EOPNOTSUPP, EROFS, EUCLEAN, Errno,
+    EACCES, EBADMSG, EBUSY, EINVAL, EIO, ENOENT, ENOMEM, ENOTDIR, EOPNOTSUPP, EROFS, EUCLEAN, Errno,
 };
 use crate::file;
 use crate::sched::Mutex;
@@ -37,6 +40,9 @@ use crate::vfs::{
 const ENTRIES_PER_CALL: usize = 1024;
 /// The bytes of one page of the page cache.
 const PAGE: usize = 4096;
+/// How much of its compressed files a volume keeps decompressed: dozens of extents of a usual
+/// image, whose 64 KiB on the disk are 100 to 200 KiB of a program.
+const KEPT_BYTES: usize = 4 << 20;
 
 /// The device under a filesystem: a disk or partition, through its disk's cache.
 struct Disk(Arc<Node>);
@@ -54,6 +60,58 @@ impl Device for Disk {
     }
 }
 
+/// The extents of compressed files that were decompressed last.
+///
+/// A program is read page by page, as it runs into them, and an extent has dozens of pages:
+/// without this, each page would decompress all of them again. (Linux puts the whole extent
+/// into the page cache instead. Here a page gets there only when someone reads it.)
+///
+/// It also limits the memory a volume takes, whatever its image says. The crate decompresses
+/// at most 12 MiB at a time, and only one task does so at once. So there are never more than
+/// the extent in work, those kept ([`KEPT_BYTES`], or a single larger one), and those a task
+/// is still copying a page from.
+struct Extents {
+    recent: IrqMutex<Recent>,
+    /// Held while decompressing. The next task may want the same extent: it waits, and then
+    /// finds it.
+    decompressing: Mutex<()>,
+}
+
+impl Extents {
+    const fn new() -> Self {
+        Self {
+            recent: IrqMutex::new(Recent::new(KEPT_BYTES)),
+            decompressing: Mutex::new(()),
+        }
+    }
+
+    fn find(&self, nid: u64, offset: u64) -> Option<Arc<Decompressed>> {
+        self.recent.lock().find(nid, offset)
+    }
+}
+
+impl Cache for Extents {
+    fn get(
+        &self,
+        nid: u64,
+        offset: u64,
+        decompress: &mut dyn FnMut() -> Result<Decompressed, Error>,
+    ) -> Result<Arc<Decompressed>, Error> {
+        if let Some(extent) = self.find(nid, offset) {
+            return Ok(extent);
+        }
+        let _decompressing = self.decompressing.lock();
+        if let Some(extent) = self.find(nid, offset) {
+            return Ok(extent);
+        }
+        let extent = Arc::new(decompress()?);
+        // Old extents are freed after the lock, which has interrupts off.
+        let old = self.recent.lock().keep(extent.clone());
+        drop(old);
+        Ok(extent)
+    }
+}
+
 /// One mounted filesystem.
 struct Volume {
     filesystem: Filesystem<Disk>,
@@ -63,6 +121,7 @@ struct Volume {
     device: u64,
     /// The inodes in use, by nid.
     inodes: IrqMutex<BTreeMap<u64, Weak<ErofsInode>>>,
+    extents: Extents,
 }
 
 /// Every mounted volume, by device number.
@@ -95,6 +154,7 @@ pub fn mount(node: Arc<Node>, name: &str, read_only: bool) -> Result<Mounted, Er
                 name: String::from(name),
                 device,
                 inodes: IrqMutex::new(BTreeMap::new()),
+                extents: Extents::new(),
             });
             let mut volumes = VOLUMES.lock();
             volumes.retain(|_, volume| volume.strong_count() > 0);
@@ -134,6 +194,7 @@ fn errno(name: &str, problem: Error) -> Errno {
             EIO
         }
         Error::Io => EIO,
+        Error::NoMemory => ENOMEM,
         Error::NotDirectory => ENOTDIR,
         Error::NotSymlink => EINVAL,
     }
@@ -301,7 +362,12 @@ impl Inode for ErofsInode {
         let count = self
             .volume
             .filesystem
-            .read(&self.disk, index * PAGE as u64, &mut bytes)
+            .read_cached(
+                &self.disk,
+                index * PAGE as u64,
+                &mut bytes,
+                &self.volume.extents,
+            )
             .map_err(|problem| self.volume.errno(problem))?;
         frame.zero();
         frame.write_bytes(0, &bytes[..count]);

@@ -5,7 +5,8 @@
 //!
 //! Each variant covers part of the format: compact and extended inodes, the last block
 //! behind the inode or not, files in chunks with both kinds of entries and with holes,
-//! blocks of 512 bytes to 4 KiB, no checksum. An image from a tar archive adds what only
+//! blocks of 512 bytes to 4 KiB, no checksum, LZ4 with both kinds of indexes and data of one
+//! block to 1 MiB. An image from a tar archive adds what only
 //! root could create on the host: device nodes and large owners.
 //!
 //! The tests need `mkfs.erofs` and `fsck.erofs` (erofs-utils 1.7 or later) and `setfattr`
@@ -26,6 +27,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 
 use ochra_erofs::{Device, Error, FileType, Filesystem, Inode};
 
@@ -57,6 +59,7 @@ impl Device for Image {
 
 /// The time of the images whose files share one (2025-12-01 00:00:00 UTC).
 const TIME: i64 = 1_764_547_200;
+const TIME_OPTION: &str = "-T1764547200";
 const UUID: &str = "4f434852-4100-4000-8000-0000000000ef";
 
 /// Which times of the files the image keeps.
@@ -79,6 +82,12 @@ struct Variant {
     times: Times,
     /// Files in `many/`.
     many: usize,
+}
+
+impl Variant {
+    fn is_compressed(&self) -> bool {
+        self.options.iter().any(|option| option.starts_with("-z"))
+    }
 }
 
 #[test]
@@ -169,6 +178,87 @@ fn without_a_checksum() {
     });
 }
 
+#[test]
+fn lz4_in_single_blocks() {
+    check_variant(&Variant {
+        name: "lz4",
+        block_size: 4096,
+        options: &["-zlz4"],
+        times: Times::Seconds,
+        many: 300,
+    });
+}
+
+/// As the boot test's image (`xtask/src/erofs.rs`).
+#[test]
+fn lz4_in_64_kib() {
+    check_variant(&Variant {
+        name: "lz4-64k",
+        block_size: 4096,
+        options: &["-zlz4hc,12", "-C65536"],
+        times: Times::Seconds,
+        many: 300,
+    });
+}
+
+/// The most compressed data an extent may have.
+#[test]
+fn lz4_in_1_mib() {
+    check_variant(&Variant {
+        name: "lz4-1m",
+        block_size: 4096,
+        options: &["-zlz4hc", "-C1048576", "-Eforce-inode-extended"],
+        times: Times::Exact,
+        many: 300,
+    });
+}
+
+/// `legacy-compress` asks for the full index. In 1.7 it also means LZ4 data as it was before
+/// Linux 5.4, with the zeros behind it; later versions no longer write that.
+#[test]
+fn lz4_with_a_full_index() {
+    check_variant(&Variant {
+        name: "lz4-full",
+        block_size: 4096,
+        options: &["-zlz4", "-Elegacy-compress"],
+        times: Times::Seconds,
+        many: 300,
+    });
+}
+
+#[test]
+fn lz4_with_a_full_index_and_blocks_of_512_bytes() {
+    check_variant(&Variant {
+        name: "lz4-full-512",
+        block_size: 512,
+        options: &["-zlz4hc", "-C4096", "-Elegacy-compress"],
+        times: Times::Seconds,
+        many: 300,
+    });
+}
+
+#[test]
+fn lz4_with_blocks_of_1_kib() {
+    if mkfs_is_1_7() {
+        // It gives up on a compact index with blocks under 4 KiB, but ignores its own error
+        // and writes the image (`z_erofs_convert_to_compacted_format`).
+        eprintln!("not checked: mkfs.erofs 1.7 makes broken images of this kind");
+        return;
+    }
+    check_variant(&Variant {
+        name: "lz4-1k",
+        block_size: 1024,
+        options: &["-zlz4hc", "-C8192"],
+        times: Times::Seconds,
+        many: 300,
+    });
+}
+
+fn mkfs_is_1_7() -> bool {
+    let output = Command::new("mkfs.erofs").arg("-V").output().unwrap();
+    String::from_utf8_lossy(&output.stdout).contains(" 1.7")
+}
+
 /// Test files go under `build/`, never `/tmp`, which is memory (CLAUDE.md).
 fn work(name: &str) -> PathBuf {
     let work = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -229,6 +319,50 @@ fn check_variant(variant: &Variant) {
     let mut checked = 0;
     check_directory(&filesystem, &root, &root, &source, variant, &mut checked);
     assert!(checked > variant.many, "only {checked} files checked");
+
+    // The files that LZ4 makes smaller, and no others.
+    for (name, compressed) in [
+        ("text-2000000", true),
+        ("mixed", true),
+        ("same", true),
+        ("size-300000", false),
+    ] {
+        let nid = filesystem.lookup(&root, name.as_bytes()).unwrap().unwrap();
+        let inode = filesystem.read_inode(nid).unwrap();
+        let compressed = compressed && variant.is_compressed();
+        assert_eq!(inode.is_compressed(), compressed, "{name}");
+        if compressed {
+            check_extents(&filesystem, &inode, &path, name);
+        }
+    }
+}
+
+/// Compares the extents of the file `name` with those `dump.erofs` finds.
+fn check_extents(filesystem: &Filesystem<&Image>, inode: &Inode, image: &Path, name: &str) {
+    let cache = walk::Extents::new(0);
+    let mut buffer = vec![0; 65536];
+    let mut offset = 0;
+    while offset < inode.size {
+        let count = filesystem.read_cached(inode, offset, &mut buffer, &cache);
+        offset += count.unwrap() as u64;
+    }
+    let output = Command::new("dump.erofs")
+        .args([&format!("--path=/{name}"), "-e"])
+        .arg(image)
+        .output()
+        .unwrap();
+    // A line for each: `number: start.. end | length : start.. end | length`.
+    let text = String::from_utf8(output.stdout).unwrap();
+    let expected: Vec<usize> = text
+        .lines()
+        .filter(|line| line.contains(".."))
+        .map(|line| {
+            let length = line.split('|').nth(1).unwrap().split(':').next().unwrap();
+            length.trim().parse().unwrap()
+        })
+        .collect();
+    assert!(!expected.is_empty(), "{name}: {text}");
+    assert_eq!(*cache.sizes.borrow(), expected, "{name}");
 }
 
 /// The files the image is made from.
@@ -257,6 +391,22 @@ fn populate(source: &Path, variant: &Variant) {
         )
         .unwrap();
     }
+    // What LZ4 makes smaller, around the ends of blocks; a mix with what it does not, so
+    // extents of all lengths and uncompressed ones; and what it makes extents of megabytes of.
+    for size in [
+        block + 1,
+        2 * block,
+        5 * block - 1,
+        65536,
+        65537,
+        300_000,
+        2_000_000,
+    ] {
+        let words = text(size as u64, size);
+        fs::write(source.join(format!("text-{size}")), words).unwrap();
+    }
+    fs::write(source.join("mixed"), mixed(3_000_000)).unwrap();
+    fs::write(source.join("same"), vec![b'='; 9_000_000]).unwrap();
     fs::write(source.join("dir/nested/deep.txt"), "deep\n").unwrap();
     fs::hard_link(source.join("hello.txt"), source.join("dir/hard-link")).unwrap();
     symlink("hello.txt", source.join("link-short")).unwrap();
@@ -317,6 +467,41 @@ fn pattern(seed: u64, length: usize) -> Vec<u8> {
             (state >> 33) as u8 | 1
         })
         .collect()
+}
+
+/// Deterministic words, which LZ4 makes about half as long.
+fn text(seed: u64, length: usize) -> Vec<u8> {
+    let mut words = Vec::with_capacity(length + 16);
+    for number in pattern(seed, length / 2 + 1) {
+        // Two of the letters are random, so words repeat, but not too often.
+        words.extend_from_slice(&[b'a' + number % 26, b'e', b'r', b'o', b'f', b's', b' ']);
+        if number % 32 < 8 {
+            words.extend_from_slice(&[b'0' + number / 32, b'\n']);
+        }
+        if words.len() >= length {
+            break;
+        }
+    }
+    words.truncate(length);
+    words
+}
+
+/// Pieces of text, of random bytes and of one repeated byte, 100 bytes to 60 KB each.
+fn mixed(length: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(length + 65536);
+    for (index, size) in pattern(5, length).chunks(2).enumerate() {
+        let size = 100 + usize::from(size[0]) * usize::from(size[1]);
+        match index % 3 {
+            0 => bytes.extend(text(index as u64, size)),
+            1 => bytes.extend(pattern(index as u64, size)),
+            _ => bytes.resize(bytes.len() + size, index as u8),
+        }
+        if bytes.len() >= length {
+            break;
+        }
+    }
+    bytes.truncate(length);
+    bytes
 }
 
 /// An entry, owned: its name, nid, type and `next`.
@@ -426,12 +611,20 @@ fn check_metadata(inode: &Inode, path: &Path, variant: &Variant) {
 /// whole file at once.
 fn check_contents(filesystem: &Filesystem<&Image>, inode: &Inode, path: &Path) {
     let source = File::open(path).unwrap();
+    let cache = walk::Extents::new(0);
     for piece in [1000, 4096, 100_000] {
         let mut buffer = vec![0xaa; piece];
         let mut expected = vec![0; piece];
         let mut offset = 0;
         loop {
-            let count = filesystem.read(inode, offset, &mut buffer).unwrap();
+            // Both ways to read, but small pieces only with a cache: without one, each piece
+            // decompresses the whole extent again.
+            let count = if piece == 100_000 {
+                filesystem.read(inode, offset, &mut buffer)
+            } else {
+                filesystem.read_cached(inode, offset, &mut buffer, &cache)
+            }
+            .unwrap_or_else(|error| panic!("{} at {offset}: {error}", path.display()));
             if count == 0 {
                 break;
             }
@@ -572,8 +765,8 @@ fn bad_superblocks_are_refused_as_linux_refuses_them() {
         let features = 1u32 << bit;
         let error = open_changed(&image, FEATURES, &features.to_le_bytes());
         match bit {
-            0 | 2 | 6 => assert_eq!(error, None, "feature {bit}"),
-            1..=8 => assert!(
+            0..=2 | 6 => assert_eq!(error, None, "feature {bit}"),
+            3..=8 => assert!(
                 matches!(error, Some(Error::Unsupported(_))),
                 "feature {bit}: {error:?}"
             ),
@@ -615,33 +808,175 @@ fn the_lz4_feature_alone_changes_nothing() {
     assert_eq!(&data[..14], b"Hello, EROFS!\n");
 }
 
-/// A compressed file is refused, not read as if it were plain; the others are read.
-#[test]
-fn compressed_files_are_refused() {
-    let work = work("compressed");
+/// An image with one compressed file (`text`, of `length` bytes), and where the header of its
+/// index is.
+fn small_compressed(name: &str, options: &[&str], length: usize) -> (Vec<u8>, usize) {
+    let work = work(name);
     let source = work.join("files");
     fs::create_dir_all(&source).unwrap();
-    fs::write(source.join("zeros"), vec![b'z'; 100_000]).unwrap();
+    fs::write(source.join("text"), text(1, length)).unwrap();
     fs::write(source.join("small"), "small").unwrap();
     let path = work.join("image");
-    make(&path, &source, 4096, &["-zlz4"]);
-    let image = Image::open(&path);
-    let filesystem = match Filesystem::open(&image) {
-        Ok(filesystem) => filesystem,
-        // A version that also sets a compression feature this crate does not know.
-        Err(error) => {
-            assert!(matches!(error, Error::Unsupported(_)), "{error}");
-            return;
-        }
-    };
+    let mut all = vec!["-Enosbcrc,force-inode-compact", TIME_OPTION];
+    all.extend(options);
+    make(&path, &source, 4096, &all);
+    let image = fs::read(path).unwrap();
+    let filesystem = Filesystem::open(image.as_slice()).unwrap();
+    let nid = filesystem.lookup(&filesystem.root().unwrap(), b"text");
+    let metadata = u32::from_le_bytes(image[SUPERBLOCK + 40..][..4].try_into().unwrap());
+    let inode = metadata as usize * 4096 + nid.unwrap().unwrap() as usize * 32;
+    // Behind a compact inode without extended attributes.
+    (image, inode + 32)
+}
+
+/// Enough clusters for a pack of 16 entries in a compact index.
+const MANY_CLUSTERS: usize = 100_000;
+
+/// The error of reading `text` in `image` with `bytes` at `offset`. The other file must not
+/// notice.
+fn read_changed(image: &[u8], offset: usize, bytes: &[u8]) -> Option<Error> {
+    let mut image = image.to_vec();
+    image[offset..offset + bytes.len()].copy_from_slice(bytes);
+    let filesystem = Filesystem::open(image.as_slice()).unwrap();
     let root = filesystem.root().unwrap();
-    let zeros = filesystem.lookup(&root, b"zeros").unwrap().unwrap();
-    assert_eq!(
-        filesystem.read_inode(zeros).err(),
-        Some(Error::Unsupported("a compressed file"))
+    let read = |name: &[u8]| {
+        let nid = filesystem.lookup(&root, name).unwrap().unwrap();
+        let mut buffer = vec![0; MANY_CLUSTERS];
+        let inode = filesystem.read_inode(nid)?;
+        let count = filesystem.read(&inode, 0, &mut buffer)?;
+        buffer.truncate(count);
+        Ok(buffer)
+    };
+    assert_eq!(read(b"small").unwrap(), b"small");
+    let result = read(b"text");
+    if let Ok(found) = &result {
+        assert!(*found == text(1, MANY_CLUSTERS), "wrong bytes, no error");
+    }
+    result.err()
+}
+
+/// What this crate does not read of the compressed layouts is an error for that file.
+#[test]
+fn other_ways_to_compress_are_refused() {
+    for (name, options, compact) in [
+        ("options-small", &["-zlz4"][..], true),
+        ("options-large", &["-zlz4hc", "-C16384"], true),
+        ("options-full", &["-zlz4", "-Elegacy-compress"], false),
+    ] {
+        let (image, header) = small_compressed(name, options, MANY_CLUSTERS);
+        assert_eq!(read_changed(&image, 0, &[]), None);
+        let large = image[FEATURES] & 2 != 0;
+        let unsupported = |error| matches!(error, Some(Error::Unsupported(_)));
+        let corrupted = |error| matches!(error, Some(Error::Corrupted(_)));
+
+        let options = u16::from_le_bytes([image[header + 4], image[header + 5]]);
+        for bit in 0..16 {
+            let changed = options ^ (1 << bit);
+            let error = read_changed(&image, header + 4, &changed.to_le_bytes());
+            match bit {
+                // The two sizes of entries, taken for each other: wrong, never unnoticed.
+                0 if compact => assert!(error.is_some(), "{name}"),
+                // Large data for the first algorithm and the second: only both, in a compact
+                // index, and only if the superblock says so.
+                1 | 2 if compact || !large => assert!(corrupted(error), "{name}: {bit}"),
+                _ => assert!(unsupported(error), "{name}: option {bit}: {error:?}"),
+            }
+        }
+        for algorithm in 1..16 {
+            let error = read_changed(&image, header + 6, &[algorithm]);
+            assert!(if algorithm < 4 {
+                corrupted(error)
+            } else {
+                unsupported(error)
+            });
+        }
+        for bits in [1, 2, 7, 8, 0x80] {
+            assert!(unsupported(read_changed(&image, header + 7, &[bits])));
+        }
+    }
+}
+
+/// Extents are decompressed once while they are kept, and the ones used last are kept, up to
+/// the limit.
+#[test]
+fn the_cache_keeps_what_was_used_last() {
+    let (image, _) = small_compressed("cache", &["-zlz4"], MANY_CLUSTERS);
+    let filesystem = Filesystem::open(image.as_slice()).unwrap();
+    let nid = filesystem.lookup(&filesystem.root().unwrap(), b"text");
+    let inode = filesystem.read_inode(nid.unwrap().unwrap()).unwrap();
+    let source = text(1, MANY_CLUSTERS);
+    let read = |cache: &walk::Extents, offset: usize| {
+        let mut byte = [0];
+        let count = filesystem.read_cached(&inode, offset as u64, &mut byte, cache);
+        assert_eq!((count, byte[0]), (Ok(1), source[offset]), "{offset}");
+        cache.sizes.borrow().len()
+    };
+
+    // Everything fits: each extent once, however often it is read.
+    let all = walk::Extents::new(usize::MAX);
+    for _ in 0..2 {
+        for offset in (0..MANY_CLUSTERS).step_by(100) {
+            read(&all, offset);
+        }
+    }
+    let sizes = all.sizes.borrow().clone();
+    assert_eq!(sizes.iter().sum::<usize>(), MANY_CLUSTERS);
+    assert_eq!(all.kept(), MANY_CLUSTERS);
+    assert!(sizes.len() >= 4, "{sizes:?}");
+    let starts: Vec<usize> = (0..4).map(|index| sizes[..index].iter().sum()).collect();
+
+    // Room for the first three. The first is used again, so the second makes room for the
+    // fourth.
+    let three = walk::Extents::new(
+        sizes[..3]
+            .iter()
+            .sum::<usize>()
+            .max(sizes[0] + sizes[2] + sizes[3]),
     );
-    let small = filesystem.lookup(&root, b"small").unwrap().unwrap();
-    assert_eq!(filesystem.read_inode(small).unwrap().size, 5);
+    for (offset, decompressed) in [
+        (starts[0], 1),
+        (starts[1], 2),
+        (starts[2], 3),
+        (starts[0], 3),
+        (starts[3], 4),
+        (starts[0], 4),
+        (starts[2], 4),
+        (starts[1] - 1, 4),
+        (starts[1], 5),
+    ] {
+        assert_eq!(read(&three, offset), decompressed, "{offset}");
+    }
+
+    // No room at all: still the last one.
+    let one = walk::Extents::new(0);
+    for (offset, decompressed) in [(starts[0], 1), (starts[1] - 1, 1), (starts[1], 2), (0, 3)] {
+        assert_eq!(read(&one, offset), decompressed, "{offset}");
+    }
+    assert_eq!(one.kept(), sizes[0]);
+}
+
+/// The compression settings behind the superblock.
+#[test]
+fn compression_settings_are_checked_as_linux_does() {
+    let (image, _) = small_compressed("settings", &["-zlz4hc", "-C16384"], 30_000);
+    let algorithms = SUPERBLOCK + 84;
+    assert_eq!(image[algorithms..][..2], [1, 0]);
+    let settings = SUPERBLOCK + 128;
+    assert_eq!(image[settings..][..2], [14, 0]);
+    for algorithm in 1..16 {
+        let error = open_changed(&image, algorithms, &(1u16 << algorithm).to_le_bytes());
+        assert!(matches!(error, Some(Error::Unsupported(_))), "{algorithm}");
+    }
+    assert!(matches!(
+        open_changed(&image, settings, &[13]),
+        Some(Error::Invalid(_))
+    ));
+    // 256 blocks of 4 KiB are 1 MiB.
+    assert_eq!(open_changed(&image, settings + 4, &[0, 1]), None);
+    assert!(matches!(
+        open_changed(&image, settings + 4, &[1, 1]),
+        Some(Error::Invalid(_))
+    ));
 }
 
 #[test]
@@ -732,20 +1067,41 @@ fn damaged_images_never_panic() {
         ("damaged-chunks", &["-Enosbcrc", "--chunksize=1024"]),
         ("damaged-extended", &["-Enosbcrc,force-inode-extended"]),
     ] {
-        let image = small(name, options);
-        assert_eq!(walk::exercise(&image), 6, "{name}");
-        let mut damaged = image.clone();
-        for offset in 0..image.len() {
+        damage(name, &small(name, options), 6);
+    }
+}
+
+#[test]
+fn damaged_compressed_images_never_panic() {
+    for (name, options) in [
+        ("damaged-lz4", &["-zlz4"][..]),
+        ("damaged-lz4-large", &["-zlz4hc", "-C16384"]),
+        ("damaged-lz4-full", &["-zlz4", "-Elegacy-compress"]),
+    ] {
+        damage(name, &small_compressed(name, options, 30_000).0, 3);
+    }
+}
+
+/// `files` is how many inodes the walk reads in the whole image. All cores share the work.
+fn damage(name: &str, image: &[u8], files: usize) {
+    assert_eq!(walk::exercise(image), files, "{name}");
+    let threads = thread::available_parallelism().map_or(1, usize::from);
+    let damage_every = |first: usize| {
+        let mut damaged = image.to_vec();
+        for offset in (first..image.len()).step_by(threads) {
             for value in [0, 0xff, image[offset] ^ 1, image[offset] ^ 0x80] {
                 damaged[offset] = value;
                 walk::exercise(&damaged);
             }
             damaged[offset] = image[offset];
+            walk::exercise(&image[..offset]);
         }
-        for length in 0..image.len() {
-            walk::exercise(&image[..length]);
+    };
+    thread::scope(|scope| {
+        for first in 0..threads {
+            scope.spawn(move || damage_every(first));
         }
-    }
+    });
 }
 
 /// An error names the inode it is about.

@@ -19,8 +19,11 @@
 #[path = "../../../testing/images.rs"]
 mod images;
 
+use std::cell::RefCell;
+use std::sync::Arc;
+
 pub use images::{apply_patches, from_text, to_text};
-use ochra_erofs::{Device, FileType, Filesystem, Inode};
+use ochra_erofs::{Cache, Decompressed, Device, Error, FileType, Filesystem, Inode, Recent};
 
 /// Directory entries visited in all.
 const MAX_ENTRIES: usize = 20_000;
@@ -31,9 +34,49 @@ const MAX_DEPTH: usize = 16;
 /// coverage.
 const NAMES_PER_DIRECTORY: usize = 64;
 
+/// A [`Cache`] for one thread.
+pub struct Extents {
+    recent: RefCell<Recent>,
+    /// The size of each extent it had to have decompressed.
+    pub sizes: RefCell<Vec<usize>>,
+}
+
+impl Extents {
+    /// Keeps at most `limit` bytes, or one extent.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            recent: RefCell::new(Recent::new(limit)),
+            sizes: RefCell::default(),
+        }
+    }
+
+    pub fn kept(&self) -> usize {
+        self.recent.borrow().size()
+    }
+}
+
+impl Cache for Extents {
+    fn get(
+        &self,
+        nid: u64,
+        offset: u64,
+        decompress: &mut dyn FnMut() -> Result<Decompressed, Error>,
+    ) -> Result<Arc<Decompressed>, Error> {
+        if let Some(extent) = self.recent.borrow_mut().find(nid, offset) {
+            return Ok(extent);
+        }
+        let extent = Arc::new(decompress()?);
+        self.sizes.borrow_mut().push(extent.size());
+        drop(self.recent.borrow_mut().keep(extent.clone()));
+        Ok(extent)
+    }
+}
+
 struct Budget {
     entries: usize,
     bytes: u64,
+    /// What files are read into.
+    buffer: Vec<u8>,
 }
 
 /// Opens `image` and goes through everything in it. Returns how many inodes could be read.
@@ -48,6 +91,7 @@ pub fn exercise(image: &[u8]) -> usize {
     let mut budget = Budget {
         entries: MAX_ENTRIES,
         bytes: MAX_BYTES,
+        buffer: vec![0; 65536],
     };
     1 + walk(&filesystem, &root, 0, &mut budget)
 }
@@ -114,13 +158,18 @@ fn read_file<D: Device>(filesystem: &Filesystem<D>, inode: &Inode, budget: &mut 
     if budget.bytes == 0 {
         return;
     }
-    let mut buffer = vec![0; 65536];
-    if let Ok(count) = filesystem.read(inode, 0, &mut buffer) {
+    // Enough for a usual file, so its extents are decompressed once.
+    let cache = Extents::new(1 << 20);
+    let buffer = &mut budget.buffer;
+    if let Ok(count) = filesystem.read_cached(inode, 0, buffer, &cache) {
         assert_eq!(count as u64, inode.size.min(65536));
         budget.bytes = budget.bytes.saturating_sub(count as u64);
     }
     for part in 1..=16 {
         let offset = inode.size / 16 * part;
-        let _ = filesystem.read(inode, offset.saturating_sub(1), &mut buffer[..1]);
+        let _ = filesystem.read_cached(inode, offset.saturating_sub(1), &mut buffer[..1], &cache);
     }
+    // Decompressing costs time as reading does.
+    let decompressed: usize = cache.sizes.borrow().iter().sum();
+    budget.bytes = budget.bytes.saturating_sub(decompressed as u64);
 }

@@ -4,6 +4,8 @@ Short record of what was decided and why. Newest first.
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| 2026-12-23 | EROFS keeps the last decompressed extents per volume (up to 4 MiB) and decompresses one at a time; a cluster larger than a block, interlaced data and a second algorithm are refused | a page at a time would decompress an extent dozens of times, and hostile images must not take memory without limit; no `mkfs.erofs` makes the refused layouts in an image that mounts, so nothing could check our reading of them |
+| 2026-12-23 | LZ4 data in the form from before Linux 5.4 (zeros behind it) is read | the only full index that erofs-utils 1.7 (CI) makes comes with it; it takes three lines, as the decompressor stops when the output is full |
 | 2026-12-23 | P5 (EROFS) in two pitstops: P5a without compression, P5b with LZ4, then the tag `stage-3`. LZ4 is the only algorithm; its decompressor is our own code, in `ochra-erofs` | measured on `/usr/lib/qt6`: 258 MB plain, 142 LZ4, 111 LZ4HC with 64 KiB clusters, 112 zstd with 64 KiB clusters; so LZ4 loses nothing here and is by far the simplest to decompress and to check |
 | 2026-12-23 | erofs-utils (`mkfs.erofs`, `fsck.erofs`) and `setfattr` are test tools, as e2fsprogs is; options are limited to those that 1.7 (CI) and 1.9 (the owner's machine) both have | an independent implementation judges ours; nothing of them goes into the kernel or the boot image |
 | 2026-12-23 | An EROFS feature Linux knows and OchraOS does not read is `EOPNOTSUPP` with a line in the log; one Linux does not know either is `EINVAL` | what Linux answers when it was built without the feature, so the two cases can be told apart |

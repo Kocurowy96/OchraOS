@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! The fuzzer's bytes are patches applied to a valid EROFS image (`walk::apply_patches`), so
-//! most inputs mount and the changes land in inodes, chunk lists and directories.
+//! most inputs mount and the changes land in inodes, directories, the indexes of compressed
+//! files and their data.
 
 #![no_main]
 

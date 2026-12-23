@@ -85,6 +85,11 @@ pub(crate) enum Layout {
         /// 8 bytes an entry instead of 4.
         indexes: bool,
     },
+    /// Compressed, with an index behind the inode that says where (`compressed.rs`).
+    Compressed {
+        /// Entries packed into 2 or 4 bytes instead of 8.
+        compact: bool,
+    },
 }
 
 /// One file, directory, link or device node.
@@ -114,6 +119,12 @@ pub(crate) fn is_extended(bytes: &[u8]) -> Result<bool, Error> {
 }
 
 impl Inode {
+    /// Whether its data is compressed, so that reading a part of it means decompressing more
+    /// (see [`Cache`](crate::Cache)).
+    pub fn is_compressed(&self) -> bool {
+        matches!(self.layout, Layout::Compressed { .. })
+    }
+
     /// The file type and permissions as `st_mode` has them.
     pub fn mode(&self) -> u32 {
         let kind = match self.file_type {
@@ -198,7 +209,8 @@ impl Inode {
             0 => Layout::Plain { start: place },
             2 => Layout::Inline { start: place },
             4 => chunks(superblock, place)?,
-            1 | 3 => return Err(Error::Unsupported("a compressed file")),
+            1 => Layout::Compressed { compact: false },
+            3 => Layout::Compressed { compact: true },
             _ => return Err(Error::Unsupported("an unknown data layout")),
         };
         let is_device = matches!(file_type, FileType::CharacterDevice | FileType::BlockDevice);
