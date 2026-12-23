@@ -268,12 +268,16 @@ fn populate(source: &Path, variant: &Variant) {
     for name in ["!bang", "-dash", "..x", ".hidden", "zażółć", "~tilde"] {
         fs::write(source.join(name), name).unwrap();
     }
-    let longest = "n".repeat(255);
-    fs::write(source.join(&longest), "the longest name").unwrap();
+    // One byte short of the longest: `mkfs.erofs` 1.7 cuts names of 255 bytes off and then
+    // does not find the file. `the_longest_name` has one of 255.
+    fs::write(source.join("n".repeat(254)), "a long name").unwrap();
 
-    // Mostly a hole, which chunks leave out.
+    // Mostly a hole, which chunks leave out. It starts with equal chunks, stored once: they
+    // keep `mkfs.erofs` 1.7 from joining chunks into larger ones, which loses the holes
+    // between them (the file in the image is then wrong, as its own `fsck.erofs` shows).
     let sparse = File::create(source.join("sparse.bin")).unwrap();
-    for offset in [0, 1 << 20, (3 << 20) + 5000] {
+    sparse.write_all_at(&vec![b's'; 128 << 10], 0).unwrap();
+    for offset in [1 << 20, (3 << 20) + 5000] {
         sparse.write_all_at(&pattern(offset, 5000), offset).unwrap();
     }
 
@@ -520,8 +524,12 @@ fn device_nodes_and_large_owners() {
     assert_eq!(filesystem.lookup(&large, b"x"), Err(Error::NotDirectory));
 }
 
-/// A small image in memory, to damage.
+/// A small image in memory, to damage, with blocks of 1 KiB.
 fn small(name: &str, options: &[&str]) -> Vec<u8> {
+    small_with_blocks(name, 1024, options)
+}
+
+fn small_with_blocks(name: &str, block_size: u64, options: &[&str]) -> Vec<u8> {
     let work = work(name);
     let source = work.join("files");
     fs::create_dir_all(source.join("dir")).unwrap();
@@ -530,7 +538,7 @@ fn small(name: &str, options: &[&str]) -> Vec<u8> {
     fs::write(source.join("dir/file"), "x").unwrap();
     symlink("hello.txt", source.join("link")).unwrap();
     let path = work.join("image");
-    make(&path, &source, 1024, options);
+    make(&path, &source, block_size, options);
     fs::read(path).unwrap()
 }
 
@@ -638,19 +646,80 @@ fn compressed_files_are_refused() {
 
 #[test]
 fn every_bit_of_the_superblock_is_covered_by_its_checksum() {
-    let image = small("checksum", &[]);
-    assert_eq!(open_changed(&image, 0, &[]), None);
-    for offset in SUPERBLOCK..SUPERBLOCK + 128 {
-        for bit in 0..8 {
-            let changed = image[offset] ^ (1 << bit);
-            let error = open_changed(&image, offset, &[changed]);
-            // The bit that says there is a checksum turns the check off: Linux's too.
-            if (offset, bit) == (SUPERBLOCK + 8, 0) {
-                assert_eq!(error, None);
-            } else {
-                assert!(error.is_some(), "byte {offset}, bit {bit}");
+    for block_size in [1024, 4096] {
+        let image = small_with_blocks(&format!("checksum-{block_size}"), block_size, &[]);
+        assert_eq!(open_changed(&image, 0, &[]), None);
+        // `mkfs.erofs` 1.7 writes the checksum into block 0 whatever the block size, so its
+        // images with blocks of 1 KiB, whose superblock is in block 1, have none.
+        let has_checksum = image[SUPERBLOCK + 8] & 1 != 0;
+        if block_size == 1024 && !has_checksum {
+            continue;
+        }
+        assert!(has_checksum);
+        for offset in SUPERBLOCK..SUPERBLOCK + 128 {
+            for bit in 0..8 {
+                let changed = image[offset] ^ (1 << bit);
+                let error = open_changed(&image, offset, &[changed]);
+                // The bit that says there is a checksum turns the check off: Linux's too.
+                if (offset, bit) == (SUPERBLOCK + 8, 0) {
+                    assert_eq!(error, None);
+                } else {
+                    assert!(error.is_some(), "byte {offset}, bit {bit}");
+                }
             }
         }
+    }
+}
+
+/// A name of 255 bytes is read, one of 256 is not. No version of `mkfs.erofs` makes the
+/// second, and 1.7 not even the first, so a name of 254 grows here in the image: it is the
+/// last thing in its directory, whose size grows with it.
+#[test]
+fn the_longest_name() {
+    let work = work("longest-name");
+    let source = work.join("files");
+    fs::create_dir_all(source.join("dir")).unwrap();
+    fs::write(source.join("dir").join("n".repeat(254)), "found").unwrap();
+    let path = work.join("image");
+    make(&path, &source, 4096, &["-Enosbcrc"]);
+    let mut image = fs::read(path).unwrap();
+    let metadata = u32::from_le_bytes(image[SUPERBLOCK + 40..][..4].try_into().unwrap());
+
+    for length in 254..=256 {
+        let filesystem = Filesystem::open(image.as_slice()).unwrap();
+        let root = filesystem.root().unwrap();
+        let nid = filesystem.lookup(&root, b"dir").unwrap().unwrap();
+        let directory = filesystem.read_inode(nid).unwrap();
+        let name = "n".repeat(length);
+        let found = filesystem.lookup(&directory, name.as_bytes());
+        let mut listed = Vec::new();
+        let result = filesystem.read_dir(&directory, 0, |entry| {
+            listed.push(entry.name.to_vec());
+            true
+        });
+        if length == 256 {
+            let corrupted = |error| matches!(error, Some(Error::Corrupted(_)));
+            assert!(corrupted(result.err()), "{result:?}");
+            break;
+        }
+        assert_eq!(result.map(|_| ()), Ok(()));
+        assert_eq!(listed, [&b"."[..], b"..", name.as_bytes()]);
+        let file = filesystem.read_inode(found.unwrap().unwrap()).unwrap();
+        let mut data = [0; 8];
+        assert_eq!(filesystem.read(&file, 0, &mut data), Ok(5));
+        assert_eq!(&data[..5], b"found");
+
+        // One more `n` behind the name, and one byte more in the directory's inode.
+        let size = u32::try_from(directory.size).unwrap();
+        let inode = metadata as usize * 4096 + nid as usize * 32;
+        let end = image
+            .windows(length)
+            .position(|bytes| bytes == name.as_bytes())
+            .unwrap()
+            + length;
+        assert_eq!(image[end], 0, "no room behind the name");
+        image[end] = b'n';
+        image[inode + 8..][..4].copy_from_slice(&(size + 1).to_le_bytes());
     }
 }
 
