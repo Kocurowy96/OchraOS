@@ -2,7 +2,8 @@
 //
 // mount(2) and umount2(2): the errors, in the order Linux checks them; a tmpfs mounted with
 // options, in use (EBUSY), unmounted lazily (MNT_DETACH) and by expiry (MNT_EXPIRE); a
-// read-only tmpfs refusing every change with EROFS; and a user who is not root.
+// read-only tmpfs refusing every change with EROFS; unmounting right after the last program on
+// it has ended; and a user who is not root.
 //
 // Must start as root (the "_root" in the name): on the host, `cargo xtask` compares with
 // mount_root.expected, which CI checks against the host Linux run under sudo. Everything is
@@ -110,7 +111,55 @@ static void not_root(void) {
     printf("  (child exited with %d)\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
 }
 
-int main(void) {
+static void copy_this_program(const char *to) {
+    char bytes[4096];
+    ssize_t count;
+    int from = open("/proc/self/exe", O_RDONLY);
+    int fd = open(to, O_CREAT | O_WRONLY, 0700);
+    while ((count = read(from, bytes, sizeof bytes)) > 0) {
+        write(fd, bytes, (size_t)count);
+    }
+    close(from);
+    close(fd);
+}
+
+// Whoever has waited for a program can unmount the filesystem it came from at once, even if the
+// program's current directory and its root were there too. Many times, as a kernel that lets go
+// of them a little too late is only sometimes caught.
+static void after_exit(void) {
+    enum { ROUNDS = 200 };
+    int ran = 0, unmounted = 0;
+    for (int round = 0; round < ROUNDS; round++) {
+        mount("test", target, "tmpfs", 0, NULL);
+        copy_this_program(inside);
+        pid_t child = fork();
+        if (child == 0) {
+            chdir(target);
+            if (round % 2 == 1) {
+                chroot(".");
+            }
+            execl("./inside", "inside", "child", NULL);
+            _exit(127);
+        }
+        int status = -1;
+        waitpid(child, &status, 0);
+        ran += status == 0;
+        // Later rounds need the place, so it goes in any case.
+        if (umount2(target, 0) == 0) {
+            unmounted++;
+        } else {
+            umount2(target, MNT_DETACH);
+        }
+    }
+    report("programs that ran", ran);
+    report("unmounted right after", unmounted);
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) {
+        return 0;
+    }
     check("mkdtemp", mkdtemp(directory) != NULL);
     snprintf(target, sizeof target, "%s/target", directory);
     snprintf(file, sizeof file, "%s/file", directory);
@@ -124,6 +173,7 @@ int main(void) {
     busy_and_expiry();
     lazy();
     read_only();
+    after_exit();
     not_root();
 
     report("unlink", unlink(file));

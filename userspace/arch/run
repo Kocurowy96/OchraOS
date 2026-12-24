@@ -7,6 +7,14 @@
 
 results=$1
 shift
+# Whoever started this may have left files open (GitHub's runner does), and every program here
+# would inherit them. 255 is bash's own: this script.
+for file in /proc/self/fd/*; do
+    number=${file##*/}
+    if ((number > 2 && number != 255)); then
+        exec {number}>&-
+    fi
+done
 umask 022
 for name in "$@"; do
     echo "arch: running $name"

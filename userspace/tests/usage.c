@@ -49,6 +49,11 @@ static int about(long value, long wanted) {
     return value >= wanted - 20 && value <= wanted + 60;
 }
 
+// The same with a tolerance for rounding: some of these numbers are in ticks of 10 ms.
+static int between(long value, long least, long most) {
+    return value >= least - 20 && value <= most + 20;
+}
+
 // Fields 14 to 17 of /proc/self/stat: utime, stime, cutime and cstime, in ticks of 10 ms.
 static void from_proc(long times[4]) {
     char line[1024] = "";
@@ -105,7 +110,9 @@ int main(void) {
     getrusage(RUSAGE_SELF, &usage);
     check("waits", usage.ru_nvcsw - before.ru_nvcsw >= 5 && usage.ru_nvcsw - before.ru_nvcsw < 50);
 
-    // A child that has a child: it counts once it was waited for.
+    // A child that has a child: it counts once it was waited for. They run one after the other,
+    // so together they cannot have used more than the time that went by.
+    long before_child = clock_now(CLOCK_MONOTONIC);
     pid_t child = fork();
     if (child == 0) {
         check("a child starts at 0", own() < 50);
@@ -126,14 +133,15 @@ int main(void) {
     int status;
     memset(&usage, 0xff, sizeof usage);
     check("wait4", wait4(child, &status, 0, &usage) == child);
-    check("tells of both", about(total(&usage), 200));
+    long passed = clock_now(CLOCK_MONOTONIC) - before_child;
+    check("tells of both", between(total(&usage), 200, passed));
     report("the end was good", status);
     getrusage(RUSAGE_CHILDREN, &usage);
-    check("RUSAGE_CHILDREN", about(total(&usage), 200));
+    check("RUSAGE_CHILDREN", between(total(&usage), 200, passed));
     times(&ticks);
-    check("times too", about((ticks.tms_cutime + ticks.tms_cstime) * 10, 200));
+    check("times too", between((ticks.tms_cutime + ticks.tms_cstime) * 10, 200, passed));
     from_proc(proc);
-    check("and /proc", about((proc[2] + proc[3]) * 10, 200));
+    check("and /proc", between((proc[2] + proc[3]) * 10, 200, passed));
     check("the clock is gone", clock_now(clock) == -1);
     report("nobody's clock", clock_getcpuclockid(0x0fffffff, &clock) != 0);
     report("getrusage of others", getrusage(5, &usage));

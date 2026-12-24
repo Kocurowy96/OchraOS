@@ -394,10 +394,11 @@ impl ProcessDirectory {
 fn inspected<T>(subject: &Subject, get: impl Fn(&Process) -> Result<T, Errno>) -> Result<T, Errno> {
     let target = subject.find()?;
     may_inspect(&target)?;
-    if target.exit().is_some() {
-        return Err(ENOENT);
-    }
-    get(&target)
+    let found = get(&target)?;
+    // Afterwards: an exiting process gives up its memory first, then the rest. As long as it
+    // has its memory, what was found is still true.
+    target.space().map_err(|_| ENOENT)?;
+    Ok(found)
 }
 
 impl Listing for ProcessDirectory {

@@ -490,7 +490,8 @@ pub fn exec(
     let old = process.space.lock().replace(image.space.clone());
     *process.name.lock() = String::from(path);
     process.set_command(path.rsplit('/').next().unwrap_or(path));
-    *process.executable.lock() = image.executable;
+    let old_program = core::mem::replace(&mut *process.executable.lock(), image.executable);
+    drop(old_program);
     *process.arguments.lock() = image.arguments;
     *process.environment.lock() = image.environment;
     process.executed.store(true, Ordering::Relaxed);
@@ -555,6 +556,7 @@ pub fn exit(process: Arc<Process>, exit: Exit) -> ! {
     if let Some(space) = space {
         release(&space);
     }
+    leave_filesystems(&process);
     *process.exit.lock() = Some(exit);
 
     let init = INIT.load(Ordering::Relaxed);
@@ -622,6 +624,20 @@ pub fn exit(process: Arc<Process>, exit: Exit) -> ! {
     // The record lives on while the table (a zombie) or the task's `Thread` holds it.
     drop(process);
     sched::exit_current()
+}
+
+/// Lets go of the places in filesystems that an exiting process still has. Its record would
+/// hold them until the last user of that is gone, a moment after the parent heard of the exit;
+/// but the parent may want to unmount the filesystem at once.
+fn leave_filesystems(process: &Process) {
+    // A path cannot be empty, and `/` is never unmounted. Nobody gets to see it: /proc looks
+    // whether the process still has its memory, which went before.
+    let root = vfs::root();
+    let program = process.executable.lock().take();
+    let cwd = core::mem::replace(&mut *process.cwd.lock(), root.clone());
+    let own_root = core::mem::replace(&mut *process.root.lock(), root);
+    // Not under the locks: the last user of a removed file also frees its blocks.
+    drop((program, cwd, own_root));
 }
 
 /// Which children `wait4` waits for.

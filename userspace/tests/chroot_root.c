@@ -24,6 +24,8 @@ static ino_t inode(const char *path) {
 }
 
 int main(void) {
+    // On the host the test starts wherever xtask runs.
+    chdir("/");
     mkdir("/tmp/jail", 0755);
     mkdir("/tmp/jail/inside", 0755);
     close(open("/tmp/jail/file", O_WRONLY | O_CREAT, 0644));

@@ -45,6 +45,8 @@ Stage 4, full userspace (in progress).
 
 ### Fixed
 
+- A filesystem could be "busy" for a moment after the last program from it had ended, so
+  `umount` right after it sometimes failed.
 - `du` and `ls -s` showed numbers made from the length of files, not the room they take.
 - After a program changed its user, that user could read its private files in `/proc`.
 - `pread` and `pwrite` on `/dev/zero`, `/dev/null`, `/dev/full` and `/dev/urandom` failed.

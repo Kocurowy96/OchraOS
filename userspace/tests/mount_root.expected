@@ -42,6 +42,8 @@ access W_OK: -1 errno 30
 access R_OK: 0
 chmod: -1 errno 30
 umount2: 0
+programs that ran: 200
+unmounted right after: 200
 as user 65534:
   mount: -1 errno 1
   umount2: -1 errno 1
