@@ -20,7 +20,8 @@
 //! /bin/<name>     userspace/<name>.c
 //! /tests/<name>   userspace/tests/<name>.c (syscall tests, compared with the host Linux)
 //! /checks/<name>  userspace/checks/<name>.c (tests of what the host does not have, such as
-//!                 the test disks: they check their own results; /init runs them)
+//!                 the test disks: they check their own results; /init runs them, or
+//!                 `cargo xtask test` types their names into the shell)
 //! ```
 
 use std::path::{Path, PathBuf};

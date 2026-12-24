@@ -56,8 +56,8 @@ cached page (one 4 KiB frame, "up to date" and "dirty" flags).
   into processes (read-only or copy-on-write for `MAP_PRIVATE`, shared for `MAP_SHARED`), and
   `ld.so` loads libraries without copying. `ochra-frame` will get the API to map a shared
   frame that the address space does not own.
-- No eviction in stage 3 (memory is plentiful in tests); a least-recently-used shrinker comes
-  with memory pressure handling.
+- No eviction in stage 3 (memory is plentiful in tests); clean pages are given back when
+  memory is short from step P1b of stage 4 on (`docs/memory.md`).
 
 Disks get a separate block cache (P3) for metadata (superblock, inode tables, directories,
 bitmaps); file contents never pass through it twice.
@@ -124,7 +124,7 @@ Rules that prevent deadlocks:
 - with no `/init` in the initramfs (or no initramfs), the kernel mounts the disk `root=`
   names in place of the tmpfs and starts init from it (P4c, "As built in P4c" below); with
   an `/init` in the initramfs, `root=` is left to it, as on Linux (`switch_root` from an
-  initramfs comes in stage 4, with mkinitcpio).
+  initramfs comes in stage 4, step P5).
 
 ## Directory reading
 

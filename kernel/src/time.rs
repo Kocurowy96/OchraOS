@@ -130,6 +130,12 @@ pub fn sleep_until(deadline: u64) -> Result<(), crate::errno::Errno> {
     SLEEPERS.wait_interruptible(|| (monotonic() >= deadline).then_some(()))
 }
 
+/// Sleeps until the next timer tick (at most 10 ms), whatever signals come.
+pub fn wait_for_tick() {
+    let now = ticks();
+    SLEEPERS.wait_until(|| (ticks() > now).then_some(()));
+}
+
 /// Seconds since 1970 of a date (UTC): days from the civil date, as in Howard Hinnant's
 /// `days_from_civil`.
 fn unix_seconds(date: &rtc::DateTime) -> u64 {

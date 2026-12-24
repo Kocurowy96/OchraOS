@@ -16,15 +16,19 @@
 //! - Every size is rounded up to 16 bytes. Blocks therefore always start on a 16-byte
 //!   boundary and every left-over piece has room for the 16-byte free block header.
 //!
+//! - Under memory pressure [`trim`] gives whole free pages back to the frame allocator. The
+//!   addresses they had become a "hole", where the heap grows again first.
+//!
 //! First fit walks the list on every allocation; size classes ("slabs") can replace it if
 //! profiling ever shows it matters.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::{self, NonNull};
 
-use crate::sync::IrqMutex;
+use crate::sync::{IrqMutex, TryMutex};
 
 use super::FRAME_SIZE;
+use super::frames::Reserve;
 use super::paging::{self, KERNEL_REGIONS_BASE};
 
 /// Start of the heap's virtual range (PML4 slot 508).
@@ -35,12 +39,17 @@ const HEAP_MAX: u64 = 256 * 1024 * 1024 * 1024;
 const GROW_STEP: u64 = 256 * 1024;
 /// Allocation granularity and size of the free block header.
 const BLOCK: usize = 16;
+/// [`trim`] leaves shorter runs of free pages alone (64 KiB).
+const TRIM_PAGES: u64 = 16;
+/// Most holes the heap can have; with more, [`trim`] stops.
+const MAX_HOLES: usize = 64;
 
 #[global_allocator]
 static HEAP: Heap = Heap(IrqMutex::new(FreeList {
     head: None,
     end: HEAP_BASE,
     used: 0,
+    holes: [Hole { start: 0, pages: 0 }; MAX_HOLES],
 }));
 
 struct Heap(IrqMutex<FreeList>);
@@ -64,6 +73,15 @@ struct FreeList {
     end: u64,
     /// Bytes handed out and not yet returned.
     used: usize,
+    /// Parts of `HEAP_BASE..end` that are not mapped, in no order; unused slots have 0 pages.
+    holes: [Hole; MAX_HOLES],
+}
+
+/// Pages [`trim`] unmapped.
+#[derive(Clone, Copy)]
+struct Hole {
+    start: u64,
+    pages: u64,
 }
 
 // SAFETY: the links point into the heap's own mapped range, and every access goes through
@@ -91,9 +109,31 @@ pub fn stats() -> Stats {
         link = unsafe { (*block.as_ptr()).next };
     }
     Stats {
-        mapped: list.end - HEAP_BASE,
+        mapped: list.end - HEAP_BASE - list.holes.iter().map(Hole::bytes).sum::<u64>(),
         used: list.used,
         free_blocks,
+    }
+}
+
+/// Gives whole free pages back to the frame allocator (runs of at least [`TRIM_PAGES`]), and
+/// returns how many. Called when memory is short; it waits for the other CPUs (a TLB
+/// shootdown), so no spin lock may be held.
+pub fn trim() -> u64 {
+    // One at a time; whoever comes second finds the memory freed by the first.
+    static TRIMMING: TryMutex<()> = TryMutex::new(());
+    let Some(_guard) = TRIMMING.try_lock() else {
+        return 0;
+    };
+    let mut freed = 0;
+    loop {
+        // Out of the free list first, so nobody can be given these pages meanwhile...
+        let Some(hole) = HEAP.0.lock().take_free_pages() else {
+            return freed;
+        };
+        // ...then unmapped without the heap's lock, which other CPUs may be waiting for.
+        paging::unmap_new_pages(hole.start, hole.pages);
+        HEAP.0.lock().add_hole(hole);
+        freed += hole.pages;
     }
 }
 
@@ -229,21 +269,95 @@ impl FreeList {
         }
     }
 
-    /// Maps at least `bytes` more heap and adds it to the free list.
+    /// Maps at least `bytes` more heap and adds it to the free list. `None` if memory runs
+    /// out before (what was mapped until then stays in the list).
     ///
     /// # Safety
     ///
     /// The lock must be held (it is: this takes `&mut self` from inside the mutex).
     unsafe fn grow(&mut self, bytes: usize) -> Option<()> {
         let bytes = (bytes as u64).max(GROW_STEP).next_multiple_of(FRAME_SIZE);
-        if self.end + bytes > HEAP_BASE + HEAP_MAX {
+        let pages = bytes / FRAME_SIZE;
+        // Into a hole if one is large enough, so its addresses are used again.
+        let hole = self.holes.iter_mut().find(|hole| hole.pages >= pages);
+        let start = match &hole {
+            Some(hole) => hole.start,
+            None if self.end + bytes > HEAP_BASE + HEAP_MAX => return None,
+            None => self.end,
+        };
+        let mapped = paging::map_new_pages(start, pages, Reserve::All);
+        let mapped_bytes = mapped * FRAME_SIZE;
+        match hole {
+            Some(hole) => {
+                hole.start += mapped_bytes;
+                hole.pages -= mapped;
+            }
+            None => self.end += mapped_bytes,
+        }
+        if mapped > 0 {
+            // SAFETY: the range was just mapped and is not in the list yet.
+            unsafe { self.insert(start, mapped_bytes as usize) };
+        }
+        (mapped == pages).then_some(())
+    }
+
+    /// Takes a run of at least [`TRIM_PAGES`] whole pages out of the free list, if there is
+    /// one (and a slot to remember the hole).
+    fn take_free_pages(&mut self) -> Option<Hole> {
+        if self.holes.iter().all(|hole| hole.pages != 0) {
             return None;
         }
-        paging::map_new_pages(self.end, bytes / FRAME_SIZE)?;
-        let start = self.end;
-        self.end += bytes;
-        // SAFETY: the range was just mapped and is not in the list yet.
-        unsafe { self.insert(start, bytes as usize) };
-        Some(())
+        let mut link: *mut Link = &mut self.head;
+        // SAFETY: as in `take`: `link` always points to `self.head` or to the `next` field of a
+        // free block in the list, and every block in the list is a valid header. The pieces
+        // put back are parts of the block just taken out.
+        unsafe {
+            while let Some(block) = *link {
+                let block = block.as_ptr();
+                let start = block as u64;
+                let end = start + (*block).size as u64;
+                let first = start.next_multiple_of(FRAME_SIZE);
+                let last = end / FRAME_SIZE * FRAME_SIZE;
+                if last >= first + TRIM_PAGES * FRAME_SIZE {
+                    *link = (*block).next;
+                    if first > start {
+                        self.insert(start, (first - start) as usize);
+                    }
+                    if last < end {
+                        self.insert(last, (end - last) as usize);
+                    }
+                    return Some(Hole {
+                        start: first,
+                        pages: (last - first) / FRAME_SIZE,
+                    });
+                }
+                link = &mut (*block).next;
+            }
+        }
+        None
+    }
+
+    /// Remembers the unmapped range `new`, as part of a hole it touches if there is one.
+    /// `take_free_pages` made sure of a free slot.
+    fn add_hole(&mut self, new: Hole) {
+        for hole in self.holes.iter_mut().filter(|hole| hole.pages != 0) {
+            if hole.start + hole.bytes() == new.start {
+                hole.pages += new.pages;
+                return;
+            }
+            if new.start + new.bytes() == hole.start {
+                hole.start = new.start;
+                hole.pages += new.pages;
+                return;
+            }
+        }
+        let slot = self.holes.iter_mut().find(|hole| hole.pages == 0);
+        *slot.expect("a slot was free, and only `trim` fills them") = new;
+    }
+}
+
+impl Hole {
+    fn bytes(&self) -> u64 {
+        self.pages * FRAME_SIZE
     }
 }

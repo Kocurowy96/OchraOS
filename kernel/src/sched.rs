@@ -32,10 +32,12 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
+use log::debug;
 use ochra_frame::arch::{apic, interrupts};
 use ochra_frame::cpu_local;
+use ochra_frame::mm::frames::Reserve;
 use ochra_frame::mm::user::UserSpace;
 use ochra_frame::sync::{IrqMutex, TryMutex, TryMutexGuard};
 use ochra_frame::task::{self, Task};
@@ -142,7 +144,7 @@ static RUN_QUEUE: IrqMutex<RunQueue> = IrqMutex::new(RunQueue {
 });
 
 /// Puts a new task at the end of the queue.
-fn enqueue(task: Arc<Task>) {
+pub fn enqueue(task: Arc<Task>) {
     let kick = {
         let mut queue = RUN_QUEUE.lock();
         queue.ready.push_back(task);
@@ -153,33 +155,34 @@ fn enqueue(task: Arc<Task>) {
     }
 }
 
-/// Creates a kernel task and puts it at the end of the queue.
+/// Creates a kernel task and puts it at the end of the queue. The kernel's own tasks start
+/// at boot, when there is memory for them.
 pub fn spawn(name: &'static str, entry: fn() -> !) {
-    enqueue(task::spawn(name, entry, Some(Thread::new(None))));
+    let task = task::spawn(name, entry, Some(Thread::new(None)));
+    enqueue(task.expect("out of memory for a kernel task"));
 }
 
-/// Creates a user task (see `task::spawn_user`) of `process` and queues it.
-pub fn spawn_user(
+/// Creates a user task (see `task::spawn_user`) of `process`, for the caller to
+/// [`enqueue`]. `None` if there is no memory for its kernel stack.
+pub fn user_task(
     name: &'static str,
     space: Arc<UserSpace>,
     entry: u64,
     stack: u64,
     process: Option<Arc<Process>>,
-) -> Arc<Task> {
-    let task = task::spawn_user(name, space, entry, stack, Some(Thread::new(process)));
-    enqueue(task.clone());
-    task
+) -> Option<Arc<Task>> {
+    task::spawn_user(name, space, entry, stack, Some(Thread::new(process)))
 }
 
-/// Creates the task of a forked process (see `task::fork_user`) and queues it.
-pub fn spawn_fork(
+/// The same for the task of a forked process (see `task::fork_user`).
+pub fn fork_task(
     space: Arc<UserSpace>,
     context: &ochra_frame::user_mode::UserContext,
     process: Arc<Process>,
-) -> Arc<Task> {
-    let task = task::fork_user("user", space, context, Some(Thread::new(Some(process))));
-    enqueue(task.clone());
-    task
+    reserve: Reserve,
+) -> Option<Arc<Task>> {
+    let thread = Thread::new(Some(process));
+    task::fork_user("user", space, context, Some(thread), reserve)
 }
 
 /// Whether the code runs in a task (and so may sleep), rather than on the boot path before
@@ -207,7 +210,10 @@ pub fn init(cpus: u32) {
 pub fn spawn_idle_tasks(idle: fn() -> !) {
     let cpus = RUN_QUEUE.lock().cpus.len();
     let tasks: Vec<Arc<Task>> = (0..cpus)
-        .map(|_| task::spawn("idle", idle, Some(Thread::with(None, true))))
+        .map(|_| {
+            task::spawn("idle", idle, Some(Thread::with(None, true)))
+                .expect("out of memory for an idle task")
+        })
         .collect();
     let mut queue = RUN_QUEUE.lock();
     for (cpu, task) in queue.cpus.iter_mut().zip(tasks) {
@@ -341,8 +347,25 @@ pub fn wake(task: &Arc<Task>) {
     }
 }
 
+/// The most of its kernel stack any task that has ended used, in bytes.
+static DEEPEST_STACK: AtomicU64 = AtomicU64::new(0);
+
+/// Logs how much of its kernel stack the current task used, if that is more than any task
+/// before. A stack that is too small shows only when it overflows (the guard page then stops
+/// the kernel), so `cargo xtask test` checks these numbers for a margin.
+fn measure_stack() {
+    let used = task::stack_use();
+    if DEEPEST_STACK.fetch_max(used.deepest, Ordering::Relaxed) < used.deepest {
+        debug!(
+            "kernel stack: at most {} of {} bytes used so far",
+            used.deepest, used.size
+        );
+    }
+}
+
 /// Ends the current task: it never runs again, and is freed once it has left the CPU.
 pub fn exit_current() -> ! {
+    measure_stack();
     interrupts::disable();
     let current = task::current().expect("a task is running");
     let next = {

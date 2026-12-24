@@ -34,12 +34,14 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 
+use ochra_frame::mm::user::USER_END;
 use ochra_frame::task;
 use ochra_frame::user_mode::{Registers, UserContext, UserFault};
 
 use crate::errno::{
     EFAULT, EINTR, ERESTART_RESTARTBLOCK, ERESTARTNOHAND, ERESTARTNOINTR, ERESTARTSYS, Errno,
 };
+use crate::memory::FaultError;
 use crate::process::{self, Exit, Process};
 use crate::syscall::{read_user, write_user};
 
@@ -412,9 +414,10 @@ pub fn interrupted() -> bool {
     process::current().is_some_and(|process| process.signals.lock().deliverable() != 0)
 }
 
-/// The signal for a CPU exception in user mode, as Linux chooses it, with its `si_code`.
-pub fn for_fault(fault: &UserFault) -> (u8, Info) {
-    const PAGE_FAULT: u8 = 14;
+/// The signal for a CPU exception in user mode, as Linux chooses it, with its `si_code`. For a
+/// page fault, `reason` says why the access was refused: the CPU only knows whether there was
+/// a page, which may just not have been touched yet.
+pub fn for_fault(fault: &UserFault, reason: FaultError) -> (u8, Info) {
     /// Page fault error code bit 0: the page was present (a protection fault).
     const PRESENT: u64 = 1;
     let signal = match fault.vector {
@@ -424,19 +427,22 @@ pub fn for_fault(fault: &UserFault) -> (u8, Info) {
         17 => SIGBUS,          // alignment check
         _ => SIGSEGV,          // page fault, general protection and the rest
     };
-    let (code, address) = match (fault.vector, fault.address) {
-        (PAGE_FAULT, Some(address)) if fault.error_code & PRESENT != 0 => {
-            (code::SEGV_ACCERR, address)
-        }
-        (PAGE_FAULT, Some(address)) => (code::SEGV_MAPERR, address),
+    let (code, address) = match (fault.address, reason) {
+        (Some(address), FaultError::NoAccess) => (code::SEGV_ACCERR, address),
+        (Some(address), _) => (code::SEGV_MAPERR, address),
         // A general protection fault has no address; Linux reports it from the kernel.
-        _ => (code::SI_KERNEL, 0),
+        (None, _) => (code::SI_KERNEL, 0),
     };
+    let mut error_code = fault.error_code;
+    if address >= USER_END {
+        // As Linux: a program must not learn which kernel addresses are mapped.
+        error_code |= PRESENT;
+    }
     let info = Info::Fault {
         code,
         address,
         vector: fault.vector,
-        error_code: fault.error_code,
+        error_code,
     };
     (signal, info)
 }

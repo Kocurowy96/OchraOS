@@ -154,10 +154,45 @@ core::arch::global_asm!(
     "ud2",
     ".global ochra_user_hlt_end",
     "ochra_user_hlt_end:",
+    // cow: the loop of the kernel's copy-on-write test (`kernel/src/selftest/cow.rs`). Several
+    // tasks run it in one address space, each with RSP pointing to a counter of its own.
+    ".global ochra_user_cow_start",
+    "ochra_user_cow_start:",
+    "xor ebx, ebx",
+    "2:",
+    // The counter must always be what this task counted in RBX: no write may get lost.
+    "inc rbx",
+    "inc qword ptr [rsp]",
+    "cmp [rsp], rbx",
+    "jne 4f",
+    // The word one page up is taken away all the time (it then reads as 0), but must never
+    // hold anything else than what was written.
+    "mov [rsp + 0x1000], rbx",
+    "mov rax, [rsp + 0x1000]",
+    "test rax, rax",
+    "jz 3f",
+    "cmp rax, rbx",
+    "jne 4f",
+    "3:",
+    // The control page: "stop", then "failed".
+    "mov eax, 0x600000",
+    "cmp qword ptr [rax], 0",
+    "je 2b",
+    "jmp 5f",
+    "4:",
+    "mov eax, 0x600000",
+    "mov qword ptr [rax + 8], 1",
+    "5:",
+    "mov eax, 60",
+    "xor edi, edi",
+    "syscall",
+    "ud2",
+    ".global ochra_user_cow_end",
+    "ochra_user_cow_end:",
     ".popsection",
 );
 
-/// The machine code of a user test program: `hello`, `kernel` or `hlt`.
+/// The machine code of a user test program: `hello`, `kernel`, `hlt` or `cow`.
 pub fn user_program(name: &str) -> &'static [u8] {
     unsafe extern "C" {
         // SAFETY: defined by the `global_asm!` above; only their addresses are used.
@@ -167,6 +202,8 @@ pub fn user_program(name: &str) -> &'static [u8] {
         safe static ochra_user_kernel_end: u8;
         safe static ochra_user_hlt_start: u8;
         safe static ochra_user_hlt_end: u8;
+        safe static ochra_user_cow_start: u8;
+        safe static ochra_user_cow_end: u8;
     }
     let (start, end) = match name {
         "hello" => (
@@ -180,6 +217,10 @@ pub fn user_program(name: &str) -> &'static [u8] {
         "hlt" => (
             &raw const ochra_user_hlt_start,
             &raw const ochra_user_hlt_end,
+        ),
+        "cow" => (
+            &raw const ochra_user_cow_start,
+            &raw const ochra_user_cow_end,
         ),
         _ => panic!("no user test program {name:?}"),
     };

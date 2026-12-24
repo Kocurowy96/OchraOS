@@ -6,7 +6,7 @@
 //! it and never look at mode bits themselves. Every process runs as root for now, but the
 //! IDs are stored and the rules are Linux's, so nothing changes when users come.
 
-use alloc::vec::Vec;
+use alloc::sync::Arc;
 
 use super::{Metadata, mode};
 use crate::errno::{EACCES, EPERM, Errno};
@@ -20,8 +20,9 @@ pub struct Credentials {
     pub group: u32,
     pub effective_group: u32,
     pub saved_group: u32,
-    /// Supplementary groups.
-    pub groups: Vec<u32>,
+    /// Supplementary groups. Shared: the credentials are copied for every path lookup, and
+    /// there may be 65536 groups.
+    pub groups: Arc<[u32]>,
 }
 
 impl Credentials {

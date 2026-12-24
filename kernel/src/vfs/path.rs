@@ -23,6 +23,7 @@ use super::{Access, Credentials, InodeRef, Metadata, NewNode, Timestamp, may_acc
 use crate::errno::{
     EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, EPERM, EXDEV, Errno,
 };
+use crate::pressure;
 use crate::sched::{Mutex, MutexGuard};
 
 /// Longest name of one entry (Linux's `NAME_MAX`).
@@ -620,6 +621,7 @@ impl Path {
         }
         // As Linux: an existing name is `EEXIST` even on a read-only filesystem.
         self.check_not_read_only()?;
+        pressure::check()?;
         let owner = (credentials.effective_user, credentials.effective_group);
         let inode = self.inode().create(name, node, permissions, owner)?;
         touch_directory(self.inode());
@@ -654,6 +656,7 @@ impl Path {
             Err(error) => return Err(error),
         }
         self.check_not_read_only()?;
+        pressure::check()?;
         self.inode().link(name, target.inode())?;
         touch_directory(self.inode());
         touch_changed(target.inode());

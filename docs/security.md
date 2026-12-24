@@ -14,6 +14,12 @@ Security is priority number one.
 - **W^X for processes:** by default no user memory is writable and executable at once (ELF
   segments give `ENOEXEC`, `mmap`/`mprotect` give `EACCES`). JIT compilers get an exception
   per application through Ochra Guard (see below).
+- **Memory of other programs:** every page a program gets is zeroed right before; a page
+  shared since `fork` is copied before anyone writes to it, by one path for the program's
+  own writes and the kernel's, and no CPU keeps an old writable entry (`docs/memory.md`). The
+  tests look for old data and for races like "Dirty COW".
+- **Running out of memory** ends or refuses the programs that ask for more; it never stops
+  the kernel (`docs/memory.md`).
 - **AVX state:** CR4.OSXSAVE stays off until the kernel saves the extended state with
   `xsave` on task switches; until then programs see no AVX (CPUID reports OSXSAVE clear), so
   they cannot leave AVX registers to leak into another process.

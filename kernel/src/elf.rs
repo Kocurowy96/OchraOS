@@ -35,6 +35,15 @@ pub struct Segment {
     pub executable: bool,
 }
 
+/// The file header: what is needed to find and read the program headers.
+pub struct Header {
+    kind: Kind,
+    entry: u64,
+    /// Where the program headers are in the file.
+    pub table_offset: u64,
+    pub table_size: usize,
+}
+
 pub struct Elf {
     pub kind: Kind,
     pub entry: u64,
@@ -46,7 +55,8 @@ pub struct Elf {
     pub segments: Vec<Segment>,
 }
 
-const HEADER_SIZE: usize = 64;
+/// Size of the file header.
+pub const HEADER_SIZE: usize = 64;
 /// Size of one program header for 64-bit ELF (also `AT_PHENT`).
 pub const PROGRAM_HEADER_SIZE: u16 = 56;
 
@@ -63,7 +73,8 @@ const PF_W: u32 = 2;
 const MAX_HEADERS: u16 = 128;
 const PAGE: u64 = 4096;
 
-pub fn parse(file: &[u8]) -> Result<Elf, Errno> {
+/// Reads the file header from the first bytes of the file.
+pub fn parse_header(file: &[u8]) -> Result<Header, Errno> {
     let header = file.get(..HEADER_SIZE).ok_or(ENOEXEC)?;
     // Magic, 64-bit (class 2), little-endian (data 1), ELF version 1.
     if header[..4] != *b"\x7fELF" || header[4] != 2 || header[5] != 1 || header[6] != 1 {
@@ -77,18 +88,23 @@ pub fn parse(file: &[u8]) -> Result<Elf, Errno> {
     if read_u16(header, 18) != EM_X86_64 || read_u16(header, 54) != PROGRAM_HEADER_SIZE {
         return Err(ENOEXEC);
     }
-    let entry = read_u64(header, 24);
-    let header_offset = read_u64(header, 32);
-    let header_count = read_u16(header, 56);
-    if header_count == 0 || header_count > MAX_HEADERS {
+    let count = read_u16(header, 56);
+    if count == 0 || count > MAX_HEADERS {
         return Err(ENOEXEC);
     }
-    let table_size = u64::from(header_count) * u64::from(PROGRAM_HEADER_SIZE);
-    let table = usize::try_from(header_offset)
-        .ok()
-        .and_then(|start| file.get(start..start.checked_add(table_size as usize)?))
-        .ok_or(ENOEXEC)?;
+    Ok(Header {
+        kind,
+        entry: read_u64(header, 24),
+        table_offset: read_u64(header, 32),
+        table_size: usize::from(count) * usize::from(PROGRAM_HEADER_SIZE),
+    })
+}
 
+/// Reads the program headers, `table`, of a file of `file_size` bytes.
+pub fn parse(header: &Header, table: &[u8], file_size: u64) -> Result<Elf, Errno> {
+    if table.len() != header.table_size {
+        return Err(ENOEXEC);
+    }
     let mut segments: Vec<Segment> = Vec::new();
     let mut header_address = None;
     for entry in table.chunks_exact(usize::from(PROGRAM_HEADER_SIZE)) {
@@ -96,7 +112,7 @@ pub fn parse(file: &[u8]) -> Result<Elf, Errno> {
         let flags = read_u32(entry, 4);
         let offset = read_u64(entry, 8);
         let address = read_u64(entry, 16);
-        let file_size = read_u64(entry, 32);
+        let size_in_file = read_u64(entry, 32);
         let memory_size = read_u64(entry, 40);
         match kind {
             PT_INTERP => {
@@ -108,12 +124,12 @@ pub fn parse(file: &[u8]) -> Result<Elf, Errno> {
                 let segment = Segment {
                     offset,
                     address,
-                    file_size,
+                    file_size: size_in_file,
                     memory_size,
                     writable: flags & PF_W != 0,
                     executable: flags & PF_X != 0,
                 };
-                check_segment(&segment, file.len() as u64)?;
+                check_segment(&segment, file_size)?;
                 // Segments must come in ascending order and not overlap (except sharing a
                 // page, which the loader handles).
                 if segments
@@ -133,15 +149,16 @@ pub fn parse(file: &[u8]) -> Result<Elf, Errno> {
     // Without PT_PHDR, the headers are in memory if a segment loads that part of the file.
     let header_address = header_address.or_else(|| {
         segments.iter().find_map(|segment| {
-            let inside = header_offset >= segment.offset
-                && header_offset + table_size <= segment.offset + segment.file_size;
-            inside.then(|| segment.address + (header_offset - segment.offset))
+            let start = header.table_offset;
+            let end = start.checked_add(header.table_size as u64)?;
+            let inside = start >= segment.offset && end <= segment.offset + segment.file_size;
+            inside.then(|| segment.address + (start - segment.offset))
         })
     });
     Ok(Elf {
-        kind,
-        entry,
-        header_count,
+        kind: header.kind,
+        entry: header.entry,
+        header_count: (header.table_size / usize::from(PROGRAM_HEADER_SIZE)) as u16,
         header_address,
         segments,
     })

@@ -15,6 +15,7 @@ use super::paths::{AT_FDCWD, credentials, lookup, read_path};
 use super::{SyscallResult, read_string};
 use crate::errno::{EFAULT, EINVAL, ENODEV, ENOTBLK, ENXIO, EPERM, Errno};
 use crate::fs::{self, ext4, procfs, sysfs, tmpfs};
+use crate::pressure;
 use crate::vfs::{self, NewMount, Unmount, mode};
 
 /// `mount` flags (`include/uapi/linux/mount.h`).
@@ -55,6 +56,7 @@ fn optional_string(address: u64) -> Result<Option<String>, Errno> {
 /// looked up (`ENOENT`…), then the caller must be root (`EPERM`), then the type must exist
 /// (`ENODEV`), then the source is checked.
 pub fn mount(source: u64, target: u64, kind: u64, flags: u64, data: u64) -> SyscallResult {
+    pressure::check()?;
     let kind = optional_string(kind)?;
     let source = optional_string(source)?;
     let data = optional_string(data)?;

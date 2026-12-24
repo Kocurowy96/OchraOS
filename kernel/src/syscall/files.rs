@@ -3,7 +3,6 @@
 //! File descriptor syscalls: reading, writing, seeking, `fstat`, directory listings,
 //! closing, duplicating, pipes.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use log::debug;
@@ -11,6 +10,7 @@ use log::debug;
 use super::{SyscallResult, current, read_user, write_user};
 use crate::errno::{EBADF, EFAULT, EINVAL, ENOTTY, EPIPE, Errno};
 use crate::file::{self, Descriptor, MAX_DESCRIPTORS, OpenFile, flags};
+use crate::pressure;
 use crate::signal::{self, Info, SIGPIPE};
 
 /// Most bytes copied through the kernel at once. A larger `read` or `write` goes on in more
@@ -39,7 +39,8 @@ pub fn read(fd: u64, buffer: u64, count: u64) -> SyscallResult {
     let mut done: u64 = 0;
     loop {
         let piece = ((count - done) as usize).min(MAX_TRANSFER);
-        let mut bytes = vec![0; piece];
+        let mut bytes = pressure::transfer_buffer(piece);
+        let piece = bytes.len();
         let nonblocking = file.nonblocking() || done > 0;
         let read = match file.file.read(&mut bytes, nonblocking) {
             Ok(read) => read,
@@ -82,7 +83,8 @@ fn write_all(fd: u64, buffer: u64, count: u64) -> SyscallResult {
     let mut done: u64 = 0;
     loop {
         let piece = ((count - done) as usize).min(MAX_TRANSFER);
-        let mut bytes = vec![0; piece];
+        let mut bytes = pressure::transfer_buffer(piece);
+        let piece = bytes.len();
         let result = read_user(&mut bytes, buffer + done)
             .and_then(|()| file.file.write(&bytes, file.nonblocking()));
         match result {
@@ -104,7 +106,7 @@ fn read_vector(vector: u64, count: u64) -> Result<Vec<(u64, u64)>, Errno> {
     if count > MAX_PIECES {
         return Err(EINVAL);
     }
-    let mut table = vec![0; count as usize * 16];
+    let mut table = pressure::buffer(count as usize * 16)?;
     read_user(&mut table, vector)?;
     let pieces: Vec<(u64, u64)> = table
         .as_chunks::<16>()
@@ -127,7 +129,7 @@ pub fn readv(fd: u64, vector: u64, count: u64) -> SyscallResult {
     let file = open_file(fd)?;
     let pieces = read_vector(vector, count)?;
     let total: u64 = pieces.iter().map(|&(_, length)| length).sum();
-    let mut bytes = vec![0; (total as usize).min(MAX_TRANSFER)];
+    let mut bytes = pressure::transfer_buffer((total as usize).min(MAX_TRANSFER));
     let read = file.file.read(&mut bytes, file.nonblocking())?;
     let mut done = 0;
     for (address, length) in pieces {
@@ -153,6 +155,13 @@ fn write_vector(fd: u64, vector: u64, count: u64) -> SyscallResult {
     for (address, length) in pieces {
         let length = (length as usize).min(MAX_TRANSFER - bytes.len());
         let start = bytes.len();
+        if let Err(error) = pressure::reserve_room(&mut bytes, length) {
+            // What was gathered so far is written; the caller goes on with the rest.
+            if start == 0 {
+                return Err(error);
+            }
+            break;
+        }
         bytes.resize(start + length, 0);
         if read_user(&mut bytes[start..], address).is_err() {
             // What was gathered before the bad buffer is still written, as in Linux.
@@ -187,7 +196,8 @@ pub fn pread64(fd: u64, buffer: u64, count: u64, offset: u64) -> SyscallResult {
     let mut done: u64 = 0;
     loop {
         let piece = ((count - done) as usize).min(MAX_TRANSFER);
-        let mut bytes = vec![0; piece];
+        let mut bytes = pressure::transfer_buffer(piece);
+        let piece = bytes.len();
         let read = match file.file.read_at(&mut bytes, offset + done) {
             Ok(read) => read,
             Err(_) if done > 0 => return Ok(done),
@@ -211,7 +221,8 @@ pub fn pwrite64(fd: u64, buffer: u64, count: u64, offset: u64) -> SyscallResult 
     let mut done: u64 = 0;
     loop {
         let piece = ((count - done) as usize).min(MAX_TRANSFER);
-        let mut bytes = vec![0; piece];
+        let mut bytes = pressure::transfer_buffer(piece);
+        let piece = bytes.len();
         let result = read_user(&mut bytes, buffer + done)
             .and_then(|()| file.file.write_at(&bytes, offset + done));
         match result {
@@ -335,6 +346,7 @@ pub fn pipe2(descriptors: u64, pipe_flags: u64) -> SyscallResult {
     }
     let status = pipe_flags as u32;
     let close_on_exec = status & flags::O_CLOEXEC != 0;
+    pressure::check()?;
     let (reader, writer) = file::pipe();
     let process = current()?;
     let (read_fd, write_fd) = {

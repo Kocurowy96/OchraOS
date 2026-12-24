@@ -8,22 +8,36 @@
 //! never gains new PML4 entries after boot, see `paging`.) Kernel pages are supervisor-only,
 //! so user code cannot touch them.
 //!
-//! Frames mapped into a user address space belong to it: they are handed over as owned
-//! [`Frame`]s and come back as `Frame`s when unmapped, or are freed when the address space is
-//! dropped, together with its page tables.
+//! Every page table entry holds one reference to its frame ([`SharedFrame`]); it is dropped
+//! when the page is unmapped, or with the whole address space, together with its page tables.
+//!
+//! **Copy-on-write.** [`UserSpace::duplicate`] (`fork`) does not copy the pages: both address
+//! spaces get the same frames, all of them read-only. The first write to a page then faults,
+//! and [`UserSpace::make_writable`] gives the writer a copy of its own (or just the write
+//! permission back, if nobody else has the frame any more). So a writable entry always means
+//! "this frame is mapped nowhere else": every function here that makes entries keeps that
+//! rule, whatever access it is asked for.
+//!
+//! **Stale translations.** Each CPU keeps recently used entries in its TLB, and goes on using
+//! them after the entry in memory changed. Taking rights away therefore ends with a "TLB
+//! shootdown" ([`tlb::flush`]): when it returns, no CPU can still use the old entry. Only then
+//! may a frame be freed, or shared with someone who relies on it not changing. Giving rights
+//! needs none: a CPU with the old entry faults once, looks again and goes on.
 //!
 //! A page can also be mapped with no access at all (`PROT_NONE` in Linux, used for guard
 //! pages): its entry keeps the frame but is not present, so any access faults. Software bit 9
 //! ([`OWNED`]) marks every level-1 entry that holds a frame, present or not.
 
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::ops::ControlFlow::{self, Break, Continue};
+use core::ops::Range;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use super::frames::Frame;
+use super::frames::{self, Frame, Reserve, SharedFrame};
 use super::paging::{
     self, ADDRESS_MASK, Access, Create, NO_EXECUTE, PRESENT, USER, WRITABLE, entry_pointer,
 };
 use super::{FRAME_SIZE, PhysAddr, direct_map, tlb};
+use crate::arch::interrupts;
 use crate::sync::IrqMutex;
 
 /// First address past the user half.
@@ -75,9 +89,14 @@ pub enum MapError {
     /// Not page-aligned, or not in the user half.
     BadAddress,
     AlreadyMapped,
-    /// No memory left for a page table.
+    /// No memory left for a page table or a copy of the page.
     OutOfMemory,
 }
+
+/// How many pages [`UserSpace::unmap`] takes out before it tells the other CPUs.
+const UNMAP_BATCH: usize = 64;
+/// How many pages a long walk handles with interrupts off ([`UserSpace::for_each_page`]).
+const WALK_BATCH: usize = 512;
 
 /// One process's address space.
 pub struct UserSpace {
@@ -86,13 +105,15 @@ pub struct UserSpace {
     lock: IrqMutex<()>,
     /// On how many CPUs this address space is in CR3 right now.
     active: AtomicU32,
+    /// How many pages are mapped.
+    resident: AtomicU64,
 }
 
 impl UserSpace {
     /// Creates an empty address space (only the kernel half is mapped). `None` if memory is
     /// exhausted.
-    pub fn new() -> Option<Self> {
-        let mut frame = super::frames::allocate()?;
+    pub fn new(reserve: Reserve) -> Option<Self> {
+        let mut frame = frames::allocate_from(reserve)?;
         frame.zero();
         let root = frame.into_address();
         let kernel = paging::kernel_root();
@@ -109,98 +130,157 @@ impl UserSpace {
             root,
             lock: IrqMutex::new(()),
             active: AtomicU32::new(0),
+            resident: AtomicU64::new(0),
         })
     }
 
-    /// Maps `frame` at the page `virt`. On failure the frame is handed back.
+    /// Maps `frame` at the page `virt`. If others have the frame too, the page is read-only
+    /// for now even if `access` says writable (copy-on-write, see the module's
+    /// documentation). `reserve`: whose memory new page tables are.
     pub fn map(
         &self,
         virt: u64,
-        frame: Frame,
+        frame: impl Into<SharedFrame>,
         access: UserAccess,
-    ) -> Result<(), (MapError, Frame)> {
+        reserve: Reserve,
+    ) -> Result<(), MapError> {
+        let frame = frame.into();
+        let bits = entry_bits(access, frame.address());
+        self.put(virt, frame, bits, reserve)
+    }
+
+    /// Writes the entry for `virt`: `frame` with the bits `bits`.
+    fn put(
+        &self,
+        virt: u64,
+        frame: SharedFrame,
+        bits: u64,
+        reserve: Reserve,
+    ) -> Result<(), MapError> {
         if !is_user_page(virt) {
-            return Err((MapError::BadAddress, frame));
+            return Err(MapError::BadAddress);
         }
         let _guard = self.lock.lock();
         let mut created = 0;
-        // SAFETY: `root` is this space's live PML4, changed only under `lock`.
-        let entry =
-            unsafe { paging::walk(self.root, virt, 1, Create::Yes { user: true }, &mut created) };
-        let Some(entry) = entry else {
-            return Err((MapError::OutOfMemory, frame));
+        let create = Create::Yes {
+            user: true,
+            reserve,
         };
+        // SAFETY: `root` is this space's live PML4, changed only under `lock`.
+        let entry = unsafe { paging::walk(self.root, virt, 1, create, &mut created) }
+            .ok_or(MapError::OutOfMemory)?;
         // SAFETY: `walk` returned an entry inside a live table of this space.
-        if unsafe { entry.read() } & OWNED != 0 {
-            return Err((MapError::AlreadyMapped, frame));
+        let entry = unsafe { AtomicU64::from_ptr(entry) };
+        if entry.load(Ordering::Relaxed) & OWNED != 0 {
+            return Err(MapError::AlreadyMapped);
         }
-        let bits = entry_bits(access);
-        // SAFETY: as above; the frame's ownership moves into the entry.
-        unsafe { entry.write(frame.into_address().0 | bits) };
-        // A page that was not present cannot be in any TLB: no flush needed.
+        // The frame's reference moves into the entry. A page that was not present cannot be
+        // in any TLB: no flush needed.
+        entry.store(frame.into_address().0 | bits, Ordering::Release);
+        self.resident.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Unmaps `pages` pages from `start` and returns the frames that were mapped there (holes
-    /// are skipped). Every CPU has stopped using them when this returns.
-    pub fn unmap(&self, start: u64, pages: u64) -> Vec<Frame> {
-        let mut frames = Vec::new();
-        {
-            let _guard = self.lock.lock();
-            for page in 0..pages {
-                let virt = start + page * FRAME_SIZE;
-                let Some(entry) = self.leaf(virt) else {
-                    continue;
-                };
-                // SAFETY: `leaf` returned an entry inside a live table of this space; we
-                // hold the lock.
-                let value = unsafe { entry.read() };
-                if value & OWNED != 0 {
-                    // SAFETY: as above.
-                    unsafe { entry.write(0) };
-                    // SAFETY: the entry owned the frame (`map`) and is cleared now.
-                    frames.push(unsafe { Frame::from_address(PhysAddr(value & ADDRESS_MASK)) });
-                }
+    /// Unmaps `pages` pages from `start` (holes are skipped) and returns how many were
+    /// mapped. A frame that nobody else has is freed, once no CPU can use it any more.
+    pub fn unmap(&self, start: u64, pages: u64) -> u64 {
+        let end = start + pages * FRAME_SIZE;
+        let mut cursor = start;
+        let mut unmapped = 0;
+        loop {
+            let mut batch = [PhysAddr(0); UNMAP_BATCH];
+            let mut count = 0;
+            let mut first = cursor;
+            {
+                let _guard = self.lock.lock();
+                let _ = self.visit_pages(cursor..end, &mut |virt, entry| {
+                    if count == UNMAP_BATCH {
+                        return Break(());
+                    }
+                    if count == 0 {
+                        first = virt;
+                    }
+                    let value = entry.swap(0, Ordering::Relaxed);
+                    batch[count] = PhysAddr(value & ADDRESS_MASK);
+                    count += 1;
+                    cursor = virt + FRAME_SIZE;
+                    Continue(())
+                });
             }
+            if count == 0 {
+                return unmapped;
+            }
+            self.flush(first, (cursor - first) / FRAME_SIZE);
+            for address in &batch[..count] {
+                // SAFETY: the entry held this reference (`put`); it is cleared, and no CPU has
+                // it in its TLB any more.
+                drop(unsafe { SharedFrame::from_address(*address) });
+            }
+            self.resident.fetch_sub(count as u64, Ordering::Relaxed);
+            unmapped += count as u64;
         }
-        if !frames.is_empty() {
-            self.flush(start, pages);
-        }
-        frames
     }
 
     /// Changes the permissions of the mapped pages among `pages` pages from `start`. Returns
-    /// how many pages were changed.
+    /// how many there are. A page that others have too stays read-only, as in [`map`]
+    /// (Self::map).
     pub fn protect(&self, start: u64, pages: u64, access: UserAccess) -> u64 {
         let mut changed = 0;
-        {
-            let _guard = self.lock.lock();
-            for page in 0..pages {
-                let virt = start + page * FRAME_SIZE;
-                let Some(entry) = self.leaf(virt) else {
-                    continue;
-                };
-                // SAFETY: `leaf` returned an entry inside a live table; we hold the lock.
-                let value = unsafe { entry.read() };
-                if value & OWNED != 0 {
-                    // SAFETY: as above.
-                    unsafe { entry.write((value & ADDRESS_MASK) | entry_bits(access)) };
-                    changed += 1;
-                }
-            }
-        }
+        let range = start..start + pages * FRAME_SIZE;
+        let _ = self.for_each_page(range, &mut |_, entry| {
+            let address = PhysAddr(entry.load(Ordering::Relaxed) & ADDRESS_MASK);
+            entry.store(address.0 | entry_bits(access, address), Ordering::Relaxed);
+            changed += 1;
+            Continue(())
+        });
         if changed > 0 {
             self.flush(start, pages);
         }
         changed
     }
 
-    /// The frame and permissions mapped at the page `virt`, if any.
+    /// The program is about to write to the page `virt`, which is mapped with `access`
+    /// (writable): makes sure that the entry allows it and that nobody else sees the write.
+    /// A frame that others have too is replaced with a copy. Fine to call for a page that is
+    /// writable already (another CPU was faster, or this one had an old entry in its TLB).
+    ///
+    /// The caller keeps others from changing the page's mapping meanwhile (the process's
+    /// memory lock).
+    pub fn make_writable(
+        &self,
+        virt: u64,
+        access: UserAccess,
+        reserve: Reserve,
+    ) -> Result<(), MapError> {
+        let shared = {
+            let _guard = self.lock.lock();
+            let entry = self.leaf(virt).ok_or(MapError::BadAddress)?;
+            let value = entry.load(Ordering::Relaxed);
+            if value & OWNED == 0 {
+                return Err(MapError::BadAddress);
+            }
+            let address = PhysAddr(value & ADDRESS_MASK);
+            if frames::is_unique(address) {
+                entry.store(address.0 | entry_bits(access, address), Ordering::Relaxed);
+                return Ok(());
+            }
+            // SAFETY: the entry holds a reference, and does not change under the lock.
+            unsafe { SharedFrame::share(address) }
+        };
+        let copy = shared.duplicate(reserve).ok_or(MapError::OutOfMemory)?;
+        drop(shared);
+        // The old page goes first, on every CPU, and only then comes the new one. The other
+        // way round, a CPU could still read the old frame through its TLB after another CPU
+        // wrote to the new one, so two threads would see the same memory differently.
+        self.unmap(virt, 1);
+        self.map(virt, copy, access, reserve)
+    }
+
+    /// The frame and permissions mapped at the page `virt`, if any (the permissions of the
+    /// entry: a page waiting to be copied shows as read-only).
     pub fn translate(&self, virt: u64) -> Option<(PhysAddr, UserAccess)> {
         let _guard = self.lock.lock();
-        let entry = self.leaf(virt)?;
-        // SAFETY: `leaf` returned an entry inside a live table; we hold the lock.
-        let value = unsafe { entry.read() };
+        let value = self.leaf(virt)?.load(Ordering::Relaxed);
         (value & OWNED != 0).then(|| {
             let present = value & PRESENT != 0;
             let access = UserAccess {
@@ -212,9 +292,23 @@ impl UserSpace {
         })
     }
 
+    /// Another reference to the frame mapped at the page `virt`, if any.
+    pub fn frame(&self, virt: u64) -> Option<SharedFrame> {
+        let _guard = self.lock.lock();
+        let value = self.leaf(virt)?.load(Ordering::Relaxed);
+        // SAFETY: the entry holds a reference to its frame, and does not change under the
+        // lock.
+        (value & OWNED != 0).then(|| unsafe { SharedFrame::share(PhysAddr(value & ADDRESS_MASK)) })
+    }
+
+    /// How many pages are mapped (each counts here, shared or not).
+    pub fn resident(&self) -> u64 {
+        self.resident.load(Ordering::Relaxed)
+    }
+
     /// Writes `bytes` to user address `virt` through the direct map, whatever the pages'
     /// permissions (the loader fills read-only code pages this way). Fails if a page in the
-    /// range is not mapped.
+    /// range is not mapped, or is shared: the others must not see the change.
     pub fn write_bytes(&self, virt: u64, bytes: &[u8]) -> Result<(), MapError> {
         let mut done = 0;
         while done < bytes.len() {
@@ -224,63 +318,50 @@ impl UserSpace {
             let length = (FRAME_SIZE as usize - offset).min(bytes.len() - done);
             let _guard = self.lock.lock();
             let entry = self.leaf(page).ok_or(MapError::BadAddress)?;
-            // SAFETY: `leaf` returned an entry inside a live table; we hold the lock.
-            let value = unsafe { entry.read() };
-            if value & OWNED == 0 {
+            let value = entry.load(Ordering::Relaxed);
+            let frame = PhysAddr(value & ADDRESS_MASK);
+            if value & OWNED == 0 || !frames::is_unique(frame) {
                 return Err(MapError::BadAddress);
             }
-            let target = direct_map(PhysAddr(value & ADDRESS_MASK));
-            // SAFETY: the frame is owned by this space and stays mapped while we hold the
-            // lock; `offset + length` is within the frame. User code may be writing to the
-            // same frame at the same time, which only makes the bytes it sees unpredictable.
+            // SAFETY: the frame belongs to this space alone and stays mapped while we hold the
+            // lock; `offset + length` is within the frame. The program may be writing to it at
+            // the same time (see `copy_raw`), which only makes the bytes unpredictable.
             unsafe {
-                core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), target.add(offset), length)
+                frames::copy_raw(
+                    bytes[done..].as_ptr(),
+                    direct_map(frame).wrapping_add(offset),
+                    length,
+                )
             };
             done += length;
         }
         Ok(())
     }
 
-    /// A copy of this address space with copies of all its pages (for `fork`), or `None` if
-    /// memory runs out. The copy is eager: every page is copied now (copy-on-write later).
-    pub fn duplicate(&self) -> Option<Self> {
-        let copy = Self::new()?;
-        let _guard = self.lock.lock();
-        let mut ok = true;
-        // SAFETY: `root` is this space's live PML4, and we hold its lock, so its tables do
-        // not change while we read them.
-        unsafe {
-            for_each_page(self.root, 4, 0, &mut |virt, value| {
-                if !ok {
-                    return;
-                }
-                ok = copy.copy_page(virt, value);
-            })
-        };
-        ok.then_some(copy)
-    }
-
-    /// Maps a copy of the frame in the level-1 entry `value` at `virt`, with the same bits.
-    fn copy_page(&self, virt: u64, value: u64) -> bool {
-        let Some(mut frame) = super::frames::allocate() else {
-            return false;
-        };
-        let source = direct_map(PhysAddr(value & ADDRESS_MASK));
-        // SAFETY: the source is a frame owned by the space being copied (whose lock the
-        // caller holds), read through the direct map; the new frame is ours.
-        let bytes = unsafe { core::slice::from_raw_parts(source, FRAME_SIZE as usize) };
-        frame.write_bytes(0, bytes);
-        let _guard = self.lock.lock();
-        let mut created = 0;
-        // SAFETY: `root` is this (new) space's live PML4, changed only under `lock`.
-        let entry =
-            unsafe { paging::walk(self.root, virt, 1, Create::Yes { user: true }, &mut created) };
-        let Some(entry) = entry else {
-            return false;
-        };
-        // SAFETY: `walk` returned an entry of this space; the frame's ownership moves into it.
-        unsafe { entry.write(frame.into_address().0 | (value & !ADDRESS_MASK)) };
-        true
+    /// The address space of a forked process: the same pages, shared until one of the two
+    /// writes to them. `None` if memory runs out for the page tables (as far as `reserve`
+    /// allows).
+    ///
+    /// As in [`make_writable`](Self::make_writable), the caller holds the process's memory
+    /// lock.
+    pub fn duplicate(&self, reserve: Reserve) -> Option<Self> {
+        let copy = Self::new(reserve)?;
+        let result = self.for_each_page(0..USER_END, &mut |virt, entry| {
+            // Read-only from now on, for the parent too. One atomic step: the CPU itself
+            // sets bits in the entry (accessed, dirty) while programs run.
+            let value = entry.fetch_and(!WRITABLE, Ordering::Relaxed) & !WRITABLE;
+            // SAFETY: the entry holds a reference, and does not change under the lock.
+            let frame = unsafe { SharedFrame::share(PhysAddr(value & ADDRESS_MASK)) };
+            match copy.put(virt, frame, value & !ADDRESS_MASK, reserve) {
+                Ok(()) => Continue(()),
+                Err(_) => Break(()),
+            }
+        });
+        // The child must not run before every CPU has forgotten the write permission, or a
+        // thread of the parent could change what the child sees. Also when memory ran out:
+        // the entries are read-only now, so nobody would flush them later.
+        self.flush(0, USER_END / FRAME_SIZE);
+        result.is_continue().then_some(copy)
     }
 
     /// The physical address of the PML4, for CR3.
@@ -301,21 +382,73 @@ impl UserSpace {
     }
 
     /// The level-1 entry for `virt`, without creating tables. Hold `lock`.
-    fn leaf(&self, virt: u64) -> Option<*mut u64> {
+    fn leaf(&self, virt: u64) -> Option<&AtomicU64> {
         if !is_user_page(virt) {
             return None;
         }
         let mut unused = 0;
         // SAFETY: `root` is this space's live PML4; the caller holds `lock`.
-        unsafe { paging::walk(self.root, virt, 1, Create::No, &mut unused) }
+        let entry = unsafe { paging::walk(self.root, virt, 1, Create::No, &mut unused) }?;
+        // SAFETY: the entry is inside a live table of this space, which lives as long as the
+        // space; from here on it is only used as an atomic.
+        Some(unsafe { AtomicU64::from_ptr(entry) })
     }
 
-    /// TLB shootdown after a change; other CPUs only if they may use this space.
+    /// Calls `visit(virtual address, entry)` for every level-1 entry in `range` that holds a
+    /// frame, in order, until it breaks. Hold `lock`.
+    fn visit_pages(
+        &self,
+        range: Range<u64>,
+        visit: &mut dyn FnMut(u64, &AtomicU64) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let range = range.start..range.end.min(USER_END);
+        // SAFETY: `root` is this space's live PML4, whose tables only change under `lock`,
+        // which the caller holds.
+        unsafe { visit_table(self.root, 4, 0, &range, visit) }
+    }
+
+    /// The same, but takes the lock itself, for [`WALK_BATCH`] pages at a time: interrupts
+    /// are off while it is held, and a large program has hundreds of thousands of pages. The
+    /// caller keeps the mapping from changing in between (the process's memory lock).
+    fn for_each_page(
+        &self,
+        range: Range<u64>,
+        visit: &mut dyn FnMut(u64, &AtomicU64) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let mut cursor = range.start;
+        loop {
+            let rest = cursor..range.end;
+            let mut left = WALK_BATCH;
+            let mut result = Continue(());
+            let _guard = self.lock.lock();
+            let walk = self.visit_pages(rest, &mut |virt, entry| {
+                if left == 0 {
+                    return Break(());
+                }
+                left -= 1;
+                cursor = virt + FRAME_SIZE;
+                result = visit(virt, entry);
+                result
+            });
+            if walk.is_continue() || result.is_break() {
+                return result;
+            }
+        }
+    }
+
+    /// TLB shootdown after a change; other CPUs only if they may use this space. It waits
+    /// for them, so no spin lock may be held.
     fn flush(&self, start: u64, pages: u64) {
+        // Interrupts off from looking at this CPU's CR3 to flushing its TLB: moved to another
+        // CPU in between, the task would leave this one with its old entries.
+        let were_enabled = interrupts::disable();
         let here = paging::read_cr3() & ADDRESS_MASK == self.root.0;
         let active = self.active.load(Ordering::SeqCst);
         let on_others = active > u32::from(here);
         tlb::flush(self.root, start, pages, on_others);
+        if were_enabled {
+            interrupts::enable();
+        }
     }
 }
 
@@ -355,47 +488,75 @@ unsafe fn free_table(table: PhysAddr, level: u32, range: core::ops::Range<usize>
             // SAFETY: a present entry above level 1 points to a lower table of this space.
             unsafe { free_table(address, level - 1, 0..512) };
         }
-        // SAFETY: the entry owned this frame (a page or a table), and nothing uses it now.
-        drop(unsafe { Frame::from_address(address) });
+        if level > 1 {
+            // SAFETY: the entry owned this table, and nothing uses it now.
+            drop(unsafe { Frame::from_address(address) });
+        } else {
+            // SAFETY: the entry held this reference, and nothing uses the entry now.
+            drop(unsafe { SharedFrame::from_address(address) });
+        }
     }
 }
 
-/// Calls `visit(virtual address, entry)` for every level-1 entry that owns a frame, in the
-/// user half of the table at `level` covering addresses from `base`.
+/// The recursive part of [`UserSpace::for_each_page`], for the table at `level` that covers
+/// addresses from `base` on. Tables that do not exist are skipped as a whole, so a large
+/// range with few pages is quick.
 ///
 /// # Safety
 ///
-/// The table must be a live page table that does not change during the walk.
-unsafe fn for_each_page(table: PhysAddr, level: u32, base: u64, visit: &mut dyn FnMut(u64, u64)) {
+/// The table must be a live page table of a user address space whose lock is held.
+unsafe fn visit_table(
+    table: PhysAddr,
+    level: u32,
+    base: u64,
+    range: &Range<u64>,
+    visit: &mut dyn FnMut(u64, &AtomicU64) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let entries = direct_map(table).cast::<u64>();
-    // Only the lower (user) half of the PML4.
-    let count = if level == 4 { 256 } else { 512 };
+    /// Entries in one table.
+    const ENTRIES: u64 = 512;
+    // The entries of this table that cover some of the range.
     let span = FRAME_SIZE << (9 * (level - 1));
-    for index in 0..count {
-        // SAFETY: `index < 512`, inside the table frame, reached through the direct map.
-        let value = unsafe { entries.add(index).read() };
-        let virt = base + index as u64 * span;
+    let first = range.start.saturating_sub(base) / span;
+    let last = range.end.saturating_sub(base).div_ceil(span).min(ENTRIES);
+    for index in first..last {
+        // SAFETY: `index < 512`, inside the table frame, reached through the direct map; the
+        // entry is only used as an atomic while the lock is held.
+        let entry = unsafe { AtomicU64::from_ptr(entries.add(index as usize)) };
+        let value = entry.load(Ordering::Relaxed);
+        let virt = base + index * span;
         if level == 1 {
             if value & OWNED != 0 {
-                visit(virt, value);
+                visit(virt, entry)?;
             }
         } else if value & PRESENT != 0 {
             // SAFETY: a present entry above level 1 points to a lower table of this space.
-            unsafe { for_each_page(PhysAddr(value & ADDRESS_MASK), level - 1, virt, visit) };
+            unsafe {
+                visit_table(
+                    PhysAddr(value & ADDRESS_MASK),
+                    level - 1,
+                    virt,
+                    range,
+                    visit,
+                )
+            }?;
         }
     }
+    Continue(())
 }
 
 fn is_user_page(virt: u64) -> bool {
     virt.is_multiple_of(FRAME_SIZE) && virt < USER_END
 }
 
-fn entry_bits(access: UserAccess) -> u64 {
+/// The entry's bits for a page with `access` and the frame at `address`. Writable only if the
+/// frame has no other references: the first write to a shared one must fault.
+fn entry_bits(access: UserAccess, address: PhysAddr) -> u64 {
     if access.is_none() {
         return OWNED;
     }
     Access {
-        writable: access.writable,
+        writable: access.writable && frames::is_unique(address),
         executable: access.executable,
         user: true,
     }

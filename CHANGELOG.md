@@ -15,7 +15,27 @@ technical details are in the commit history, `docs/decisions.md` and the journal
 
 ## Unreleased
 
-Stage 3, files and disks (in progress).
+Stage 4, full userspace (in progress).
+
+### Added
+
+- `debug` on the kernel's command line shows its detailed messages, as on Linux.
+
+### Changed
+
+- Programs take memory only for what they use: a page comes when it is first touched, and
+  starting a program from another one (`fork`) no longer copies all of its memory.
+- When memory runs out, the program that asks for more gets an error, or is ended if there is
+  no other way (a line in the log says which one). The system goes on, and a shell still
+  answers beside a fork bomb.
+
+### Fixed
+
+- Keys typed on the serial console got no answer while a lot of output was coming.
+
+## Stage 3: files and disks — 2026-12-23
+
+Tag `stage-3`.
 
 ### Added
 

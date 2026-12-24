@@ -156,11 +156,37 @@ Checklist:
 
 Dynamic glibc, `futex`, threads, file-backed `mmap`, `epoll`.
 
-**Done when:** bash, coreutils and python run from an Arch rootfs (glibc).
+**Done when:** in CI the system boots from a partition with Arch Linux, and bash, coreutils
+and python (glibc) give the same results there as on Linux.
+
+Checklist (the decisions behind it are in `docs/decisions.md`, 2026-12-23):
+- [x] P1a: memory by the page (`docs/memory.md`): pages on demand, always zeroed, `fork` with
+      copy-on-write, `MADV_DONTNEED`; a reserve for the kernel, `ENOMEM` from syscalls before
+      it is touched, `SIGKILL` for the program whose page cannot be had, never a panic; tests
+      of races between CPUs and of every way to use up memory; kernel stacks measured, in the
+      release build too
+- [ ] P1b: `mmap` of files (private and shared), `msync`, `mremap`, the rest of `madvise`
+      except `MADV_FREE`; clean pages of the page cache that nobody maps given back when
+      memory is short, before anyone is killed
+- [ ] P2: a disk with Arch Linux (packages of a fixed day from the Arch Linux Archive, their
+      PGP signatures verified when the list is made, their SHA-256 at every build); `ld.so`,
+      bash and coreutils, compared with the same programs on the host in a bwrap container;
+      `statx`, `statfs`, `prlimit64`, `sigaltstack`, `preadv2`/`pwritev2`, a correct
+      `st_blocks`, and what else they call. The Arch tests are a group of their own, with
+      their own time limit and memory
+- [ ] P3: threads: `clone3`, `futex`, signals per thread, `exit_group`, `execve` from a thread
+- [ ] P4: `epoll`, `eventfd`, `timerfd`, `pidfd`, of the sockets only `socketpair`; python
+      with threads, asyncio, `multiprocessing` (the `fork` method), sqlite3, and chosen modules
+      of CPython's own tests, with the reason for each test left out
+- [ ] P5: the OOM killer with `oom_score_adj`, `MADV_FREE`; `switch_root` and `root=UUID=` with
+      our BusyBox; the "Done when" test
+
+Not in this stage: AVX, the vDSO, swap, other sockets, a real mkinitcpio image.
 
 ## Stage 5 — Network and init
 
-virtio-net, TCP/IP (e.g. smoltcp), sockets, own init in Rust (`ochra-init`), cgroups v2
+virtio-net, TCP/IP (e.g. smoltcp), sockets (also what python's `forkserver` needs: AF_UNIX
+with names, and `SCM_RIGHTS`), own init in Rust (`ochra-init`), cgroups v2
 (`ochra-init` puts every service in a group of its own, so it can be limited and stopped
 whole).
 
@@ -266,10 +292,11 @@ a journal entry. A track may start earlier when a stage needs part of it.
       userspace;
     - `ochra-analyze`, a tool in the style of `systemd-analyze`, shows where the time went,
       in the kernel and in the services after it;
-    - CI checks a boot time budget in QEMU, as it checks the memory budget. CI's QEMU runs
-      without KVM, and its timing varies (the boot tests check order, never timing), so
-      that budget is generous and catches large regressions; the targets themselves are
-      measured on real hardware.
+    - CI checks a boot time budget in QEMU, as it checks the memory budget. CI's QEMU has
+      KVM (every test log names the accelerator in its first line), but it is a virtual
+      machine on a shared host, whose timing varies (the boot tests check order, never
+      timing). So that budget is generous and catches large regressions; the targets
+      themselves are measured on real hardware.
 - **Security:** Ochra Guard, signing and supply chain (`docs/security.md`), and the
   response to vulnerability reports (`SECURITY.md`).
 

@@ -24,13 +24,24 @@ pub fn init() {
     // `set_logger` only fails if a logger is already set, i.e. if `init` is called twice.
     if log::set_logger(&LOGGER).is_ok() {
         // Debug builds show `debug!` too; `trace!` (very detailed, e.g. the whole memory map)
-        // stays off until we can switch it on from the kernel command line.
+        // is always off.
         let level = if cfg!(debug_assertions) {
             LevelFilter::Debug
         } else {
             LevelFilter::Info
         };
         log::set_max_level(level);
+    }
+}
+
+/// `debug` on the kernel command line shows `debug!` messages in release builds too, as it
+/// does on Linux.
+pub fn configure(command_line: &str) {
+    if command_line
+        .split_whitespace()
+        .any(|argument| argument == "debug")
+    {
+        log::set_max_level(LevelFilter::Debug);
     }
 }
 

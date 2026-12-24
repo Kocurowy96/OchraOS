@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! What the kernel does when memory runs out (see `docs/memory.md`).
+//!
+//! Three things use physical memory: the pages of programs, the kernel's own memory that a
+//! program asked for (a process record, an open file, page tables…), and the kernel's work
+//! for itself (writing a disk's data back). The last part of free memory is a reserve
+//! (`ochra_frame::mm::frames::Reserve`) that only the last kind may use up:
+//!
+//! - **A syscall that makes the kernel keep more memory** (`fork`, `open`, `pipe`, `mmap`…)
+//!   fails with `ENOMEM` ([`check`]), before it allocates anything. Rust's collections panic
+//!   when the heap cannot grow, so the check has to come first; what a syscall still
+//!   allocates after it is small, or checked by its size ([`room_for`]). This happens a
+//!   little ([`headroom`]) before the reserve is reached, so that the program can still touch
+//!   its pages and deal with the error.
+//! - **A page a program touches** comes from above the reserve. If there is none, and nothing
+//!   to reclaim, the program is killed ([`handle_fault`]). Never a panic.
+//! - **What syscalls need only while they run** (a path, a list of descriptors) may come from
+//!   the reserve if it is small, or the shell could not even read a key. The number of
+//!   processes is limited so that the reserve has [`RESERVE_PER_PROCESS`] for each
+//!   ([`process_limit`]).
+//! - **Init** may use the reserve down to half. Beyond that its syscalls fail like everyone's,
+//!   and a page it touches makes it wait until memory is freed: killing it would be a kernel
+//!   panic.
+
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+
+use log::warn;
+use ochra_frame::mm::frames::{self, Reserve};
+use ochra_frame::mm::user::UserSpace;
+use ochra_frame::mm::{FRAME_SIZE, heap};
+use ochra_frame::sync::IrqMutex;
+
+use crate::errno::{ENOMEM, Errno};
+use crate::memory::{FaultError, Touch};
+use crate::process::{self, Process};
+use crate::signal::{self, SIGKILL};
+use crate::time;
+
+/// Allocations up to this size need no check: they may come from the reserve.
+const SMALL: usize = 4096;
+/// How much of the reserve each process may count on: a small transfer buffer and as much
+/// again for paths, lists and the like.
+const RESERVE_PER_PROCESS: u64 = 2 * SMALL as u64;
+
+/// How far into the reserve memory for `process` may go.
+pub fn reserve_for(process: Option<&Process>) -> Reserve {
+    match process {
+        Some(process) if process::is_init(process) => Reserve::Half,
+        _ => Reserve::Keep,
+    }
+}
+
+/// How many frames syscalls leave free above the reserve, for the pages programs touch.
+fn headroom() -> u64 {
+    frames::stats().reserve / 4
+}
+
+/// `ENOMEM` if memory is almost down to the reserve. For syscalls that make the kernel keep
+/// more memory; called before they allocate anything.
+pub fn check() -> Result<(), Errno> {
+    room(0)
+}
+
+/// `ENOMEM` if there is no room for `bytes` more on the kernel heap without the reserve.
+/// (A small amount always has room: see the module's documentation.) Other CPUs may take the
+/// memory before the caller does; the reserve makes up for that.
+pub fn room_for(bytes: usize) -> Result<(), Errno> {
+    if bytes <= SMALL {
+        return Ok(());
+    }
+    room((bytes as u64).div_ceil(FRAME_SIZE))
+}
+
+fn room(frames: u64) -> Result<(), Errno> {
+    let reserve = reserve_for(process::current().as_deref());
+    let enough = || frames::available(reserve) > frames + headroom();
+    if enough() || (reclaim() > 0 && enough()) {
+        Ok(())
+    } else {
+        Err(ENOMEM)
+    }
+}
+
+/// Whether only the reserve is left: caches should not grow now.
+pub fn is_low() -> bool {
+    frames::available(Reserve::Keep) == 0
+}
+
+/// Makes room for `extra` more elements in `vector`, or fails with `ENOMEM`.
+pub fn reserve_room<T>(vector: &mut Vec<T>, extra: usize) -> Result<(), Errno> {
+    let needed = vector.len().checked_add(extra).ok_or(ENOMEM)?;
+    if needed <= vector.capacity() {
+        return Ok(());
+    }
+    // `try_reserve` at least doubles the capacity, so that growing stays cheap.
+    let bytes = needed
+        .max(vector.capacity() * 2)
+        .checked_mul(size_of::<T>())
+        .ok_or(ENOMEM)?;
+    room_for(bytes)?;
+    vector.try_reserve(extra).map_err(|_| ENOMEM)
+}
+
+/// A zeroed buffer of `length` bytes, or `ENOMEM`.
+pub fn buffer(length: usize) -> Result<Vec<u8>, Errno> {
+    room_for(length)?;
+    Ok(alloc::vec![0; length])
+}
+
+/// A zeroed buffer for copying `length` bytes between a program and a file, or a smaller one
+/// (one page) when memory is short: the copy then takes more rounds.
+pub fn transfer_buffer(length: usize) -> Vec<u8> {
+    let length = match room_for(length) {
+        Ok(()) => length,
+        Err(_) => SMALL,
+    };
+    alloc::vec![0; length]
+}
+
+/// Gets memory back that nobody needs now; returns how many frames. (Clean pages of cached
+/// files come next, in step P1b of stage 4.)
+fn reclaim() -> u64 {
+    heap::trim()
+}
+
+/// The most processes there can be (Linux's `kernel.threads-max` is also set by the amount
+/// of memory).
+pub fn process_limit() -> usize {
+    (frames::stats().reserve * FRAME_SIZE / RESERVE_PER_PROCESS) as usize
+}
+
+/// The address space of the process killed last for want of memory. While it exists, its
+/// memory is about to be freed.
+static VICTIM: IrqMutex<Weak<UserSpace>> = IrqMutex::new(Weak::new());
+
+/// Makes the page at `address` of `process` (the current one) ready for `touch`: after a page
+/// fault, or before the kernel copies to or from it. Without memory, the process gets
+/// `SIGKILL`, which ends it on its way back to user mode; init waits.
+pub fn handle_fault(process: &Process, address: u64, touch: Touch) -> Result<(), FaultError> {
+    /// How many ticks (10 ms) to wait for another process that was killed to be gone. It is
+    /// usually one; but the other process may itself be waiting for something this one holds.
+    const PATIENCE: u32 = 100;
+    let space = process.space().map_err(|_| FaultError::NotMapped)?;
+    let is_init = process::is_init(process);
+    let mut waited = 0;
+    loop {
+        let reserve = reserve_for(Some(process));
+        let result = process.memory.lock().fault(&space, address, touch, reserve);
+        if result != Err(FaultError::NoMemory) {
+            return result;
+        }
+        if reclaim() > 0 {
+            continue;
+        }
+        if is_init {
+            if waited == 0 {
+                warn!("Out of memory: init waits until some is freed");
+            }
+        } else if waited == PATIENCE || !killed_another(&space) {
+            break;
+        }
+        waited += 1;
+        time::wait_for_tick();
+    }
+    // As Linux words it. Not a second time, if the kernel goes on copying for it.
+    if !process.signals.lock().kill_pending() {
+        warn!(
+            "Out of memory: Killed process {} ({}), resident {} kB",
+            process.id,
+            process.name(),
+            space.resident() * FRAME_SIZE / 1024
+        );
+        signal::force(process, SIGKILL, signal::from_kernel());
+    }
+    Err(FaultError::NoMemory)
+}
+
+/// Whether a process other than the one with `space` was killed for want of memory and still
+/// has its memory. If not, `space`'s process is the next to go, and others see that.
+fn killed_another(space: &Arc<UserSpace>) -> bool {
+    let mut victim = VICTIM.lock();
+    if victim.strong_count() > 0 && victim.as_ptr() != Arc::as_ptr(space) {
+        return true;
+    }
+    *victim = Arc::downgrade(space);
+    false
+}

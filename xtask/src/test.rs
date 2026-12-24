@@ -4,7 +4,8 @@
 //!
 //! The kernel is built with the `selftest` feature, and booted once per [`CASES`] entry with a
 //! different kernel command line: a normal boot, and boots that deliberately crash the kernel
-//! to check that the crash report is right.
+//! to check that the crash report is right. Some cases boot the release kernel instead
+//! (`Case::profile`), which has no self-tests.
 //!
 //! The kernel never shuts the machine down; it halts. So QEMU's serial output is read line by
 //! line, and QEMU is stopped once the kernel prints a line that means "nothing more will
@@ -19,6 +20,7 @@
 //! The `usertests` boot runs the syscall test programs (`userspace/tests/`) in OchraOS; their
 //! output and exit status must be exactly what the same binaries give on the host Linux.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -37,6 +39,9 @@ struct Case {
     /// Whether the boot image has the initramfs; without it the kernel boots from the disk
     /// `root=` names.
     initramfs: bool,
+    /// Which kernel: with the self-tests ([`Profile::Debug`]), or the one people run, compiled
+    /// with other optimisations and with smaller stacks.
+    profile: Profile,
     /// Lines that must appear in the log, in this order (each matched as a substring).
     expected: &'static [&'static str],
     /// Lines that must appear somewhere in the kernel log, in any order.
@@ -132,6 +137,7 @@ const CASES: &[Case] = &[
         command_line: "ochra.checks=write",
         qemu_args: &[],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &[
             "started /init as process 1",
             "init: running as process 1",
@@ -227,6 +233,7 @@ const CASES: &[Case] = &[
         command_line: "test=usertests",
         qemu_args: &[],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &[
             "programs finished",
             "no frames or heap memory leaked",
@@ -240,6 +247,7 @@ const CASES: &[Case] = &[
         command_line: "rdinit=/bin/hello",
         qemu_args: &[],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &[
             "started /bin/hello as process 1",
             "Hello from musl",
@@ -253,6 +261,7 @@ const CASES: &[Case] = &[
         command_line: "test=pagefault",
         qemu_args: &[],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &[
             "CPU EXCEPTION: Page fault (#PF, vector 14)",
             "stopped 3 other CPUs",
@@ -267,6 +276,7 @@ const CASES: &[Case] = &[
         command_line: "test=doublefault",
         qemu_args: &[],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &[
             "CPU EXCEPTION: Double fault (#DF, vector 8)",
             "stopped 3 other CPUs",
@@ -279,6 +289,7 @@ const CASES: &[Case] = &[
         command_line: "test=wx",
         qemu_args: &[],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &[
             "CPU EXCEPTION: Page fault (#PF, vector 14)",
             "write to a page without the needed permission, in kernel mode",
@@ -291,6 +302,7 @@ const CASES: &[Case] = &[
         command_line: "test=nx",
         qemu_args: &[],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &[
             "CPU EXCEPTION: Page fault (#PF, vector 14)",
             "instruction fetch from a page without the needed permission, in kernel mode",
@@ -303,6 +315,7 @@ const CASES: &[Case] = &[
         command_line: "test=guardpage",
         qemu_args: &[],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &[
             "CPU EXCEPTION: Page fault (#PF, vector 14)",
             "write to a non-present page, in kernel mode",
@@ -315,6 +328,7 @@ const CASES: &[Case] = &[
         command_line: "test=smep",
         qemu_args: &[],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &[
             "CPU EXCEPTION: Page fault (#PF, vector 14)",
             "instruction fetch from a page without the needed permission, in kernel mode",
@@ -328,6 +342,7 @@ const CASES: &[Case] = &[
         command_line: "test=smap",
         qemu_args: &[],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &[
             "CPU EXCEPTION: Page fault (#PF, vector 14)",
             "read from a page without the needed permission, in kernel mode",
@@ -342,6 +357,7 @@ const CASES: &[Case] = &[
         command_line: "test=userkernel",
         qemu_args: &[],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &["boot finished, idling"],
         anywhere: &["user task kernel killed: Page fault at 0xffff800000000000"],
     },
@@ -350,6 +366,7 @@ const CASES: &[Case] = &[
         command_line: "test=userhlt",
         qemu_args: &[],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &["boot finished, idling"],
         anywhere: &["user task hlt killed: General protection"],
     },
@@ -359,6 +376,7 @@ const CASES: &[Case] = &[
         command_line: "test=apdoublefault",
         qemu_args: &[],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &[
             "CPU EXCEPTION: Double fault (#DF, vector 8)",
             "on cpu 1",
@@ -373,6 +391,7 @@ const CASES: &[Case] = &[
         command_line: "test=taskstack",
         qemu_args: &[],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &[
             "CPU EXCEPTION: Double fault (#DF, vector 8)",
             "stopped 3 other CPUs",
@@ -386,8 +405,71 @@ const CASES: &[Case] = &[
         command_line: "",
         qemu_args: &["-smp", "1"],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &["boot finished, idling"],
         anywhere: &["smp: 1 CPUs, 0 started besides the boot CPU"],
+    },
+    // Programs that use up all memory (`userspace/checks/lowmemory.c`): only they are killed
+    // or get errors, and the shell answers all the while (docs/memory.md).
+    Case {
+        name: "lowmemory",
+        command_line: "",
+        qemu_args: &[],
+        initramfs: true,
+        profile: Profile::Debug,
+        expected: &[
+            "init: starting a shell",
+            "Out of memory: Killed process",
+            "lowmemory: a fork bomb is running, shell?",
+            "shell answers 42 beside the bomb",
+            "lowmemory: memory is short, shell?",
+            "shell answers 43 without memory",
+            "lowmemory: it is over, shell?",
+            "shell answers 44 as before",
+            "lowmemory: all 21 checks passed",
+        ],
+        anywhere: &["boot finished, idling"],
+    },
+    // The release kernel: the checks of `boot` and `lowmemory` in one boot.
+    Case {
+        name: "release",
+        command_line: "debug ochra.checks=write",
+        qemu_args: &[],
+        initramfs: true,
+        profile: Profile::Release,
+        expected: &[
+            "blockdev: all 180 checks passed",
+            "ext4: all checks passed (",
+            "erofs: all checks passed (",
+            "write (nvme2n1, ext4): all 150 checks passed",
+            "write (sde, ext2): all 150 checks passed",
+            "init: checks done",
+            "init: starting a shell",
+            "Out of memory: Killed process",
+            "shell answers 42 beside the bomb",
+            "shell answers 43 without memory",
+            "shell answers 44 as before",
+            "lowmemory: all 21 checks passed",
+        ],
+        anywhere: &["boot finished, idling"],
+    },
+    // Init, too, runs out of memory: it may use a part of the reserve, then it waits (a kernel
+    // without init cannot go on, so it is not killed) until somebody else gives memory back.
+    // Without the self-tests, which need memory at the same time.
+    Case {
+        name: "lowmemoryinit",
+        command_line: "rdinit=/checks/lowmemory",
+        qemu_args: &[],
+        initramfs: true,
+        profile: Profile::Release,
+        expected: &[
+            "started /checks/lowmemory as process 1",
+            "lowmemory: init asks for more than there is",
+            "Out of memory: init waits until some is freed",
+            "lowmemory: a child gives memory back",
+            "lowmemory: init has its memory",
+        ],
+        anywhere: &["boot finished, idling"],
     },
     // The same boot on a CPU without x2APIC, so the xAPIC (memory-mapped) path is tested too.
     Case {
@@ -395,6 +477,7 @@ const CASES: &[Case] = &[
         command_line: "",
         qemu_args: &["-cpu", "max,-x2apic"],
         initramfs: true,
+        profile: Profile::Debug,
         expected: &["boot finished, idling"],
         anywhere: &["local APIC in xAPIC mode"],
     },
@@ -407,6 +490,7 @@ const CASES: &[Case] = &[
         command_line: "root=PARTUUID=4f434852-4100-4000-8000-000000000003 rootwait rw",
         qemu_args: &[],
         initramfs: false,
+        profile: Profile::Debug,
         expected: &[
             "VFS: Mounted root (ext4 filesystem) on device 259:3.",
             "started /sbin/init as process 1",
@@ -435,6 +519,7 @@ const CASES: &[Case] = &[
         command_line: "root=/dev/sdc3 rw init=/init",
         qemu_args: &[],
         initramfs: false,
+        profile: Profile::Debug,
         expected: &[
             "VFS: Mounted root (ext4 filesystem) readonly on device 8:35.",
             "started /init as process 1",
@@ -453,6 +538,7 @@ const CASES: &[Case] = &[
         command_line: "root=/dev/nvme2n3 rw",
         qemu_args: &[],
         initramfs: false,
+        profile: Profile::Debug,
         expected: &[
             "VFS: Mounted root (erofs filesystem) readonly on device 259:11.",
             "started /sbin/init as process 1",
@@ -474,6 +560,7 @@ const CASES: &[Case] = &[
         command_line: "root=PARTUUID=4f434852-4100-4000-8000-0000000000ff",
         qemu_args: &[],
         initramfs: false,
+        profile: Profile::Debug,
         expected: &[
             "VFS: Cannot open root device \"PARTUUID=4f434852-4100-4000-8000-0000000000ff\" \
              or unknown-block(0,0): error -6",
@@ -499,6 +586,7 @@ const CASES: &[Case] = &[
         command_line: "root=UUID=4f434852-0000-4000-8000-000000000003",
         qemu_args: &[],
         initramfs: false,
+        profile: Profile::Debug,
         expected: &[
             "VFS: Cannot open root device \"UUID=4f434852-0000-4000-8000-000000000003\" or \
              unknown-block(0,0): error -6",
@@ -515,6 +603,7 @@ const CASES: &[Case] = &[
         command_line: "root=/dev/nvme0n1p1",
         qemu_args: &[],
         initramfs: false,
+        profile: Profile::Debug,
         expected: &[
             "List of all partitions:",
             "  103:00001      16384 nvme0n1p1 4f434852-4100-4000-8000-000000000001",
@@ -530,6 +619,7 @@ const CASES: &[Case] = &[
         command_line: "root=PARTUUID=4f434852-4100-4000-8000-000000000003 init=/missing",
         qemu_args: &[],
         initramfs: false,
+        profile: Profile::Debug,
         expected: &[
             "VFS: Mounted root (ext4 filesystem) readonly on device 259:3.",
             "KERNEL PANIC",
@@ -572,6 +662,31 @@ const SETTLE: Duration = Duration::from_millis(1500);
 /// `sleep` itself). The arithmetic makes the job's line differ from the typed command.
 const SLEEPING_JOB: &str = "sh -c 'echo sleeping $((6*7)); exec sleep 100'\r";
 const STOPPING_JOB: &str = "sh -c 'echo stopping $((6*7)); exec sleep 100'\r";
+
+/// Runs `/checks/lowmemory` in the background, so that the shell is there meanwhile. `kill` and
+/// `echo` are built into the shell; the last answer takes a new process (`seq`).
+const LOW_MEMORY: &[Keys] = &[
+    Keys {
+        after: "init: starting a shell",
+        delay: NOW,
+        keys: "/checks/lowmemory & check=$!\r",
+    },
+    Keys {
+        after: "a fork bomb is running, shell?",
+        delay: NOW,
+        keys: "echo shell answers $((6 * 7)) beside the bomb; kill -USR1 $check\r",
+    },
+    Keys {
+        after: "memory is short, shell?",
+        delay: NOW,
+        keys: "echo shell answers $((6 * 7 + 1)) without memory; kill -USR1 $check\r",
+    },
+    Keys {
+        after: "it is over, shell?",
+        delay: NOW,
+        keys: "echo shell answers $(seq 44 44) as before; kill -USR1 $check\r",
+    },
+];
 
 const TYPING: &[Typing] = &[
     Typing {
@@ -629,6 +744,21 @@ const TYPING: &[Typing] = &[
         ],
         until: &["init: the shell exited with status 3", "idling"],
     },
+    Typing {
+        case: "lowmemory",
+        steps: LOW_MEMORY,
+        until: &["lowmemory: finished", "idling"],
+    },
+    Typing {
+        case: "release",
+        steps: LOW_MEMORY,
+        until: &["lowmemory: finished", "idling"],
+    },
+    Typing {
+        case: "lowmemoryinit",
+        steps: &[],
+        until: &["lowmemory: init has its memory", "idling"],
+    },
     // The shell on a root disk answers.
     Typing {
         case: ROOT_WRITTEN,
@@ -659,11 +789,14 @@ const TYPING: &[Typing] = &[
     },
 ];
 
+/// On the kernel command line: `/init` runs `/checks/write`.
+const WRITE_CHECKS: &str = "ochra.checks=write";
+
 /// The case that boots from the NVMe disk's root partition mounted for writing; after it,
 /// xtask checks that partition on its own (`disk::check_root`).
 const ROOT_WRITTEN: &str = "rootnvme";
 
-/// Generous, so the test also passes without KVM (plain emulation on CI runners).
+/// Generous, so the test also passes without KVM (CI has it, a contributor's machine may not).
 const BOOT_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How long to keep reading after a final line, to catch the rest of a panic message.
@@ -706,8 +839,17 @@ pub fn parse(arguments: &[String]) -> Result<Selection> {
 }
 
 pub fn run(selection: &Selection) -> Result<()> {
+    qemu::accelerator()?;
+    // First the release kernel: the last build is the one a debugger finds.
+    let release = |case: &&Case| case.profile == Profile::Release;
+    let release_kernel = selection
+        .cases
+        .iter()
+        .any(release)
+        .then(|| build_kernel(&[], Profile::Release))
+        .transpose()?;
     // Self-tests exist only in debug builds (the feature refuses release).
-    let kernel = build_kernel(&["selftest"], Profile::Debug)?;
+    let debug_kernel = build_kernel(&["selftest"], Profile::Debug)?;
     let bootloader = limine::build(&build_dir()?)?;
     let userspace::Built {
         initramfs,
@@ -729,10 +871,14 @@ pub fn run(selection: &Selection) -> Result<()> {
             String::new()
         };
         for case in &selection.cases {
+            let kernel = match &release_kernel {
+                Some(kernel) if release(case) => kernel,
+                _ => &debug_kernel,
+            };
             let with_initramfs = case.initramfs.then_some(initramfs.as_path());
             image::create(
                 &image,
-                &kernel,
+                kernel,
                 &bootloader,
                 with_initramfs,
                 case.command_line,
@@ -745,14 +891,14 @@ pub fn run(selection: &Selection) -> Result<()> {
             kernel_addresses.extend(kernel_virtual_address(&log));
 
             // What the kernel wrote must be on the disk, and nothing else may have changed.
-            // Only the normal boot asks `/init` for `/checks/write` (on its command line); after
-            // the others the filesystems it writes must be as they were.
+            // After a boot that did not ask `/init` for `/checks/write` the filesystems it writes
+            // must be as they were.
             let disk = if log.contains("self-test disks: ok") {
                 disks.check_writes(case.name == ROOT_WRITTEN)
             } else {
                 Ok(())
             }
-            .and_then(|()| disks.check_filesystems(case.name == "boot"));
+            .and_then(|()| disks.check_filesystems(case.command_line.contains(WRITE_CHECKS)));
             match check(case, &log).and(disk.map_err(|problem| format!("disk image: {problem}"))) {
                 Ok(()) => {
                     eprintln!("    ok");
@@ -858,7 +1004,8 @@ pub fn run(selection: &Selection) -> Result<()> {
 
     // KASLR: Limine picks a new random address at every boot. The chance that all boots land
     // on the same one by accident is negligible (the offset is chosen in 4 KiB steps).
-    if logs.len() >= 2 {
+    // (A release kernel does not say where it is.)
+    if kernel_addresses.len() >= 2 {
         step("test kaslr: comparing the kernel addresses of all boots");
         kernel_addresses.sort();
         kernel_addresses.dedup();
@@ -868,6 +1015,18 @@ pub fn run(selection: &Selection) -> Result<()> {
         } else {
             eprintln!("    FAILED: the kernel was loaded at the same address every time");
             failed.push(String::from("kaslr"));
+        }
+    }
+
+    step("test stack: kernel stacks keep a quarter free in all boots");
+    match check_stacks(&logs) {
+        Ok(note) => {
+            eprintln!("    ok (at most {note})");
+            passed += 1;
+        }
+        Err(problem) => {
+            eprintln!("    FAILED: {problem}");
+            failed.push(String::from("stack"));
         }
     }
 
@@ -1109,7 +1268,8 @@ fn collect(
     typing: Option<&Typing>,
     mut console: impl std::io::Write,
 ) -> Result<String> {
-    let mut log = String::new();
+    // In the log too, for whoever reads it later: times mean nothing without it.
+    let mut log = format!("[xtask: QEMU accelerator: {}]\n", qemu::accelerator()?);
     let deadline = Instant::now() + BOOT_TIMEOUT;
     let mut finished = false;
     let mut next_step = 0;
@@ -1156,6 +1316,49 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Whether a line of [`BOOT`] comes from the self-tests.
+fn is_self_test(line: &str) -> bool {
+    line.starts_with("self-test") || line.starts_with("breakpoint")
+}
+
+/// The deepest use of a kernel stack in a log, and the size of the stacks, in bytes. The
+/// kernel looks at the stack of every task that ends (`sched::exit_current`).
+fn stack_use(log: &str) -> Option<(u64, u64)> {
+    log.lines()
+        .filter_map(|line| {
+            let (deepest, rest) = line
+                .split_once("kernel stack: at most ")?
+                .1
+                .split_once(" of ")?;
+            let size = rest.split_once(" bytes")?.0;
+            Some((deepest.parse().ok()?, size.parse().ok()?))
+        })
+        .max()
+}
+
+/// Every kernel stack must have kept a quarter of its size free in every boot: paths that no
+/// test takes, or an interrupt at the worst moment, may need more. The guard page below only
+/// turns an overflow into a crash.
+fn check_stacks(logs: &[(&str, String)]) -> std::result::Result<String, String> {
+    let mut deepest: BTreeMap<u64, (u64, &str)> = BTreeMap::new();
+    for (case, log) in logs {
+        if let Some((used, size)) = stack_use(log) {
+            let entry = deepest.entry(size).or_insert((used, case));
+            *entry = (*entry).max((used, case));
+        }
+    }
+    let list: Vec<String> = deepest
+        .iter()
+        .map(|(size, (used, case))| format!("{used} of {size} bytes in {case}"))
+        .collect();
+    let list = list.join(", ");
+    if deepest.iter().any(|(size, (used, _))| *used > size / 4 * 3) {
+        Err(format!("less than a quarter left: {list}"))
+    } else {
+        Ok(list)
+    }
+}
+
 /// Checks the expected lines (in order) and the forbidden ones.
 fn check(case: &Case, log: &str) -> std::result::Result<(), String> {
     // Firmware and bootloader output comes first; the kernel log starts at the banner.
@@ -1166,7 +1369,10 @@ fn check(case: &Case, log: &str) -> std::result::Result<(), String> {
     let kernel_log = &log[start..];
 
     let mut rest = kernel_log;
-    for expected in BOOT.iter().chain(case.expected) {
+    let boot = BOOT
+        .iter()
+        .filter(|line| case.profile == Profile::Debug || !is_self_test(line));
+    for expected in boot.chain(case.expected) {
         match rest.find(expected) {
             Some(position) => rest = &rest[position + expected.len()..],
             None => return Err(format!("missing (or out of order): {expected:?}")),

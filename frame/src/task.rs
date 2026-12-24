@@ -44,15 +44,15 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::arch::exceptions::ExceptionFrame;
 use crate::arch::{cpu, interrupts};
 use crate::cpu_local;
+use crate::mm::frames::Reserve;
 use crate::mm::paging::{self, KernelStack};
 use crate::mm::user::UserSpace;
 use crate::sync::IrqMutex;
 use crate::user_mode::{self, UserContext};
 
 /// Stack size of a task: 32 KiB, and 60 KiB (the most a stack slot holds beside its guard
-/// page) in debug builds. Their frames are larger: without optimisation, writing to
-/// ext4 took between 32 and 40 KiB (`/checks/write`); at `opt-level = 1`, which debug builds
-/// have now (`Cargo.toml`), it has not been measured yet.
+/// page) in debug builds, whose frames are larger. How much of it is really used is measured
+/// ([`stack_use`]).
 const STACK_PAGES: u64 = if cfg!(debug_assertions) { 15 } else { 8 };
 
 /// The kernel's own record of a task, opaque to `ochra-frame`.
@@ -164,38 +164,75 @@ pub fn set_fs_base(value: u64) -> Result<(), user_mode::BadAddress> {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// How much of its kernel stack a task has used at most, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackUse {
+    pub deepest: u64,
+    pub size: u64,
+}
+
+/// Measures the current task's stack. Its pages were zero when the task was created, so
+/// everything below the lowest non-zero word was never used (or only to store zeros, which
+/// can hide a few words). Linux finds it the same way (`CONFIG_DEBUG_STACK_USAGE`).
+pub fn stack_use() -> StackUse {
+    let task = current().expect("only tasks have a measured stack");
+    let (bottom, top) = (task._stack.bottom(), task._stack.top());
+    let mut lowest = bottom;
+    // SAFETY: the current task's own stack is mapped, and stays so while the task runs. The
+    // words read are below everything in use now, or stop the loop.
+    while lowest < top && unsafe { (lowest as *const u64).read_volatile() } == 0 {
+        lowest += size_of::<u64>() as u64;
+    }
+    StackUse {
+        deepest: top - lowest,
+        size: top - bottom,
+    }
+}
+
 /// Creates a kernel task that will run `entry` (with interrupts on) the first time it is
-/// switched to; it ends with [`exit_to`].
-pub fn spawn(name: &'static str, entry: fn() -> !, data: Option<TaskData>) -> Arc<Task> {
-    create(name, entry, None, None, data)
+/// switched to; it ends with [`exit_to`]. `None` if there is no memory for its stack.
+pub fn spawn(name: &'static str, entry: fn() -> !, data: Option<TaskData>) -> Option<Arc<Task>> {
+    create(name, entry, None, None, data, Reserve::Keep)
 }
 
 /// Creates a user task: it runs in `space` and starts in user mode at `entry` with the stack
-/// pointer `stack`. Its kernel stack serves its syscalls and interrupts.
+/// pointer `stack`. Its kernel stack serves its syscalls and interrupts; `None` if there is
+/// no memory for it.
 pub fn spawn_user(
     name: &'static str,
     space: Arc<UserSpace>,
     entry: u64,
     stack: u64,
     data: Option<TaskData>,
-) -> Arc<Task> {
+) -> Option<Arc<Task>> {
     let start = UserStart::Fresh { entry, stack };
-    create(name, start_user_task, Some(space), Some(start), data)
+    let space = Some(space);
+    create(
+        name,
+        start_user_task,
+        space,
+        Some(start),
+        data,
+        Reserve::Keep,
+    )
 }
 
 /// Creates the child of `fork`: a user task in `space` that continues from the current
 /// task's user registers `context`, but sees 0 as the syscall's result. It also inherits the
-/// current task's FS base and x87/SSE registers. Call it from the parent's syscall.
+/// current task's FS base and x87/SSE registers. Call it from the parent's syscall. `None`
+/// if there is no memory for its kernel stack (as far as `reserve` allows).
 pub fn fork_user(
     name: &'static str,
     space: Arc<UserSpace>,
     context: &UserContext,
     data: Option<TaskData>,
-) -> Arc<Task> {
+    reserve: Reserve,
+) -> Option<Arc<Task>> {
     let mut frame = context.frame().clone();
     frame.rax = 0;
     let start = UserStart::Resume(Box::new(frame));
-    let task = create(name, start_user_task, Some(space), Some(start), data);
+    let space = Some(space);
+    let task = create(name, start_user_task, space, Some(start), data, reserve)?;
     let parent = current().expect("fork runs in a task");
     task.fs_base.store(parent.fs_base(), Ordering::Relaxed);
     let were_enabled = interrupts::disable();
@@ -205,18 +242,28 @@ pub fn fork_user(
     if were_enabled {
         interrupts::enable();
     }
-    task
+    Some(task)
 }
 
 /// Replaces the current task's address space with `space` (for `execve`) and loads it. The
 /// old one is dropped once nothing else holds it.
 pub fn replace_space(space: Arc<UserSpace>) {
+    set_space(Some(space));
+}
+
+/// Takes the current task out of its address space, for a task that is about to exit and
+/// never returns to user mode: its memory is then free before anyone hears of the exit.
+pub fn leave_space() {
+    set_space(None);
+}
+
+fn set_space(space: Option<Arc<UserSpace>>) {
     let were_enabled = interrupts::disable();
     let task = current().expect("a task is running");
-    load_space(Some(&space));
+    load_space(space.as_deref());
     // SAFETY: the running task's address space is only changed by itself, here, with
     // interrupts off, so no switch reads it meanwhile.
-    let old = unsafe { (*task.space.get()).replace(space) };
+    let old = unsafe { core::mem::replace(&mut *task.space.get(), space) };
     if let Some(old) = &old {
         old.note_unloaded();
     }
@@ -291,8 +338,9 @@ fn create(
     space: Option<Arc<UserSpace>>,
     user_start: Option<UserStart>,
     data: Option<TaskData>,
-) -> Arc<Task> {
-    let stack = KernelStack::new(STACK_PAGES);
+    reserve: Reserve,
+) -> Option<Arc<Task>> {
+    let stack = KernelStack::new(STACK_PAGES, reserve)?;
     // The first switch to the task "returns" into `task_trampoline`, popping six zeroed
     // callee-saved registers first; r12 carries `entry`. Seven slots in all, placed so that
     // the stack is 16-byte aligned after the `ret`, as the ABI wants at a function start.
@@ -310,7 +358,7 @@ fn create(
     // its top), which nothing else uses yet.
     unsafe { core::ptr::copy_nonoverlapping(initial.as_ptr(), rsp as *mut u64, initial.len()) };
 
-    Arc::new(Task {
+    Some(Arc::new(Task {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         name,
         saved_rsp: UnsafeCell::new(rsp),
@@ -322,7 +370,7 @@ fn create(
         fs_base: AtomicU64::new(0),
         data,
         _stack: stack,
-    })
+    }))
 }
 
 /// The running task, or `None` before [`start`].

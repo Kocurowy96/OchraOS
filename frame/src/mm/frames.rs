@@ -10,10 +10,20 @@
 //! and dropping it gives the frame back. So safe code cannot free a frame twice or keep using
 //! it after freeing it — the usual memory-corrupting bugs of a C kernel.
 //!
+//! A frame that several page tables map (after `fork`, until someone writes to it) is a
+//! [`SharedFrame`] instead: every page table entry holds one reference, counted per frame,
+//! and the last one to go frees the frame.
+//!
+//! The last part of free memory is a reserve ([`Reserve`]): programs cannot use it up, so the
+//! kernel can still do its own work (grow its heap, write a disk's data back) when they have
+//! taken everything else. See `docs/memory.md`.
+//!
 //! Only `Usable` memory is managed for now. "Bootloader reclaimable" memory still holds Limine's
 //! page tables and our boot stack; it can join once we run on our own page tables.
 
+use core::arch::asm;
 use core::fmt;
+use core::sync::atomic::{AtomicU32, Ordering, fence};
 
 use spin::Once;
 
@@ -23,6 +33,29 @@ use crate::sync::IrqMutex;
 
 /// The allocator, created once by [`init`]. The lock makes it safe to use from several CPUs.
 static ALLOCATOR: Once<IrqMutex<Bitmap>> = Once::new();
+/// How many [`SharedFrame`]s there are of each frame, by frame number. Set by [`init`].
+static REFERENCES: Once<&'static [AtomicU32]> = Once::new();
+
+/// How far into the reserve an allocation may go. The reserve is the last part of free
+/// memory; what it is for decides who may touch it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reserve {
+    /// Not at all: memory a program asked for, directly or not (its pages, page tables,
+    /// kernel stacks, cached files, pipes).
+    Keep,
+    /// Down to half of it: for init, which must not die, but must not starve the kernel
+    /// either.
+    Half,
+    /// All of it: for the kernel's own work, which cannot wait or fail (the heap, buffers
+    /// for disk transfers).
+    All,
+}
+
+/// The reserve: this part of all frames...
+const RESERVE_FRACTION: u64 = 32;
+/// ...but at least 2 MiB and at most 128 MiB.
+const MIN_RESERVE: u64 = 2 * 1024 * 1024 / FRAME_SIZE;
+const MAX_RESERVE: u64 = 128 * 1024 * 1024 / FRAME_SIZE;
 
 /// One owned 4 KiB frame of physical memory. Dropping it frees the frame.
 pub struct Frame {
@@ -37,8 +70,18 @@ impl Frame {
 
     /// Fills the frame with zeros.
     pub fn zero(&mut self) {
-        for index in 0..FRAME_SIZE as usize / 8 {
-            self.write_u64(index, 0);
+        let start = direct_map(self.address);
+        // SAFETY: the frame is RAM reachable through the direct map and owned by `self`;
+        // `&mut self` makes this the only access. `rep stosq` writes exactly one frame (the
+        // direction flag is clear in the kernel).
+        unsafe {
+            asm!(
+                "rep stosq",
+                inout("rcx") FRAME_SIZE / 8 => _,
+                inout("rdi") start => _,
+                in("rax") 0_u64,
+                options(nostack, preserves_flags),
+            );
         }
     }
 
@@ -148,21 +191,192 @@ impl fmt::Debug for Frame {
     }
 }
 
-/// Allocates one frame, or returns `None` when physical memory is exhausted.
-/// The contents are whatever was there before; call [`Frame::zero`] if that matters.
+/// A frame that may be mapped in several places. Cloning adds a reference, dropping takes
+/// one away; the last one frees the frame.
+///
+/// Programs may be writing to the frame at any time (through their page tables, on other
+/// CPUs), so there are no references into its contents, only copies made by the CPU's string
+/// instructions, which the compiler knows nothing about.
+pub struct SharedFrame {
+    address: PhysAddr,
+}
+
+impl SharedFrame {
+    pub fn address(&self) -> PhysAddr {
+        self.address
+    }
+
+    /// Whether this is the only reference. Nobody can add another one meanwhile: that takes
+    /// a reference to clone.
+    pub fn is_unique(&self) -> bool {
+        is_unique(self.address)
+    }
+
+    /// A new frame with the same contents (for the first write after `fork`). `None` when
+    /// memory runs out.
+    pub fn duplicate(&self, reserve: Reserve) -> Option<Frame> {
+        let copy = allocate_from(reserve)?;
+        // SAFETY: both are whole frames of RAM, reachable through the direct map; the source
+        // stays allocated while `self` exists, and nothing else uses the new one yet.
+        unsafe {
+            copy_raw(
+                direct_map(self.address),
+                direct_map(copy.address),
+                FRAME_SIZE as usize,
+            )
+        };
+        Some(copy)
+    }
+
+    /// Reads the `index`-th 64-bit word. Panics if `index` is out of the frame.
+    pub fn read_u64(&self, index: usize) -> u64 {
+        assert!(
+            index < FRAME_SIZE as usize / 8,
+            "word {index} is outside the frame"
+        );
+        let mut value = 0;
+        // SAFETY: the word is inside the frame (checked above), which stays allocated while
+        // `self` exists; `value` is a local of the same size.
+        unsafe {
+            copy_raw(
+                direct_map(self.address).wrapping_add(index * 8),
+                (&raw mut value).cast(),
+                size_of::<u64>(),
+            )
+        };
+        value
+    }
+
+    /// Another reference to the frame at `address`.
+    ///
+    /// # Safety
+    ///
+    /// Someone (a page table entry the caller keeps from changing) must hold a reference to
+    /// the frame during the call.
+    pub(super) unsafe fn share(address: PhysAddr) -> Self {
+        let before = references(address).fetch_add(1, Ordering::Relaxed);
+        // As in `Arc`: a count that wrapped around would free a frame that is still used.
+        // Every reference takes at least 8 bytes, so this needs 16 GiB of page tables.
+        assert!(before < u32::MAX / 2, "too many references to a frame");
+        Self { address }
+    }
+
+    /// Takes over the reference that a page table entry held (the reverse of
+    /// `into_address`).
+    ///
+    /// # Safety
+    ///
+    /// `address` must come from `into_address`, once for each call, and the entry must be
+    /// gone (from every TLB too, if the frame may be freed).
+    pub(super) unsafe fn from_address(address: PhysAddr) -> Self {
+        Self { address }
+    }
+
+    /// Gives the reference to a page table entry; returns the frame's address.
+    pub(super) fn into_address(self) -> PhysAddr {
+        let address = self.address;
+        core::mem::forget(self);
+        address
+    }
+}
+
+impl From<Frame> for SharedFrame {
+    fn from(frame: Frame) -> Self {
+        let address = frame.into_address();
+        // Nobody else knows the frame, so nobody looks at its count now.
+        references(address).store(1, Ordering::Relaxed);
+        Self { address }
+    }
+}
+
+impl Clone for SharedFrame {
+    fn clone(&self) -> Self {
+        // SAFETY: `self` is a reference.
+        unsafe { Self::share(self.address) }
+    }
+}
+
+impl Drop for SharedFrame {
+    fn drop(&mut self) {
+        // As in `Arc`: everything done through the other references happened before the
+        // frame is freed.
+        if references(self.address).fetch_sub(1, Ordering::Release) == 1 {
+            fence(Ordering::Acquire);
+            // SAFETY: that was the last reference, so the frame is owned by nobody else.
+            drop(unsafe { Frame::from_address(self.address) });
+        }
+    }
+}
+
+impl fmt::Debug for SharedFrame {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "SharedFrame({:#x})", self.address.0)
+    }
+}
+
+/// Whether the frame at `address` (of a [`SharedFrame`]) has exactly one reference.
+pub(super) fn is_unique(address: PhysAddr) -> bool {
+    references(address).load(Ordering::Acquire) == 1
+}
+
+fn references(address: PhysAddr) -> &'static AtomicU32 {
+    let references = REFERENCES
+        .get()
+        .expect("frames::init is called before the first allocation");
+    &references[(address.0 / FRAME_SIZE) as usize]
+}
+
+/// Copies `length` bytes with `rep movsb`. For memory that a program may be changing at the
+/// same time: Rust's own copies must not race with other writes, while an instruction the
+/// compiler does not see just copies whatever is there.
+///
+/// # Safety
+///
+/// `source` must be valid for reading and `target` for writing `length` bytes, and they must
+/// not overlap.
+pub(super) unsafe fn copy_raw(source: *const u8, target: *mut u8, length: usize) {
+    // SAFETY: guaranteed by the caller; the direction flag is clear in the kernel.
+    unsafe {
+        asm!(
+            "rep movsb",
+            inout("rcx") length => _,
+            inout("rsi") source => _,
+            inout("rdi") target => _,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Allocates one frame for a program, or returns `None` when only the reserve is left.
+/// The contents are whatever was there before; call [`Frame::zero`] if that matters (it does
+/// for every page a program will see).
 pub fn allocate() -> Option<Frame> {
-    allocator()
-        .lock()
-        .allocate()
-        .map(|address| Frame { address })
+    allocate_from(Reserve::Keep)
+}
+
+/// Allocates one frame, going into the reserve as far as `reserve` says.
+pub fn allocate_from(reserve: Reserve) -> Option<Frame> {
+    let mut bitmap = allocator().lock();
+    if bitmap.free <= bitmap.floor(reserve) {
+        return None;
+    }
+    bitmap.allocate().map(|address| Frame { address })
+}
+
+/// How many frames [`allocate_from`] could give out now with the same `reserve`.
+pub fn available(reserve: Reserve) -> u64 {
+    let bitmap = allocator().lock();
+    bitmap.free.saturating_sub(bitmap.floor(reserve))
 }
 
 /// Counts of frames, for the log and for tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stats {
-    /// Frames the allocator manages (usable RAM minus the bitmap itself).
+    /// Frames the allocator manages (usable RAM minus its own records).
     pub total: u64,
     pub free: u64,
+    /// The last of the free frames, kept for the kernel ([`Reserve`]).
+    pub reserve: u64,
 }
 
 pub fn stats() -> Stats {
@@ -170,12 +384,17 @@ pub fn stats() -> Stats {
     Stats {
         total: bitmap.total,
         free: bitmap.free,
+        reserve: bitmap.reserve,
     }
 }
 
 /// Builds the allocator from the memory map. Call once, early; later calls do nothing.
 pub fn init(boot: &BootInfo) -> Stats {
-    ALLOCATOR.call_once(|| IrqMutex::new(Bitmap::new(boot)));
+    ALLOCATOR.call_once(|| {
+        let (bitmap, references) = Bitmap::new(boot);
+        REFERENCES.call_once(|| references);
+        IrqMutex::new(bitmap)
+    });
     stats()
 }
 
@@ -193,10 +412,13 @@ struct Bitmap {
     next_word: usize,
     total: u64,
     free: u64,
+    reserve: u64,
 }
 
 impl Bitmap {
-    fn new(boot: &BootInfo) -> Self {
+    /// Builds the bitmap and the table of reference counts (all zero), both in RAM taken from
+    /// the memory map.
+    fn new(boot: &BootInfo) -> (Self, &'static [AtomicU32]) {
         let usable = || {
             boot.memory_regions()
                 .filter(|region| region.kind == MemoryKind::Usable)
@@ -204,20 +426,30 @@ impl Bitmap {
         // Frames from 0 up to the end of the highest usable region.
         let frame_count = usable().map(|region| region.end()).max().unwrap_or(0) / FRAME_SIZE;
         let word_count = frame_count.div_ceil(64) as usize;
-        let bitmap_bytes = (word_count * 8) as u64;
-        let bitmap_frames = bitmap_bytes.div_ceil(FRAME_SIZE);
+        let bitmap_frames = ((word_count * 8) as u64).div_ceil(FRAME_SIZE);
+        let count_frames = (frame_count * size_of::<AtomicU32>() as u64).div_ceil(FRAME_SIZE);
+        let record_frames = bitmap_frames + count_frames;
 
-        // The bitmap goes at the start of the first usable region that can hold it.
+        // Both go at the start of the first usable region that can hold them: the bitmap,
+        // then (from a page boundary on) the counts, 4 bytes per frame.
         let home = usable()
-            .find(|region| align_up(region.start) + bitmap_frames * FRAME_SIZE <= region.end())
-            .expect("no usable memory region is large enough for the frame bitmap");
+            .find(|region| align_up(region.start) + record_frames * FRAME_SIZE <= region.end())
+            .expect("no usable memory region is large enough for the frame allocator's records");
         let bitmap_start = PhysAddr(align_up(home.start));
+        let counts_start = PhysAddr(bitmap_start.0 + bitmap_frames * FRAME_SIZE);
 
         // SAFETY: the bitmap's frames are usable RAM according to the memory map, nothing else
         // uses them (they are marked in use below, before any allocation), and Limine's direct
         // map covers all usable memory. `Once` in `init` makes this the only reference.
         let words = unsafe {
             core::slice::from_raw_parts_mut(direct_map(bitmap_start).cast::<u64>(), word_count)
+        };
+        let counts = direct_map(counts_start).cast::<AtomicU32>();
+        // SAFETY: as for the bitmap: the counts' frames follow it, and nothing else uses them.
+        // They are zeroed first, and an all-zero `AtomicU32` is valid.
+        let counts = unsafe {
+            counts.write_bytes(0, frame_count as usize);
+            core::slice::from_raw_parts(counts, frame_count as usize)
         };
         // Everything starts "in use"; only usable RAM is then marked free.
         words.fill(u64::MAX);
@@ -226,6 +458,7 @@ impl Bitmap {
             next_word: 0,
             total: 0,
             free: 0,
+            reserve: 0,
         };
 
         for region in usable() {
@@ -236,17 +469,27 @@ impl Bitmap {
                 bitmap.total += 1;
             }
         }
-        // Take back the bitmap's own frames, and frame 0: a physical address 0 is too easily
+        // Take back the records' own frames, and frame 0: a physical address 0 is too easily
         // confused with "no address" to ever hand out.
-        let bitmap_first = bitmap_start.0 / FRAME_SIZE;
-        for frame in (bitmap_first..bitmap_first + bitmap_frames).chain([0]) {
+        let records_first = bitmap_start.0 / FRAME_SIZE;
+        for frame in (records_first..records_first + record_frames).chain([0]) {
             if !bitmap.is_set(frame) {
                 bitmap.set(frame, true);
                 bitmap.total -= 1;
             }
         }
         bitmap.free = bitmap.total;
-        bitmap
+        bitmap.reserve = (bitmap.total / RESERVE_FRACTION).clamp(MIN_RESERVE, MAX_RESERVE);
+        (bitmap, counts)
+    }
+
+    /// How many free frames an allocation with `reserve` must leave.
+    fn floor(&self, reserve: Reserve) -> u64 {
+        match reserve {
+            Reserve::Keep => self.reserve,
+            Reserve::Half => self.reserve / 2,
+            Reserve::All => 0,
+        }
     }
 
     fn allocate(&mut self) -> Option<PhysAddr> {

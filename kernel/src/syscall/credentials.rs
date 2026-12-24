@@ -16,11 +16,11 @@
 //! usual cases: `setuid(1000)` by root drops everything for good; `seteuid(1000)` keeps 0
 //! as the saved ID, so `seteuid(0)` works again.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{SyscallResult, current, read_user, write_user};
 use crate::errno::{EINVAL, EPERM};
+use crate::pressure;
 use crate::vfs::Credentials;
 
 /// "Leave this ID as it is", for the calls that take several IDs: `(uid_t) -1`.
@@ -237,7 +237,8 @@ pub fn setgroups(size: u64, list: u64) -> SyscallResult {
     if size > MAX_GROUPS {
         return Err(EINVAL);
     }
-    let mut bytes = vec![0; size as usize * 4];
+    pressure::check()?;
+    let mut bytes = pressure::buffer(size as usize * 4)?;
     read_user(&mut bytes, list)?;
     let mut groups: Vec<u32> = bytes
         .as_chunks::<4>()
@@ -246,6 +247,6 @@ pub fn setgroups(size: u64, list: u64) -> SyscallResult {
         .map(|group| u32::from_le_bytes(*group))
         .collect();
     groups.sort_unstable();
-    process.credentials.lock().groups = groups;
+    process.credentials.lock().groups = groups.into();
     Ok(0)
 }

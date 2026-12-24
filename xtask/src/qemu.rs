@@ -6,8 +6,10 @@
 //! files: CODE (the firmware itself, read-only) and VARS (the UEFI variable store, e.g. boot
 //! order). VARS is writable, so we give QEMU our own copy instead of the system one.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use crate::disk::Disks;
 use crate::{Result, step};
@@ -40,6 +42,45 @@ pub fn run(image: &Path, disks: &Disks) -> Result<()> {
     crate::run(&mut qemu)
 }
 
+/// How QEMU runs the guest's code here: `kvm` (on the CPU itself) if QEMU can use it,
+/// otherwise `tcg` (plain emulation: works everywhere, but many times slower).
+/// `OCHRA_ACCEL=tcg` asks for emulation even with KVM.
+pub fn accelerator() -> Result<&'static str> {
+    static FOUND: OnceLock<&str> = OnceLock::new();
+    if let Some(found) = FOUND.get() {
+        return Ok(found);
+    }
+    let found = match std::env::var("OCHRA_ACCEL").as_deref() {
+        Ok("kvm") => "kvm",
+        Ok("tcg") => "tcg",
+        Ok(other) => return Err(format!("OCHRA_ACCEL is {other:?}, not kvm or tcg").into()),
+        Err(_) if kvm_works()? => "kvm",
+        Err(_) => "tcg",
+    };
+    step(&format!("QEMU accelerator: {found}"));
+    Ok(FOUND.get_or_init(|| found))
+}
+
+/// Tries it: QEMU with an empty machine and only KVM allowed starts, and is told to quit, or
+/// fails at once. That `/dev/kvm` exists would not be enough.
+fn kvm_works() -> Result<bool> {
+    let mut qemu = Command::new("qemu-system-x86_64")
+        .args(["-machine", "none", "-accel", "kvm", "-nodefaults"])
+        .args(["-display", "none", "-monitor", "stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("cannot start qemu-system-x86_64: {error}"))?;
+    // If QEMU has already given up, nobody reads this: no error of ours.
+    let _ = qemu
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(b"quit\n");
+    Ok(qemu.wait()?.success())
+}
+
 /// The QEMU command line shared by `run` and `test`.
 pub fn command(image: &Path, disks: &Disks) -> Result<Command> {
     let (code, vars) = find_ovmf()?;
@@ -55,8 +96,8 @@ pub fn command(image: &Path, disks: &Disks) -> Result<Command> {
         .args(["-cpu", "max,+invtsc"])
         // Four cores, so SMP code always runs on more than one.
         .args(["-smp", "4"])
-        // Hardware virtualisation if available, otherwise plain emulation.
-        .args(["-accel", "kvm", "-accel", "tcg"])
+        // Only one, so that it is certain which one it is ([`accelerator`]).
+        .args(["-accel", accelerator()?])
         .arg("-drive")
         .arg(pflash(&code, true))
         .arg("-drive")

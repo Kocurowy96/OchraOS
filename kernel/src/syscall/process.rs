@@ -3,7 +3,6 @@
 //! Process syscalls: `fork`, `execve`, `exit`, `wait4`, IDs, and per-thread settings.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use log::{debug, info};
 use ochra_frame::user_mode::UserContext;
@@ -11,6 +10,7 @@ use ochra_frame::{random, task};
 
 use super::{SyscallResult, current, read_string, read_u64, write_user};
 use crate::errno::{E2BIG, EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOSYS, EPERM, ESRCH, Errno};
+use crate::exec::Strings;
 use crate::memory::STACK_LIMIT;
 use crate::process::{self, Exit, Selector};
 
@@ -49,22 +49,20 @@ pub fn execve(
     let mut total = 0;
     let arguments = read_strings(arguments, &mut total)?;
     let environment = read_strings(environment, &mut total)?;
-    let arguments: Vec<&[u8]> = arguments.iter().map(Vec::as_slice).collect();
-    let environment: Vec<&[u8]> = environment.iter().map(Vec::as_slice).collect();
     let process = current()?;
-    process::exec(&process, context, &path, &arguments, &environment)?;
+    process::exec(&process, context, &path, arguments, environment)?;
     Ok(0)
 }
 
 /// Reads a NULL-terminated array of string pointers (a NULL array is empty, as in Linux),
 /// adding the space it needs on the new stack to `total`.
-fn read_strings(array: u64, total: &mut usize) -> Result<Vec<Vec<u8>>, Errno> {
-    let mut strings = Vec::new();
+fn read_strings(array: u64, total: &mut usize) -> Result<Strings, Errno> {
+    let mut strings = Strings::default();
     if array == 0 {
         return Ok(strings);
     }
     loop {
-        let pointer = read_u64(array + strings.len() as u64 * 8)?;
+        let pointer = read_u64(array + strings.count() as u64 * 8)?;
         if pointer == 0 {
             return Ok(strings);
         }
@@ -75,7 +73,7 @@ fn read_strings(array: u64, total: &mut usize) -> Result<Vec<Vec<u8>>, Errno> {
         if *total > STACK_LIMIT as usize / 4 {
             return Err(E2BIG);
         }
-        strings.push(text);
+        strings.push(&text)?;
     }
 }
 

@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use super::{SyscallResult, current, read_user, write_user};
 use crate::errno::{EBADF, EINVAL, ERESTARTNOHAND, Errno};
 use crate::file::{MAX_DESCRIPTORS, OpenFile, events};
+use crate::pressure;
 use crate::sched::{self, WaitQueue};
 use crate::signal::{self, UNBLOCKABLE};
 use crate::time::{self, NANOSECONDS_PER_SECOND};
@@ -134,6 +135,8 @@ fn do_poll(address: u64, count: u64, deadline: Deadline) -> Result<usize, Errno>
         return Err(EINVAL);
     }
     let count = count as usize;
+    // The lists below take a few times as much as this one.
+    pressure::room_for(count * 64)?;
     let mut bytes = vec![0; count * POLLFD_SIZE];
     read_user(&mut bytes, address)?;
     let entries: Vec<(i32, u32)> = bytes
@@ -245,6 +248,8 @@ fn do_select(count: u64, addresses: [u64; 3], deadline: Deadline) -> Result<usiz
         write: read_set(addresses[1], words)?,
         except: read_set(addresses[2], words)?,
     };
+    // For the lists of files below, of which there may be one per descriptor.
+    pressure::room_for(count * 64)?;
     // Every descriptor in a set must be open.
     let mut files: Vec<(usize, Arc<OpenFile>)> = Vec::new();
     for fd in 0..count {

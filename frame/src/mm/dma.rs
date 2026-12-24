@@ -16,7 +16,7 @@
 
 use core::ops::{Deref, DerefMut};
 
-use super::frames::{self, Frame};
+use super::frames::{self, Frame, Reserve};
 
 /// One 4 KiB frame for a device to read or write. Read and write it through [`Frame`]'s
 /// methods; [`address`](Frame::address) is what the device gets.
@@ -25,9 +25,11 @@ pub struct DmaFrame {
 }
 
 impl DmaFrame {
-    /// A zeroed frame, or `None` when physical memory is exhausted.
+    /// A zeroed frame, or `None` when physical memory is exhausted. It may take the last of
+    /// the reserve: writing data back to a disk is what frees memory, so it must not wait
+    /// for memory itself.
     pub fn allocate() -> Option<Self> {
-        let mut frame = frames::allocate()?;
+        let mut frame = frames::allocate_from(Reserve::All)?;
         frame.zero();
         Some(Self { frame })
     }

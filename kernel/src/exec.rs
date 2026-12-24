@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Loading a program from its file into a new address space ("exec"), as Linux does:
+//!
+//! 0. a file that starts with `#!` is a script: the program to run is the interpreter named
+//!    on that line, with the script's path as an argument (`man 2 execve`, "Interpreter
+//!    scripts");
+//! 1. read the ELF headers and map the segments (at a random address if the program is
+//!    position independent — ASLR);
+//! 2. build the initial stack: the argument and environment strings, then, from the stack
+//!    pointer up: `argc`, the `argv` pointers, `NULL`, the `envp` pointers, `NULL`, and the
+//!    auxiliary vector ("auxv": pairs of type and value that tell the C library about the
+//!    program and the system, `man 3 getauxval`);
+//! 3. run it from the ELF entry point with that stack pointer.
+//!
+//! The file is copied piece by piece straight into the program's pages, so a large program
+//! needs no large buffer in the kernel. Pages that hold nothing from the file (`.bss`, the
+//! stack below the arguments) are not made here but when the program touches them.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use ochra_frame::mm::FRAME_SIZE;
+use ochra_frame::mm::frames::Reserve;
+use ochra_frame::mm::user::{USER_END, UserAccess, UserSpace};
+use ochra_frame::random;
+
+use crate::elf::{self, Elf, Kind};
+use crate::errno::{E2BIG, EACCES, EINVAL, ELOOP, ENOEXEC, ENOMEM, Errno};
+use crate::memory::{Memory, STACK_LIMIT, page_down, page_up};
+use crate::pressure;
+use crate::vfs::{self, Access, Credentials, InodeRef, Walk, may_access};
+
+/// The argument or environment strings of a program, one after another, each with its NUL:
+/// the way they are on its stack and in `/proc/<pid>/cmdline`.
+#[derive(Default)]
+pub struct Strings {
+    bytes: Vec<u8>,
+    count: usize,
+}
+
+impl Strings {
+    pub fn new(strings: &[&[u8]]) -> Result<Self, Errno> {
+        let mut all = Self::default();
+        for text in strings {
+            all.push(text)?;
+        }
+        Ok(all)
+    }
+
+    /// Adds a string (given without a NUL, and with none inside).
+    pub fn push(&mut self, text: &[u8]) -> Result<(), Errno> {
+        pressure::reserve_room(&mut self.bytes, text.len() + 1)?;
+        self.bytes.extend_from_slice(text);
+        self.bytes.push(0);
+        self.count += 1;
+        Ok(())
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The strings, without their NULs.
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        self.bytes
+            .split_inclusive(|&byte| byte == 0)
+            .map(|text| &text[..text.len() - 1])
+    }
+}
+
+/// A program loaded into a new address space, ready to run.
+pub struct Image {
+    pub space: Arc<UserSpace>,
+    pub memory: Memory,
+    pub entry: u64,
+    pub stack_pointer: u64,
+    pub executable: Option<vfs::Path>,
+    pub arguments: Arc<Strings>,
+    pub environment: Arc<Strings>,
+}
+
+/// Most interpreters in a row (a script whose interpreter is a script…), as in Linux.
+const MAX_INTERPRETERS: usize = 4;
+/// How much of a script's first line counts (Linux's `BINPRM_BUF_SIZE`).
+const SCRIPT_LINE: usize = 256;
+
+/// Loads the program at `path` (relative to `cwd`) with the given arguments and
+/// environment, as `credentials` may.
+pub fn load_program(
+    cwd: &vfs::Path,
+    credentials: &Credentials,
+    path: &str,
+    mut arguments: Strings,
+    environment: Strings,
+) -> Result<Image, Errno> {
+    let mut file_path = String::from(path);
+    for _ in 0..=MAX_INTERPRETERS {
+        let file = ProgramFile::open(cwd, credentials, &file_path)?;
+        let mut start = [0; SCRIPT_LINE];
+        let length = file.read(0, &mut start)?;
+        let start = &start[..length];
+        let Some((interpreter, argument)) = script_interpreter(start, file.size)? else {
+            return load_elf(&file, start, path, arguments, environment);
+        };
+        // The interpreter gets: its own name, the optional argument from the `#!` line,
+        // the script's path, then the original arguments after the first.
+        let mut new_arguments = Strings::new(&[interpreter.as_bytes()])?;
+        if let Some(argument) = argument {
+            new_arguments.push(argument.as_bytes())?;
+        }
+        new_arguments.push(file_path.as_bytes())?;
+        for text in arguments.iter().skip(1) {
+            new_arguments.push(text)?;
+        }
+        arguments = new_arguments;
+        file_path = String::from(interpreter);
+    }
+    Err(ELOOP)
+}
+
+/// The file of a program being loaded.
+struct ProgramFile {
+    path: vfs::Path,
+    inode: InodeRef,
+    size: u64,
+}
+
+impl ProgramFile {
+    /// Opens the program at `path`: a regular file that `credentials` may execute.
+    /// Set-user-ID and set-group-ID bits are ignored until there are users
+    /// (`docs/security.md`).
+    fn open(cwd: &vfs::Path, credentials: &Credentials, path: &str) -> Result<Self, Errno> {
+        let path = cwd.walk(path, Walk::Follow, credentials)?;
+        let metadata = path.metadata();
+        if !metadata.is_regular() {
+            return Err(EACCES);
+        }
+        may_access(&metadata, credentials, Access::EXECUTE)?;
+        vfs::touch_accessed(&path);
+        let inode = path.inode().clone();
+        Ok(Self {
+            path,
+            inode,
+            size: metadata.size,
+        })
+    }
+
+    /// Reads from `offset` into `buffer`; returns how much there was.
+    fn read(&self, offset: u64, buffer: &mut [u8]) -> Result<usize, Errno> {
+        let cache = self.inode.page_cache().ok_or(EACCES)?;
+        cache.read(self.inode.as_ref(), offset, buffer, self.size)
+    }
+
+    /// The same, but a file that ends before `buffer` is full is a broken program.
+    fn read_exact(&self, offset: u64, buffer: &mut [u8]) -> Result<(), Errno> {
+        if self.read(offset, buffer)? < buffer.len() {
+            return Err(ENOEXEC);
+        }
+        Ok(())
+    }
+}
+
+/// For a script (`#!interpreter [argument]` on its first line): the interpreter and the
+/// argument, which is the rest of the line (spaces inside included). `None` for any other
+/// file. `start` is the first [`SCRIPT_LINE`] bytes of the file, which has `size`.
+fn script_interpreter(start: &[u8], size: u64) -> Result<Option<(&str, Option<&str>)>, Errno> {
+    let Some(rest) = start.strip_prefix(b"#!") else {
+        return Ok(None);
+    };
+    // A line longer than the buffer would cut the interpreter's name: refused, as Linux.
+    let line = match rest.iter().position(|&byte| byte == b'\n') {
+        Some(end) => &rest[..end],
+        None if size > SCRIPT_LINE as u64 => return Err(ENOEXEC),
+        None => rest,
+    };
+    // Linux handles the line as a C string, which ends at the first NUL.
+    let line = line.split(|&byte| byte == 0).next().unwrap_or(line);
+    let line = core::str::from_utf8(line).map_err(|_| ENOEXEC)?;
+    let line = line.trim_matches([' ', '\t']);
+    let (interpreter, argument) = match line.split_once([' ', '\t']) {
+        Some((interpreter, argument)) => (interpreter, Some(argument.trim_matches([' ', '\t']))),
+        None => (line, None),
+    };
+    if interpreter.is_empty() {
+        return Err(ENOEXEC);
+    }
+    let argument = argument.filter(|argument| !argument.is_empty());
+    Ok(Some((interpreter, argument)))
+}
+
+/// Loads the ELF program `file`, which starts with the bytes `start`; `path` is what
+/// `execve` was given (for `AT_EXECFN`).
+fn load_elf(
+    file: &ProgramFile,
+    start: &[u8],
+    path: &str,
+    arguments: Strings,
+    environment: Strings,
+) -> Result<Image, Errno> {
+    let header = elf::parse_header(start)?;
+    let mut table = alloc::vec![0; header.table_size];
+    file.read_exact(header.table_offset, &mut table)?;
+    let elf = elf::parse(&header, &table, file.size)?;
+    let space = UserSpace::new(Reserve::Keep).ok_or(ENOMEM)?;
+    let layout = Layout::random();
+    let mut memory = Memory::new(layout.mmap_base);
+    let loaded = load(&space, &mut memory, &elf, file, layout.pie_base)?;
+    memory.set_brk_start(loaded.end + layout.brk_gap);
+    let stack_pointer = build_stack(
+        &space,
+        &mut memory,
+        layout.stack_top,
+        path,
+        &arguments,
+        &environment,
+        &loaded,
+    )?;
+    Ok(Image {
+        space: Arc::new(space),
+        memory,
+        entry: loaded.entry,
+        stack_pointer,
+        executable: Some(file.path.clone()),
+        arguments: Arc::new(arguments),
+        environment: Arc::new(environment),
+    })
+}
+
+/// Where things go in a new address space; random within the ranges Linux uses on x86-64,
+/// so addresses look familiar in a debugger.
+struct Layout {
+    pie_base: u64,
+    stack_top: u64,
+    mmap_base: u64,
+    brk_gap: u64,
+}
+
+impl Layout {
+    fn random() -> Self {
+        // Linux's TASK_SIZE: the last user page is never mapped.
+        const TOP: u64 = USER_END - FRAME_SIZE;
+        // Random page counts: 28 bits (1 TiB) for the program and mmap, 22 bits (16 GiB)
+        // for the stack, as Linux's defaults (`mmap_rnd_bits`, `STACK_RND_MASK`).
+        let pages = |bits: u32| (random::u64() & ((1 << bits) - 1)) * FRAME_SIZE;
+        let stack_randomness = 1 << (22 + 12);
+        // ELF_ET_DYN_BASE: two thirds of the way up, far from both NULL and the stack.
+        let pie_base = page_down(TOP / 3 * 2) + pages(28);
+        let stack_top = TOP - pages(22);
+        // Room for the largest stack plus its random shift, at least 128 MiB (as Linux).
+        let gap = (STACK_LIMIT + stack_randomness).max(128 * 1024 * 1024);
+        let mmap_base = TOP - gap - pages(28);
+        // The heap starts up to 32 MiB past the program (Linux's `arch_randomize_brk`).
+        let brk_gap = pages(13);
+        Self {
+            pie_base,
+            stack_top,
+            mmap_base,
+            brk_gap,
+        }
+    }
+}
+
+/// What the loader found out, for the stack and the task.
+struct Loaded {
+    entry: u64,
+    /// Where the program headers are in memory (0 if no segment loads them).
+    header_address: u64,
+    header_count: u16,
+    /// The first page past the program.
+    end: u64,
+}
+
+/// Maps the ELF segments, with their permissions, and copies their bytes from the file.
+fn load(
+    space: &UserSpace,
+    memory: &mut Memory,
+    elf: &Elf,
+    file: &ProgramFile,
+    pie_base: u64,
+) -> Result<Loaded, Errno> {
+    /// How much is copied at once.
+    const PIECE: usize = 64 * 1024;
+    let bias = match elf.kind {
+        Kind::Fixed => 0,
+        Kind::PositionIndependent => pie_base - page_down(elf.segments[0].address),
+    };
+    let mut buffer = pressure::transfer_buffer(PIECE);
+    // The end of the previous segment's last page, and its permissions: two segments may
+    // share a page, which then gets both permissions.
+    let mut previous: Option<(u64, UserAccess)> = None;
+    for segment in &elf.segments {
+        let access = UserAccess {
+            readable: true,
+            writable: segment.writable,
+            executable: segment.executable,
+        };
+        let address = segment.address + bias;
+        let start = page_down(address);
+        let end = page_up(address + segment.memory_size).ok_or(ENOEXEC)?;
+        let mut first_new_page = start;
+        if let Some((previous_end, previous_access)) = previous
+            && start < previous_end
+        {
+            let shared = UserAccess {
+                readable: true,
+                writable: access.writable || previous_access.writable,
+                executable: access.executable || previous_access.executable,
+            };
+            // W^X holds for shared pages too.
+            if shared.writable && shared.executable {
+                return Err(ENOEXEC);
+            }
+            memory.set_page_access(space, start, shared)?;
+            first_new_page = previous_end;
+        }
+        if first_new_page < end {
+            // Addresses that cannot be mapped are the file's fault.
+            memory
+                .map_area(first_new_page, end, access)
+                .map_err(|error| if error == EINVAL { ENOEXEC } else { error })?;
+        }
+        let mut done = 0;
+        while done < segment.file_size {
+            let piece = (segment.file_size - done).min(buffer.len() as u64) as usize;
+            file.read_exact(segment.offset + done, &mut buffer[..piece])?;
+            memory.fill(space, address + done, &buffer[..piece])?;
+            done += piece as u64;
+        }
+        previous = Some((end, access));
+    }
+    let end = previous.map_or(0, |(end, _)| end);
+    Ok(Loaded {
+        entry: elf.entry + bias,
+        header_address: elf.header_address.map_or(0, |address| address + bias),
+        header_count: elf.header_count,
+        end,
+    })
+}
+
+/// Auxiliary vector types (`include/uapi/linux/auxvec.h`).
+mod auxv {
+    pub const NULL: u64 = 0;
+    pub const PHDR: u64 = 3;
+    pub const PHENT: u64 = 4;
+    pub const PHNUM: u64 = 5;
+    pub const PAGESZ: u64 = 6;
+    pub const BASE: u64 = 7;
+    pub const FLAGS: u64 = 8;
+    pub const ENTRY: u64 = 9;
+    pub const UID: u64 = 11;
+    pub const EUID: u64 = 12;
+    pub const GID: u64 = 13;
+    pub const EGID: u64 = 14;
+    pub const CLKTCK: u64 = 17;
+    pub const SECURE: u64 = 23;
+    pub const RANDOM: u64 = 25;
+    pub const EXECFN: u64 = 31;
+}
+
+/// Writes the initial stack below `top` and returns the stack pointer for the program.
+///
+/// From the top down: eight zero bytes, the program's path, the environment strings, the
+/// arguments, 16 random bytes (`AT_RANDOM`), a random gap, and the table of pointers that
+/// the stack pointer points to.
+fn build_stack(
+    space: &UserSpace,
+    memory: &mut Memory,
+    top: u64,
+    path: &str,
+    arguments: &Strings,
+    environment: &Strings,
+    loaded: &Loaded,
+) -> Result<u64, Errno> {
+    let strings = path.len() + 1 + environment.bytes().len() + arguments.bytes().len();
+    let pointers = (arguments.count() + environment.count()) * size_of::<u64>();
+    // Linux allows a quarter of the stack limit for arguments and environment.
+    if (strings + pointers) as u64 > STACK_LIMIT / 4 {
+        return Err(E2BIG);
+    }
+    let execfn = top - 8 - (path.len() as u64 + 1);
+    let environment_start = execfn - environment.bytes().len() as u64;
+    let arguments_start = environment_start - arguments.bytes().len() as u64;
+    let mut random_bytes = [0; 16];
+    random::fill(&mut random_bytes);
+    let random_address = arguments_start - random_bytes.len() as u64;
+
+    let auxiliary = [
+        (auxv::PHDR, loaded.header_address),
+        (auxv::PHENT, u64::from(elf::PROGRAM_HEADER_SIZE)),
+        (auxv::PHNUM, u64::from(loaded.header_count)),
+        (auxv::PAGESZ, FRAME_SIZE),
+        // No interpreter, so no base address of one.
+        (auxv::BASE, 0),
+        (auxv::FLAGS, 0),
+        (auxv::ENTRY, loaded.entry),
+        (auxv::UID, 0),
+        (auxv::EUID, 0),
+        (auxv::GID, 0),
+        (auxv::EGID, 0),
+        (auxv::CLKTCK, u64::from(crate::time::HZ)),
+        (auxv::SECURE, 0),
+        (auxv::RANDOM, random_address),
+        (auxv::EXECFN, execfn),
+        (auxv::NULL, 0),
+    ];
+    // `argc`, both lists of pointers with their NULLs, and the auxiliary vector.
+    let words = 1 + arguments.count() + 1 + environment.count() + 1 + 2 * auxiliary.len();
+    // A random shift of up to 8 KiB (Linux's `arch_align_stack`); the stack pointer must be
+    // 16-byte aligned at the entry point.
+    let table_end = random_address - random::u64() % 8192;
+    let stack_pointer = (table_end - words as u64 * 8) & !15;
+
+    memory.map_stack(top, stack_pointer)?;
+    memory.fill(space, random_address, &random_bytes)?;
+    memory.fill(space, arguments_start, arguments.bytes())?;
+    memory.fill(space, environment_start, environment.bytes())?;
+    // The byte after the path stays zero: its NUL.
+    memory.fill(space, execfn, path.as_bytes())?;
+
+    let mut table = WordWriter {
+        memory,
+        space,
+        address: stack_pointer,
+        buffer: [0; 512],
+        used: 0,
+    };
+    table.push(arguments.count() as u64)?;
+    for (strings, start) in [
+        (arguments, arguments_start),
+        (environment, environment_start),
+    ] {
+        let mut address = start;
+        for text in strings.iter() {
+            table.push(address)?;
+            address += text.len() as u64 + 1;
+        }
+        table.push(0)?;
+    }
+    for (kind, value) in auxiliary {
+        table.push(kind)?;
+        table.push(value)?;
+    }
+    table.flush()?;
+    Ok(stack_pointer)
+}
+
+/// Writes 64-bit words one after another into a new program's memory, some at a time: the
+/// pointer lists can be long, and need no copy in the kernel.
+struct WordWriter<'a> {
+    memory: &'a Memory,
+    space: &'a UserSpace,
+    /// Where the buffered bytes go.
+    address: u64,
+    buffer: [u8; 512],
+    used: usize,
+}
+
+impl WordWriter<'_> {
+    fn push(&mut self, word: u64) -> Result<(), Errno> {
+        if self.used == self.buffer.len() {
+            self.flush()?;
+        }
+        self.buffer[self.used..self.used + 8].copy_from_slice(&word.to_le_bytes());
+        self.used += 8;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Errno> {
+        self.memory
+            .fill(self.space, self.address, &self.buffer[..self.used])?;
+        self.address += self.used as u64;
+        self.used = 0;
+        Ok(())
+    }
+}

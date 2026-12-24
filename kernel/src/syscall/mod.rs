@@ -21,14 +21,21 @@ pub use system::{ABI_TARGET_RELEASE, VERSION};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use log::{debug, info};
+use ochra_frame::arch::interrupts;
+use ochra_frame::mm::FRAME_SIZE;
 use ochra_frame::task;
-use ochra_frame::user_mode::{self, UserContext, UserFault, copy_from_user, copy_to_user};
+use ochra_frame::user_mode::{
+    self, BadAddress, UserContext, UserFault, copy_from_user, copy_to_user,
+};
 
 use crate::errno::{
     EFAULT, ENOSYS, ERESTART_RESTARTBLOCK, ERESTARTNOHAND, ERESTARTNOINTR, ERESTARTSYS, Errno,
 };
+use crate::memory::{FaultError, Touch};
+use crate::pressure;
 use crate::process::Process;
 
 /// Linux x86-64 syscall numbers (`arch/x86/entry/syscalls/syscall_64.tbl`).
@@ -58,6 +65,7 @@ mod number {
     pub const PIPE: u64 = 22;
     pub const SELECT: u64 = 23;
     pub const SCHED_YIELD: u64 = 24;
+    pub const MADVISE: u64 = 28;
     pub const DUP: u64 = 32;
     pub const DUP2: u64 = 33;
     pub const PAUSE: u64 = 34;
@@ -236,6 +244,7 @@ fn dispatch(context: &mut UserContext) {
         number::MMAP => memory::mmap(a0, a1, a2, a3, a5),
         number::MUNMAP => memory::munmap(a0, a1),
         number::MPROTECT => memory::mprotect(a0, a1, a2),
+        number::MADVISE => memory::madvise(a0, a1, a2),
         number::FORK | number::VFORK => process::fork(context),
         number::CLONE => process::clone(context, a0, a1),
         number::EXECVE => process::execve(context, a0, a1, a2),
@@ -314,24 +323,60 @@ fn current() -> Result<Arc<Process>, Errno> {
     crate::process::current().ok_or(ENOSYS)
 }
 
-/// `copy_from_user`, but a stack page that is not there yet is added first (the stack
-/// grows on demand, also when the kernel is the one touching it).
+/// Copies from the program's memory: `copy_from_user`, with the pages that are not there yet
+/// brought in first, as when the program itself touches them.
 pub(crate) fn read_user(buffer: &mut [u8], address: u64) -> Result<(), Errno> {
-    copy_from_user(buffer, address)
-        .or_else(|_| {
-            grow_stack(address)?;
-            copy_from_user(buffer, address)
-        })
-        .map_err(|_| EFAULT)
+    let length = buffer.len();
+    copy_user(address, length, Touch::Read, |range, address| {
+        copy_from_user(&mut buffer[range], address)
+    })
 }
 
+/// Copies to the program's memory, in the same way. A page shared since `fork` is copied
+/// first, so the other process does not see the change.
 pub(crate) fn write_user(address: u64, data: &[u8]) -> Result<(), Errno> {
-    copy_to_user(address, data)
-        .or_else(|_| {
-            grow_stack(address)?;
-            copy_to_user(address, data)
-        })
-        .map_err(|_| EFAULT)
+    copy_user(address, data.len(), Touch::Write, |range, address| {
+        copy_to_user(address, &data[range])
+    })
+}
+
+/// Runs `copy(part of the buffer, its user address)` for the whole buffer at once, which is
+/// enough when all the pages are there (the CPU checks the permissions, so nothing needs to
+/// be looked up first). If that fails, it goes page by page and makes each one ready.
+fn copy_user(
+    address: u64,
+    length: usize,
+    touch: Touch,
+    mut copy: impl FnMut(Range<usize>, u64) -> Result<(), BadAddress>,
+) -> Result<(), Errno> {
+    /// A page that was made ready can be gone again before the copy (another thread unmapped
+    /// it), so there are a few tries. More would mean that something is wrong.
+    const TRIES: u32 = 100;
+    // Bringing a page in may sleep; and it takes the memory lock of the process.
+    debug_assert!(
+        interrupts::are_enabled(),
+        "user memory is copied without spin locks"
+    );
+    if copy(0..length, address).is_ok() {
+        return Ok(());
+    }
+    let process = current().map_err(|_| EFAULT)?;
+    let mut done = 0;
+    while done < length {
+        let at = address.checked_add(done as u64).ok_or(EFAULT)?;
+        let in_page = (FRAME_SIZE - at % FRAME_SIZE) as usize;
+        let end = length.min(done + in_page);
+        let mut tries = 0;
+        while copy(done..end, at).is_err() {
+            if tries == TRIES {
+                return Err(EFAULT);
+            }
+            tries += 1;
+            pressure::handle_fault(&process, at, touch).map_err(|_| EFAULT)?;
+        }
+        done = end;
+    }
+    Ok(())
 }
 
 fn read_u64(address: u64) -> Result<u64, Errno> {
@@ -348,51 +393,64 @@ fn read_string(address: u64, limit: usize) -> Result<Vec<u8>, Option<Errno>> {
     loop {
         // Up to the end of the page, so a string at the end of memory is still readable.
         let in_page = (4096 - (cursor % 4096)) as usize;
-        let mut chunk = alloc::vec![0; in_page.min(limit + 1 - text.len())];
-        read_user(&mut chunk, cursor).map_err(Some)?;
-        if let Some(end) = chunk.iter().position(|&byte| byte == 0) {
-            text.extend_from_slice(&chunk[..end]);
+        let start = text.len();
+        let size = in_page.min(limit + 1 - start);
+        pressure::reserve_room(&mut text, size).map_err(Some)?;
+        text.resize(start + size, 0);
+        read_user(&mut text[start..], cursor).map_err(Some)?;
+        if let Some(end) = text[start..].iter().position(|&byte| byte == 0) {
+            text.truncate(start + end);
             return Ok(text);
         }
-        text.extend_from_slice(&chunk);
         if text.len() > limit {
             return Err(None);
         }
-        cursor += chunk.len() as u64;
+        cursor += size as u64;
     }
 }
 
-fn grow_stack(address: u64) -> Result<(), user_mode::BadAddress> {
-    let process = crate::process::current().ok_or(user_mode::BadAddress)?;
-    let space = process.space().map_err(|_| user_mode::BadAddress)?;
-    let grown = process.memory.lock().grow_stack(&space, address);
-    grown.then_some(()).ok_or(user_mode::BadAddress)
-}
-
-/// A user program raised an exception. A page fault just below the stack grows the stack
-/// (the program then retries); anything else sends the program the signal Linux would send,
-/// which `signal::on_return` delivers: a handler runs, or the program ends.
+/// A user program raised an exception. A page fault is usually no mistake: the page is made
+/// ready and the program tries again (see `crate::memory`). Anything else sends the program
+/// the signal Linux would send, which `signal::on_return` delivers: a handler runs, or the
+/// program ends.
 fn on_fault(_context: &mut UserContext, fault: UserFault) {
-    const PAGE_FAULT: u8 = 14;
-    /// Page fault error code bit 0: the page was present (a protection fault).
-    const PRESENT: u64 = 1;
-    if fault.vector == PAGE_FAULT
-        && fault.error_code & PRESENT == 0
-        && let Some(address) = fault.address
-        && grow_stack(address).is_ok()
-    {
-        return;
+    let process = crate::process::current();
+    let mut reason = FaultError::NotMapped;
+    if let (Some(address), Some(process)) = (fault.address, &process) {
+        match pressure::handle_fault(process, address, touch(&fault)) {
+            // For want of memory the process has `SIGKILL` now.
+            Ok(()) | Err(FaultError::NoMemory) => return,
+            Err(error) => reason = error,
+        }
     }
-    let (signal, info) = crate::signal::for_fault(&fault);
-    match crate::process::current() {
+    let (signal, info) = crate::signal::for_fault(&fault, reason);
+    match process {
         Some(process) => {
             info!("process {} ({}): {fault}", process.id, process.name());
             crate::signal::force(&process, signal, info);
         }
         None => {
+            if let Some(address) = fault.address
+                && crate::selftest::handle_fault(address, touch(&fault))
+            {
+                return;
+            }
             let name = task::current().map_or("?", |task| task.name());
             info!("user task {name} killed: {fault}");
             crate::sched::exit_current()
         }
+    }
+}
+
+/// What the program did, from the error code of its page fault.
+fn touch(fault: &UserFault) -> Touch {
+    const WRITE: u64 = 1 << 1;
+    const FETCH: u64 = 1 << 4;
+    if fault.error_code & WRITE != 0 {
+        Touch::Write
+    } else if fault.error_code & FETCH != 0 {
+        Touch::Execute
+    } else {
+        Touch::Read
     }
 }

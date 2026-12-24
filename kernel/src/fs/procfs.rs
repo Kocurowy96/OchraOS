@@ -26,7 +26,9 @@ use ochra_frame::sync::IrqMutex;
 
 use super::synthetic::{self, Attributes, Contents, Entry, Listing, Maker, Target};
 use crate::errno::{EACCES, ENOENT, Errno};
+use crate::exec::Strings;
 use crate::file::{PIPE_DEVICE, flags, major_minor};
+use crate::pressure;
 use crate::process::{self, Process};
 use crate::syscall::{ABI_TARGET_RELEASE, VERSION};
 use crate::time::{self, NANOSECONDS_PER_SECOND};
@@ -169,7 +171,7 @@ enum ProcessKind {
     Bytes {
         permissions: u32,
         inspect: bool,
-        make: fn(&Process) -> Vec<u8>,
+        make: fn(&Process) -> Result<Vec<u8>, Errno>,
     },
     Link(fn(&Process) -> Result<String, Errno>),
     Descriptors,
@@ -182,7 +184,7 @@ const PROCESS_FILES: &[ProcessFile] = &[
         kind: ProcessKind::Bytes {
             permissions: 0o444,
             inspect: false,
-            make: |process| alive(process, || process.arguments.lock().clone()),
+            make: |process| strings(process, &process.arguments),
         },
     },
     ProcessFile {
@@ -196,7 +198,7 @@ const PROCESS_FILES: &[ProcessFile] = &[
         kind: ProcessKind::Bytes {
             permissions: 0o400,
             inspect: true,
-            make: |process| alive(process, || process.environment.lock().clone()),
+            make: |process| strings(process, &process.environment),
         },
     },
     ProcessFile {
@@ -241,13 +243,17 @@ const PROCESS_FILES: &[ProcessFile] = &[
     },
 ];
 
-/// `make()`, or nothing once the process has exited (a zombie's `cmdline` is empty).
-fn alive(process: &Process, make: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
-    if process.exit().is_some() {
-        Vec::new()
-    } else {
-        make()
+/// The bytes of `strings`, or nothing once the process has exited (a zombie's `cmdline` is
+/// empty).
+fn strings(process: &Process, strings: &IrqMutex<Arc<Strings>>) -> Result<Vec<u8>, Errno> {
+    let mut bytes = Vec::new();
+    if process.exit().is_none() {
+        // Not copied under the lock, which would keep interrupts off for long.
+        let strings = strings.lock().clone();
+        pressure::reserve_room(&mut bytes, strings.bytes().len())?;
+        bytes.extend_from_slice(strings.bytes());
     }
+    Ok(bytes)
 }
 
 /// `/proc/<pid>`.
@@ -294,7 +300,7 @@ impl ProcessDirectory {
                     if inspect {
                         may_inspect(&target)?;
                     }
-                    Ok(make(&target))
+                    make(&target)
                 }),
             ),
             ProcessKind::Link(make) => {
@@ -451,18 +457,13 @@ fn command(process: &Process) -> String {
     base[..end].to_string()
 }
 
-/// The memory in use, in bytes (size and resident: the same, as memory is allocated
-/// eagerly).
-fn memory_size(process: &Process) -> u64 {
-    let Ok(space) = process.space() else {
-        return 0;
-    };
-    let memory = process.memory.lock();
-    memory
-        .regions(&space)
-        .iter()
-        .map(|region| region.end - region.start)
-        .sum()
+/// The memory of a process, in bytes: how much address space is mapped, and how much of it
+/// has pages now (shared ones count for everyone who has them, as in Linux).
+fn memory_size(process: &Process) -> (u64, u64) {
+    let resident = process
+        .space()
+        .map_or(0, |space| space.resident() * FRAME_SIZE);
+    (process.memory.lock().size(), resident)
 }
 
 /// `/proc/<pid>/stat`: 52 fields on one line (`man 5 proc_pid_stat`).
@@ -479,7 +480,7 @@ fn stat(process: &Process) -> Result<String, Errno> {
         .and_then(|tty| tty.foreground())
         .map_or(-1, i64::from);
     let start = process.started / (NANOSECONDS_PER_SECOND / USER_HZ);
-    let size = memory_size(process);
+    let (size, resident) = memory_size(process);
     let [pending, blocked, ignored, caught] = process.signals.lock().masks();
     let exit_code = process.exit().map_or(0, |exit| exit.wait_status());
     let mut line = format!(
@@ -496,7 +497,7 @@ fn stat(process: &Process) -> Result<String, Errno> {
     // flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime, cstime; priority,
     // nice, num_threads, itrealvalue.
     line.push_str(" 0 0 0 0 0 0 0 0 0 20 0 1 0");
-    let _ = write!(line, " {start} {size} {}", size / FRAME_SIZE);
+    let _ = write!(line, " {start} {size} {}", resident / FRAME_SIZE);
     // rsslim (unlimited), startcode, endcode, startstack, kstkesp, kstkeip: no addresses.
     line.push_str(" 18446744073709551615 0 0 0 0 0");
     // The obsolete signal fields, then wchan, nswap, cnswap (wchan is never an address).
@@ -543,14 +544,14 @@ fn status(process: &Process) -> Result<String, Errno> {
         .unwrap_or(0);
     let _ = writeln!(text, "FDSize:\t{}", highest.next_power_of_two().max(64));
     text.push_str("Groups:\t");
-    for group in &credentials.groups {
+    for group in credentials.groups.iter() {
         let _ = write!(text, "{group} ");
     }
     text.push('\n');
     if process.exit().is_none() {
-        let kilobytes = memory_size(process) / 1024;
-        let _ = writeln!(text, "VmSize:\t{kilobytes:8} kB");
-        let _ = writeln!(text, "VmRSS:\t{kilobytes:8} kB");
+        let (size, resident) = memory_size(process);
+        let _ = writeln!(text, "VmSize:\t{:8} kB", size / 1024);
+        let _ = writeln!(text, "VmRSS:\t{:8} kB", resident / 1024);
     }
     text.push_str("Threads:\t1\n");
     let [pending, blocked, ignored, caught] = process.signals.lock().masks();
@@ -562,14 +563,15 @@ fn status(process: &Process) -> Result<String, Errno> {
     Ok(text)
 }
 
-/// `/proc/<pid>/maps`: one line per run of pages (see `Memory::regions`).
+/// `/proc/<pid>/maps`: one line per area (see `Memory::regions`).
 fn maps(process: &Process) -> Result<String, Errno> {
+    /// The longest line, about.
+    const LINE: usize = 90;
     let mut text = String::new();
-    let Ok(space) = process.space() else {
-        return Ok(text);
-    };
-    let regions = process.memory.lock().regions(&space);
-    for region in regions {
+    let memory = process.memory.lock();
+    // There may be tens of thousands of lines.
+    pressure::room_for(memory.regions().count() * LINE)?;
+    for region in memory.regions() {
         let access = region.access;
         let flag = |on: bool, letter: char| if on { letter } else { '-' };
         let start = text.len();
@@ -639,7 +641,11 @@ fn meminfo() -> Result<String, Errno> {
     for (name, value) in [
         ("MemTotal:", kilobytes(stats.total)),
         ("MemFree:", kilobytes(stats.free)),
-        ("MemAvailable:", kilobytes(stats.free)),
+        // What programs can still get.
+        (
+            "MemAvailable:",
+            kilobytes(stats.free.saturating_sub(stats.reserve)),
+        ),
         ("Buffers:", 0),
         ("Cached:", 0),
         ("SwapCached:", 0),

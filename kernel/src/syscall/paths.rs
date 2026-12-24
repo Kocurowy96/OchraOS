@@ -17,6 +17,7 @@ use crate::errno::{
     Errno,
 };
 use crate::file::{self, Descriptor, File, OpenFile, flags};
+use crate::pressure;
 use crate::vfs::{
     self, Access, Credentials, DeviceNode, NewNode, PATH_MAX, Parent, Path, Timestamp, VfsFile,
     Walk, may_access, may_own, mode,
@@ -120,6 +121,7 @@ pub fn openat(dirfd: i32, path: u64, open_flags: u64, permissions: u64) -> Sysca
     if access_mode == ACCESS_MODE {
         return Err(EINVAL);
     }
+    pressure::check()?;
     let path = read_path(path)?;
     let process = current()?;
     let credentials = process.credentials.lock().clone();

@@ -21,6 +21,7 @@ use log::warn;
 
 use super::{BlockDevice, DmaBuffer};
 use crate::errno::Errno;
+use crate::pressure;
 use crate::sched::Mutex;
 
 pub const PAGE_SIZE: u64 = 4096;
@@ -29,9 +30,12 @@ pub const PAGE_SIZE: u64 = 4096;
 /// metadata of a filesystem (P4); reading a whole disk through `/dev` then costs no more.
 pub const MAX_PAGES: usize = 2048;
 
-/// When full, a cache drops pages down to this, not just one below the limit: finding the
+/// The same when memory is short (256 KiB): the pages come from the kernel's reserve then.
+const MAX_PAGES_WHEN_LOW: usize = 64;
+
+/// When full, a cache drops this part of the pages it may have, not just one: finding the
 /// pages used longest ago sorts the whole map, which should not happen on every new page.
-const SHRINK_TO: usize = MAX_PAGES - MAX_PAGES / 8;
+const SHRINK_FRACTION: usize = 8;
 
 pub struct Cache {
     disk: Arc<dyn BlockDevice>,
@@ -150,6 +154,11 @@ impl Cache {
     /// if the cache is full.
     fn page(&self, index: u64) -> Arc<Page> {
         let now = self.clock.fetch_add(1, Ordering::Relaxed);
+        let limit = if pressure::is_low() {
+            MAX_PAGES_WHEN_LOW
+        } else {
+            MAX_PAGES
+        };
         let (page, full) = {
             let mut pages = self.pages.lock();
             let page = pages
@@ -162,21 +171,21 @@ impl Cache {
                     })
                 })
                 .clone();
-            (page, pages.len() > MAX_PAGES)
+            (page, pages.len() > limit)
         };
         page.last_used.store(now, Ordering::Relaxed);
         if full {
-            self.shrink();
+            self.shrink(limit - limit / SHRINK_FRACTION);
         }
         page
     }
 
-    /// Drops the pages used longest ago until the cache is down to [`SHRINK_TO`], writing
-    /// dirty ones back first. Pages someone is using are kept.
-    fn shrink(&self) {
+    /// Drops the pages used longest ago until `target` are left, writing dirty ones back
+    /// first. Pages someone is using are kept.
+    fn shrink(&self, target: usize) {
         let victims: Vec<(u64, Arc<Page>)> = {
             let pages = self.pages.lock();
-            let excess = pages.len().saturating_sub(SHRINK_TO);
+            let excess = pages.len().saturating_sub(target);
             let mut unused: Vec<(u64, Arc<Page>)> = pages
                 .iter()
                 .filter(|(_, page)| Arc::strong_count(page) == 1)

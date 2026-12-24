@@ -16,9 +16,13 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use ochra_frame::mm::FRAME_SIZE;
+use ochra_frame::mm::frames::{self, Frame};
 use ochra_frame::sync::IrqMutex;
 
-use crate::errno::{EAGAIN, EBADF, EINVAL, EMFILE, ENOSPC, ENOTDIR, ENOTTY, EPIPE, ESPIPE, Errno};
+use crate::errno::{
+    EAGAIN, EBADF, EINVAL, EMFILE, ENOMEM, ENOSPC, ENOTDIR, ENOTTY, EPIPE, ESPIPE, Errno,
+};
 use crate::sched::WaitQueue;
 use crate::vfs::{Credentials, Metadata, NewNode, Path, Timestamp, mode};
 
@@ -427,9 +431,78 @@ struct Pipe {
 }
 
 struct PipeState {
-    buffer: VecDeque<u8>,
+    buffer: PipeBuffer,
     readers: usize,
     writers: usize,
+}
+
+/// The bytes in a pipe, in frames of their own rather than on the kernel heap: with many full
+/// pipes they are a lot of memory, which a program must not take from the kernel's reserve.
+#[derive(Default)]
+struct PipeBuffer {
+    pages: VecDeque<Frame>,
+    /// Where the first byte is in the first page.
+    start: usize,
+    length: usize,
+}
+
+impl PipeBuffer {
+    const PAGE: usize = FRAME_SIZE as usize;
+
+    /// Adds as much of `data` as there is memory for, and returns how much.
+    fn push(&mut self, data: &[u8]) -> usize {
+        let mut done = 0;
+        while done < data.len() {
+            let end = self.start + self.length;
+            let (page, within) = (end / Self::PAGE, end % Self::PAGE);
+            if page == self.pages.len() {
+                match frames::allocate() {
+                    Some(frame) => self.pages.push_back(frame),
+                    None => break,
+                }
+            }
+            let count = (Self::PAGE - within).min(data.len() - done);
+            self.pages[page].write_bytes(within, &data[done..done + count]);
+            self.length += count;
+            done += count;
+        }
+        done
+    }
+
+    /// Takes as many bytes as `buffer` has room for (or as there are), and returns how many.
+    fn pop(&mut self, buffer: &mut [u8]) -> usize {
+        let total = buffer.len().min(self.length);
+        let mut done = 0;
+        while done < total {
+            let count = (Self::PAGE - self.start).min(total - done);
+            self.pages[0].read_bytes(self.start, &mut buffer[done..done + count]);
+            self.start += count;
+            self.length -= count;
+            done += count;
+            if self.start == Self::PAGE {
+                self.pages.pop_front();
+                self.start = 0;
+            }
+        }
+        if self.length == 0 {
+            // An empty pipe needs no memory.
+            self.pages.clear();
+            self.start = 0;
+        }
+        done
+    }
+
+    /// Whether `count` bytes (at most a page) can be added; gets the memory for them.
+    fn make_room(&mut self, count: usize) -> bool {
+        let needed = (self.start + self.length + count).div_ceil(Self::PAGE);
+        if needed > self.pages.len() {
+            match frames::allocate() {
+                Some(frame) => self.pages.push_back(frame),
+                None => return false,
+            }
+        }
+        true
+    }
 }
 
 /// One end of a pipe. When the last `Arc` of an end is dropped, the other side learns it.
@@ -442,7 +515,7 @@ pub struct PipeEnd {
 pub fn pipe() -> (Arc<dyn File>, Arc<dyn File>) {
     let pipe = Arc::new(Pipe {
         state: IrqMutex::new(PipeState {
-            buffer: VecDeque::new(),
+            buffer: PipeBuffer::default(),
             readers: 1,
             writers: 1,
         }),
@@ -469,12 +542,8 @@ impl File for PipeEnd {
         let pipe = &self.pipe;
         let result = pipe.readable.wait_interruptible(|| {
             let mut state = pipe.state.lock();
-            if !state.buffer.is_empty() {
-                let count = buffer.len().min(state.buffer.len());
-                for (slot, byte) in buffer.iter_mut().zip(state.buffer.drain(..count)) {
-                    *slot = byte;
-                }
-                Some(Ok(count))
+            if state.buffer.length > 0 {
+                Some(Ok(state.buffer.pop(buffer)))
             } else if state.writers == 0 {
                 Some(Ok(0))
             } else if nonblocking {
@@ -503,7 +572,7 @@ impl File for PipeEnd {
                     // The syscall layer adds `SIGPIPE`.
                     return Some(Err(EPIPE));
                 }
-                let room = PIPE_CAPACITY - state.buffer.len();
+                let room = PIPE_CAPACITY - state.buffer.length;
                 // A small write goes in whole or waits; a large one goes in pieces.
                 let needed = if rest.len() <= PIPE_BUF {
                     rest.len()
@@ -511,9 +580,11 @@ impl File for PipeEnd {
                     1
                 };
                 if room >= needed {
+                    if !state.buffer.make_room(needed) {
+                        return Some(Err(ENOMEM));
+                    }
                     let count = room.min(rest.len());
-                    state.buffer.extend(&rest[..count]);
-                    Some(Ok(count))
+                    Some(Ok(state.buffer.push(&rest[..count])))
                 } else if nonblocking {
                     Some(Err(EAGAIN))
                 } else {
@@ -572,14 +643,14 @@ impl PipeEnd {
         let state = self.pipe.state.lock();
         let mut ready = 0;
         if self.writer {
-            if PIPE_CAPACITY - state.buffer.len() >= PIPE_BUF {
+            if PIPE_CAPACITY - state.buffer.length >= PIPE_BUF {
                 ready |= events::OUT | events::WRNORM;
             }
             if state.readers == 0 {
                 ready |= events::ERR;
             }
         } else {
-            if !state.buffer.is_empty() {
+            if state.buffer.length > 0 {
                 ready |= events::IN | events::RDNORM;
             }
             if state.writers == 0 {

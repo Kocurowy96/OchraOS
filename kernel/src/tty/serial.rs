@@ -67,7 +67,11 @@ pub fn start_output_task() {
 fn send_output() -> ! {
     loop {
         OUTPUT.wait_until(|| serial::pending().then_some(()));
-        while serial::drain() {}
+        // Input in between: under a flood of output the port is nearly always locked by this
+        // task when the interrupt handler or the tick looks, and nobody could stop the flood.
+        while serial::drain() {
+            receive();
+        }
     }
 }
 
@@ -108,13 +112,20 @@ pub fn enable_input_interrupt() {
 
 static FIRST_INTERRUPT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Held while bytes go from the UART to the terminal, so that two CPUs cannot swap them.
+static RECEIVING: IrqMutex<()> = IrqMutex::new(());
+
 /// Gives every byte waiting in the UART to the console terminal.
 fn receive() {
     let Some(console) = CONSOLE.lock().clone() else {
         return;
     };
+    // Whoever is at it takes everything there is.
+    let Some(_receiving) = RECEIVING.try_lock() else {
+        return;
+    };
     // One byte at a time, so the port is not locked against printing for long. While the
-    // `console` task sends, the bytes wait in the UART for the next tick (or interrupt).
+    // `console` task sends, the bytes wait in the UART until it looks for them.
     while let Some(byte) = serial::COM1.try_lock().and_then(|mut port| port.receive()) {
         // A full raw buffer drops the byte, as a UART overrun would.
         console.receive(&[byte]);

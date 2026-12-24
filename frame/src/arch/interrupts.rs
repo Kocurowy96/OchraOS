@@ -70,6 +70,14 @@ pub fn disable() -> bool {
     flags & (1 << 9) != 0
 }
 
+/// Whether interrupts are on for this CPU.
+pub fn are_enabled() -> bool {
+    let flags: u64;
+    // SAFETY: only reads RFLAGS, through the stack.
+    unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(nomem, preserves_flags)) };
+    flags & (1 << 9) != 0
+}
+
 /// Sleeps until the next interrupt, with interrupts on. Returns after it has been handled.
 pub fn wait() {
     // SAFETY: `sti; hlt` enables interrupts and halts in one step (`sti` takes effect after

@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use spin::Once;
 
-use super::frames;
+use super::frames::{self, Reserve};
 use super::{FRAME_SIZE, PhysAddr, direct_map};
 use crate::arch::gdt;
 use crate::boot::{BootInfo, MemoryKind};
@@ -172,7 +172,12 @@ impl AddressSpace {
         );
         let mut created = 0;
         // SAFETY: the root is a live PML4 of this address space, changed only under its lock.
-        let entry = unsafe { walk(self.root, virt, level, Create::Yes { user }, &mut created) }
+        let create = Create::Yes {
+            user,
+            reserve: Reserve::All,
+        };
+        // SAFETY: as above.
+        let entry = unsafe { walk(self.root, virt, level, create, &mut created) }
             .expect("out of memory for page tables");
         self.tables += created;
         entry
@@ -183,9 +188,11 @@ impl AddressSpace {
 #[derive(Clone, Copy)]
 pub(super) enum Create {
     No,
-    /// Yes; `user` also allows user access in the intermediate entries.
+    /// Yes; `user` also allows user access in the intermediate entries, and `reserve` says
+    /// whose memory the tables are.
     Yes {
         user: bool,
+        reserve: Reserve,
     },
 }
 
@@ -210,10 +217,10 @@ pub(super) unsafe fn walk(
         // found through it), and nobody else changes it (the caller's promise).
         let value = unsafe { entry.read() };
         if value & PRESENT == 0 {
-            let Create::Yes { user } = create else {
+            let Create::Yes { user, reserve } = create else {
                 return None;
             };
-            let mut frame = frames::allocate()?;
+            let mut frame = frames::allocate_from(reserve)?;
             frame.zero();
             let next = frame.into_address();
             *created += 1;
@@ -230,7 +237,7 @@ pub(super) unsafe fn walk(
                 value & HUGE == 0,
                 "walking to {virt:#x} through a huge page"
             );
-            if matches!(create, Create::Yes { user: true }) && value & USER == 0 {
+            if matches!(create, Create::Yes { user: true, .. }) && value & USER == 0 {
                 // SAFETY: as above; adding USER to an intermediate entry only allows what
                 // the final entries allow.
                 unsafe { entry.write(value | USER) };
@@ -256,7 +263,7 @@ unsafe fn set_entry(entry: *mut u64, value: u64, virt: u64) {
 
 /// Allocates and zeroes a frame for a page table.
 pub(super) fn new_table() -> PhysAddr {
-    let mut frame = frames::allocate().expect("out of memory for page tables");
+    let mut frame = frames::allocate_from(Reserve::All).expect("out of memory for page tables");
     frame.zero();
     frame.into_address()
 }
@@ -301,8 +308,9 @@ pub struct KernelStack {
 }
 
 impl KernelStack {
-    /// Maps `pages` fresh frames as a new stack.
-    pub fn new(pages: u64) -> Self {
+    /// Maps `pages` fresh, zeroed frames as a new stack; `None` when memory runs out (every
+    /// new process needs a stack, so `reserve` says whose memory it is).
+    pub fn new(pages: u64, reserve: Reserve) -> Option<Self> {
         assert!(
             (1..=MAX_STACK_PAGES).contains(&pages),
             "a kernel stack has 1..={MAX_STACK_PAGES} pages"
@@ -313,8 +321,13 @@ impl KernelStack {
         let top = slot_start + STACK_SLOT_SIZE;
         let bottom = top - pages * FRAME_SIZE;
 
-        map_new_pages(bottom, pages).expect("out of memory for a kernel stack");
-        Self { bottom, top }
+        let mapped = map_new_pages(bottom, pages, reserve);
+        if mapped < pages {
+            unmap_new_pages(bottom, mapped);
+            FREE_STACK_SLOTS.lock().push(slot);
+            return None;
+        }
+        Some(Self { bottom, top })
     }
 
     /// Address just past the highest byte: the initial stack pointer.
@@ -330,27 +343,8 @@ impl KernelStack {
 
 impl Drop for KernelStack {
     fn drop(&mut self) {
-        let pages = (self.top - self.bottom) / FRAME_SIZE;
-        let mut freed = alloc::vec::Vec::with_capacity(pages as usize);
-        {
-            let mut space = kernel_space().lock();
-            for page in 0..pages {
-                let virt = self.bottom + page * FRAME_SIZE;
-                let entry = space.walk(virt, 1, false);
-                // SAFETY: `walk` returns a pointer to an entry inside a live page table
-                // frame; the stack's owner is being dropped, so nothing runs on it.
-                let value = unsafe { entry.read() };
-                // SAFETY: as above.
-                unsafe { entry.write(0) };
-                freed.push(PhysAddr(value & ADDRESS_MASK));
-            }
-        }
-        // Every CPU forgets the old translations before the frames can be reused.
-        super::tlb::flush_kernel(self.bottom, pages);
-        for address in freed {
-            // SAFETY: the frame was owned by this stack's mapping, which is gone everywhere.
-            drop(unsafe { frames::Frame::from_address(address) });
-        }
+        // The stack's owner is being dropped, so nothing runs on it.
+        unmap_new_pages(self.bottom, (self.top - self.bottom) / FRAME_SIZE);
         // The slot is unmapped on every CPU now.
         let slot = (self.top - STACKS_BASE) / STACK_SLOT_SIZE - 1;
         FREE_STACK_SLOTS.lock().push(slot);
@@ -438,7 +432,9 @@ pub fn init(boot: &BootInfo) -> Report {
     unsafe { write_cr3(root) };
 
     // Move the double fault handler to a stack with a guard page.
-    let stack = DOUBLE_FAULT_STACK.call_once(|| KernelStack::new(4));
+    let stack = DOUBLE_FAULT_STACK.call_once(|| {
+        KernelStack::new(4, Reserve::All).expect("out of memory for the double fault stack")
+    });
     // SAFETY: the stack is mapped and writable, lives for ever (in a static `Once`), and only
     // the double fault handler uses it.
     unsafe { gdt::set_interrupt_stack(gdt::DOUBLE_FAULT_IST, stack.top()) };
@@ -468,12 +464,14 @@ pub(crate) fn map_device(physical: PhysAddr, pages: u64) -> u64 {
     start
 }
 
-/// Maps `pages` fresh, zeroed frames as kernel data at `start`. Returns `None` when physical
-/// memory runs out; the pages mapped before that stay mapped.
-pub(crate) fn map_new_pages(start: u64, pages: u64) -> Option<()> {
+/// Maps up to `pages` fresh, zeroed frames as kernel data from `start` on, and returns how
+/// many: fewer when physical memory runs out (as far as `reserve` allows).
+pub(super) fn map_new_pages(start: u64, pages: u64, reserve: Reserve) -> u64 {
     let mut space = kernel_space().lock();
     for page in 0..pages {
-        let mut frame = frames::allocate()?;
+        let Some(mut frame) = frames::allocate_from(reserve) else {
+            return page;
+        };
         frame.zero();
         space.map_page(
             start + page * FRAME_SIZE,
@@ -481,7 +479,43 @@ pub(crate) fn map_new_pages(start: u64, pages: u64) -> Option<()> {
             Access::DATA,
         );
     }
-    Some(())
+    pages
+}
+
+/// Unmaps `pages` pages that [`map_new_pages`] mapped at `start`, on every CPU, and frees
+/// their frames. Nothing may use the memory any more.
+///
+/// It waits for the other CPUs, so no spin lock may be held that they could be waiting for
+/// with interrupts off.
+pub(super) fn unmap_new_pages(start: u64, pages: u64) {
+    const BATCH: usize = 32;
+    let mut page = 0;
+    while page < pages {
+        let batch_start = start + page * FRAME_SIZE;
+        let count = (pages - page).min(BATCH as u64);
+        let mut addresses = [PhysAddr(0); BATCH];
+        {
+            let mut space = kernel_space().lock();
+            for (index, address) in addresses.iter_mut().take(count as usize).enumerate() {
+                let virt = batch_start + index as u64 * FRAME_SIZE;
+                let entry = space.walk(virt, 1, false);
+                // SAFETY: `walk` returns a pointer to an entry inside a live page table
+                // frame, which only changes under the lock held here.
+                let value = unsafe { entry.read() };
+                assert!(value & PRESENT != 0, "{virt:#x} is not mapped");
+                // SAFETY: as above.
+                unsafe { entry.write(0) };
+                *address = PhysAddr(value & ADDRESS_MASK);
+            }
+        }
+        // Every CPU forgets the old translations before the frames can be reused.
+        super::tlb::flush_kernel(batch_start, count);
+        for address in &addresses[..count as usize] {
+            // SAFETY: the frame was owned by this mapping, which is gone everywhere.
+            drop(unsafe { frames::Frame::from_address(*address) });
+        }
+        page += count;
+    }
 }
 
 /// The physical address of the kernel's PML4.

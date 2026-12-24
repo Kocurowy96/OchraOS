@@ -18,6 +18,7 @@ pub mod tsc;
 use alloc::boxed::Box;
 use core::arch::asm;
 
+use crate::mm::frames::Reserve;
 use crate::mm::paging::KernelStack;
 
 /// Sets up the CPU tables the kernel needs before anything else: the GDT (with the TSS) and
@@ -33,7 +34,9 @@ pub fn init() -> cpu::Protections {
 /// The same for an AP (see `smp`): its own GDT and TSS, with a double fault stack that has
 /// a guard page, the shared IDT, and the protections. Needs paging and the heap.
 pub(crate) fn init_ap() -> (cpu::Protections, &'static gdt::CpuTables) {
-    let double_fault_stack = Box::leak(Box::new(KernelStack::new(4)));
+    let double_fault_stack = Box::leak(Box::new(
+        KernelStack::new(4, Reserve::All).expect("out of memory for the double fault stack"),
+    ));
     let tables = gdt::init_ap(double_fault_stack.top());
     idt::load();
     syscall::init();

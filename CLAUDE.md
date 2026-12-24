@@ -20,8 +20,9 @@ through this project. So:
 
 ## Current stage
 
-**Stage 3 — Files and disks.** See `docs/roadmap.md`. (Stage 0 done: CI green on `a97b643`;
-stage 1 done: tag `stage-1`; stage 1.5 done: tag `stage-1.5`; stage 2 done: tag `stage-2`.)
+**Stage 4 — Full userspace.** See `docs/roadmap.md`. (Stage 0 done: CI green on `a97b643`;
+stage 1 done: tag `stage-1`; stage 1.5 done: tag `stage-1.5`; stage 2 done: tag `stage-2`;
+stage 3 done: tag `stage-3`.)
 Do not start work that belongs to a later stage unless the owner asks for it.
 
 ## Working mode (from stage 1)
@@ -65,6 +66,7 @@ cargo xtask run --root  # boot without the initramfs, from the test disk's ext4 
 cargo xtask record   # record the boot from ext4: art/boot.cast (asciinema), art/boot.gif (agg)
 cargo xtask test     # boot in QEMU headless and check the serial log
 cargo xtask test onecpu --repeat 20  # only the named cases, each N times (flaky hunts)
+OCHRA_ACCEL=tcg cargo xtask test boot  # without KVM (slow), as on a machine that has none
 cargo xtask check-unsafe  # fail if `unsafe` appears in code outside frame/
 cargo xtask fuzz --time 600  # fuzz the ext4 and EROFS crates (pinned nightly + cargo-fuzz 0.13.2)
 cargo xtask fuzz erofs patches  # only one format, or only the named targets
@@ -138,6 +140,7 @@ the machine needed a reboot. On the owner's machine:
 - `docs/vfs.md` — the VFS: inodes, dentries, mounts, page cache, permissions, locking
 - `docs/ext4.md` — ext2/ext4: parsing untrusted images, htree, checksums, fuzzing
 - `docs/erofs.md` — EROFS: the format in short, LZ4, what is refused, tests
-- `docs/memory.md` — running out of memory: OOM killer, `ochra-oomd`, ideas from macOS (plan)
+- `docs/memory.md` — pages on demand, copy-on-write, running out of memory; OOM killer,
+  `ochra-oomd`, ideas from macOS (plan)
 - `docs/decisions.md` — log of design decisions
 - `CONTRIBUTING.md` — DCO, AI-assisted contributions, code style

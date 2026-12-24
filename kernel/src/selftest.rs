@@ -25,6 +25,8 @@
 compile_error!("the `selftest` feature must never be enabled in a release build");
 
 #[cfg(feature = "selftest")]
+mod cow;
+#[cfg(feature = "selftest")]
 mod ext4;
 #[cfg(feature = "selftest")]
 mod locks;
@@ -237,8 +239,9 @@ pub fn run_checks() {}
 /// when dropped.
 #[cfg(feature = "selftest")]
 fn check_frames() {
+    use alloc::vec::Vec;
     use ochra_frame::mm::FRAME_SIZE;
-    use ochra_frame::mm::frames::{self, Frame};
+    use ochra_frame::mm::frames::{self, Frame, Reserve, SharedFrame};
 
     const COUNT: usize = 64;
     const PATTERN: u64 = 0x0C4A_7A05_0C4A_7A05;
@@ -297,7 +300,37 @@ fn check_frames() {
     let again = frames::allocate().expect("self-test frames: cannot allocate after freeing");
     drop(again);
 
-    log::info!("self-test frames: ok ({COUNT} frames)");
+    // A shared frame is freed with its last reference, not before.
+    let shared = SharedFrame::from(frames::allocate().expect("self-test frames: out of memory"));
+    let other = shared.clone();
+    assert!(!shared.is_unique(), "self-test frames: references");
+    drop(shared);
+    assert!(other.is_unique(), "self-test frames: references");
+    assert_eq!(frames::stats().free, before.free - 1);
+    drop(other);
+    assert_eq!(frames::stats(), before, "self-test frames: shared frame");
+
+    // Programs cannot get at the reserve, whatever they do. The list is made first: it takes
+    // memory itself.
+    let mut all = Vec::with_capacity(before.free as usize);
+    while let Some(frame) = frames::allocate() {
+        all.push(frame);
+    }
+    let left = frames::stats();
+    assert_eq!(left.free, left.reserve, "self-test frames: reserve");
+    assert_eq!(frames::available(Reserve::Keep), 0);
+    let half = frames::allocate_from(Reserve::Half);
+    let last = frames::allocate_from(Reserve::All);
+    assert!(
+        half.is_some() && last.is_some(),
+        "self-test frames: the reserve is not there for those who may use it"
+    );
+    drop((all, half, last));
+
+    log::info!(
+        "self-test frames: ok ({COUNT} frames; {} KiB in reserve)",
+        left.reserve * FRAME_SIZE / 1024
+    );
 }
 
 /// Heap: `Box`, `Vec` and `String` work, alignment is honoured, blocks do not overlap, the heap
@@ -307,7 +340,7 @@ fn check_heap() {
     use alloc::boxed::Box;
     use alloc::format;
     use alloc::vec::Vec;
-    use ochra_frame::mm::heap;
+    use ochra_frame::mm::{FRAME_SIZE, frames, heap};
 
     let before = heap::stats();
     {
@@ -371,6 +404,27 @@ fn check_heap() {
         "self-test heap: free blocks not merged ({} before, {} after)",
         before.free_blocks,
         after.free_blocks
+    );
+
+    // The free memory goes back to the frame allocator, and the heap can still grow (into the
+    // addresses that became free) and shrink again.
+    for round in 1..=2 {
+        let free = frames::stats().free;
+        let trimmed = heap::trim();
+        assert!(
+            trimmed * FRAME_SIZE >= 4 * 1024 * 1024 && frames::stats().free == free + trimmed,
+            "self-test heap: trim {round} freed {trimmed} pages"
+        );
+        let big: Vec<u8> = alloc::vec![round; 4 * 1024 * 1024];
+        assert!(
+            big.iter().all(|&byte| byte == round),
+            "self-test heap: memory after trimming"
+        );
+    }
+    assert_eq!(
+        heap::stats().used,
+        before.used,
+        "self-test heap: memory leaked"
     );
 
     log::info!(
@@ -468,6 +522,7 @@ pub fn spawn_tasks() {
     spawn_user_program("hello");
     storage::spawn_readers();
     locks::spawn_tasks();
+    cow::spawn_tasks();
 }
 
 /// Spawns the ring 3 test program `name` (see `ochra_frame::selftest::user_program`) in a new
@@ -476,11 +531,11 @@ pub fn spawn_tasks() {
 #[cfg(feature = "selftest")]
 fn spawn_user_program(name: &'static str) {
     use alloc::sync::Arc;
-    use ochra_frame::mm::frames;
+    use ochra_frame::mm::frames::{self, Reserve};
     use ochra_frame::mm::user::{USER_END, UserAccess, UserSpace};
 
     const CODE: u64 = 0x40_0000;
-    let space = UserSpace::new().expect("out of memory");
+    let space = UserSpace::new(Reserve::Keep).expect("out of memory");
     let mut code = frames::allocate().expect("out of memory");
     code.zero();
     code.write_bytes(0, ochra_frame::selftest::user_program(name));
@@ -489,14 +544,30 @@ fn spawn_user_program(name: &'static str) {
     let mut stack = frames::allocate().expect("out of memory");
     stack.zero();
     let stack_page = USER_END - 4096;
-    assert!(space.map(CODE, code, executable).is_ok());
-    assert!(space.map(stack_page, stack, writable).is_ok());
-    crate::sched::spawn_user(name, Arc::new(space), CODE, USER_END, None);
+    assert!(space.map(CODE, code, executable, Reserve::Keep).is_ok());
+    assert!(
+        space
+            .map(stack_page, stack, writable, Reserve::Keep)
+            .is_ok()
+    );
+    let task = crate::sched::user_task(name, Arc::new(space), CODE, USER_END, None);
+    crate::sched::enqueue(task.expect("out of memory"));
 }
 
 /// Without self-tests there are no test tasks.
 #[cfg(not(feature = "selftest"))]
 pub fn spawn_tasks() {}
+
+/// A page fault of a user task without a process; true if a self-test dealt with it.
+pub fn handle_fault(address: u64, touch: crate::memory::Touch) -> bool {
+    #[cfg(feature = "selftest")]
+    return cow::handle_fault(address, touch);
+    #[cfg(not(feature = "selftest"))]
+    {
+        let _ = (address, touch);
+        false
+    }
+}
 
 /// Whether the tasks from [`spawn_tasks`] and the user tests are done.
 pub fn tasks_finished() -> bool {
@@ -504,6 +575,7 @@ pub fn tasks_finished() -> bool {
     return TASKS_DONE.load(core::sync::atomic::Ordering::Acquire) == 2
         && storage::readers_finished()
         && locks::finished()
+        && cow::finished()
         && !USER_TESTS_RUNNING.load(core::sync::atomic::Ordering::Acquire);
     #[cfg(not(feature = "selftest"))]
     true
@@ -594,23 +666,24 @@ pub fn on_ap(index: u32) {
 
 /// User address spaces: mapping, permissions, unmapping and freeing; every frame (pages and
 /// page tables) comes back. Then a TLB shootdown that every other CPU must answer.
+/// Copy-on-write has a test of its own (`selftest/cow.rs`).
 #[cfg(feature = "selftest")]
 fn check_user_space() {
-    use ochra_frame::mm::frames;
+    use ochra_frame::mm::frames::{self, Reserve};
     use ochra_frame::mm::user::{MapError, USER_END, UserAccess, UserSpace};
 
     const BASE: u64 = 0x40_0000;
     let read_write = UserAccess::READ_WRITE;
     let before = frames::stats();
     {
-        let space = UserSpace::new().expect("self-test user space: out of memory");
+        let space = UserSpace::new(Reserve::Keep).expect("self-test user space: out of memory");
         for page in 0..3u64 {
             let mut frame = frames::allocate().expect("out of memory");
             frame.write_u64(0, 0x0C4A_0000 + page);
             let address = frame.address();
             let virt = BASE + page * 4096;
             assert!(
-                space.map(virt, frame, read_write).is_ok(),
+                space.map(virt, frame, read_write, Reserve::Keep).is_ok(),
                 "self-test user space: map"
             );
             assert_eq!(
@@ -619,19 +692,18 @@ fn check_user_space() {
                 "self-test user space: translate"
             );
         }
-        let spare = frames::allocate().expect("out of memory");
-        let (error, spare) = space.map(BASE, spare, read_write).unwrap_err();
+        let spare = || frames::allocate().expect("out of memory");
         assert_eq!(
-            error,
-            MapError::AlreadyMapped,
+            space.map(BASE, spare(), read_write, Reserve::Keep),
+            Err(MapError::AlreadyMapped),
             "self-test user space: double map"
         );
-        let (error, _spare) = space.map(USER_END, spare, read_write).unwrap_err();
         assert_eq!(
-            error,
-            MapError::BadAddress,
+            space.map(USER_END, spare(), read_write, Reserve::Keep),
+            Err(MapError::BadAddress),
             "self-test user space: kernel half"
         );
+        assert_eq!(space.resident(), 3, "self-test user space: page count");
 
         let read_only = UserAccess::READ;
         assert_eq!(
@@ -658,17 +730,16 @@ fn check_user_space() {
             "self-test user space: write past the mapping"
         );
 
-        let unmapped = space.unmap(BASE, 4);
-        assert_eq!(unmapped.len(), 3, "self-test user space: unmap");
-        for (page, frame) in unmapped.iter().enumerate() {
-            // `write_bytes` above crossed from page 0 into page 1, changing its first bytes.
-            let expected = match page {
-                1 => 0x0C4A_0403,
-                _ => 0x0C4A_0000 + page as u64,
-            };
-            assert_eq!(frame.read_u64(0), expected, "self-test user space");
-        }
-        assert_eq!(unmapped[0].read_u64(511) >> 48, 0x0201);
+        let word = |page: u64, index: usize| {
+            let frame = space.frame(BASE + page * 4096).expect("mapped above");
+            frame.read_u64(index)
+        };
+        // `write_bytes` above crossed from page 0 into page 1, changing its first bytes.
+        assert_eq!(word(0, 0), 0x0C4A_0000, "self-test user space");
+        assert_eq!(word(0, 511) >> 48, 0x0201, "self-test user space");
+        assert_eq!(word(1, 0), 0x0C4A_0403, "self-test user space");
+        assert_eq!(word(2, 0), 0x0C4A_0002, "self-test user space");
+        assert_eq!(space.unmap(BASE, 4), 3, "self-test user space: unmap");
         assert_eq!(
             space.translate(BASE),
             None,
@@ -677,7 +748,12 @@ fn check_user_space() {
 
         // Mapped again and left mapped: dropping the space must free it with its tables.
         let frame = frames::allocate().expect("out of memory");
-        assert!(space.map(0x7FFF_FFFF_F000, frame, read_write).is_ok());
+        let last_page = USER_END - 4096;
+        assert!(
+            space
+                .map(last_page, frame, read_write, Reserve::Keep)
+                .is_ok()
+        );
     }
     assert_eq!(
         frames::stats(),

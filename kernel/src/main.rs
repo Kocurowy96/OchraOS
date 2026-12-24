@@ -21,6 +21,7 @@ mod banner;
 mod block;
 mod elf;
 mod errno;
+mod exec;
 mod file;
 mod fs;
 mod initramfs;
@@ -30,6 +31,7 @@ mod logger;
 mod memory;
 mod nvme;
 mod pci;
+mod pressure;
 mod process;
 mod sched;
 mod selftest;
@@ -56,8 +58,9 @@ fn main(boot: &'static BootInfo) -> ! {
     banner::print();
     logger::init();
 
-    log_boot_info(boot);
     let command_line = boot.command_line();
+    logger::configure(command_line);
+    log_boot_info(boot);
     info!("command line: \"{command_line}\"");
     fs::procfs::set_command_line(command_line);
 
