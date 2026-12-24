@@ -61,10 +61,16 @@ pub fn stack_guard_page() -> ! {
 /// SMEP: the kernel calls code in a user page.
 pub fn smep() -> ! {
     let code = paging::map_user_test_page();
+    // The `invlpg` is not for the TLB (the page was never mapped before): it makes the CPU
+    // start fetching anew. Some CPUs fetch ahead so eagerly that they look the page up before
+    // its entry is there, and then report "not present" for an entry that is present
+    // (measured on Intel Xeon 6973P and 6975P, journal/2026-12-24.md).
     // SAFETY: with SMEP the instruction fetch from a user page faults and the handler halts.
     // Without SMEP the page holds a single `ret`, so the call returns and `unreachable!`
     // reports the missing protection.
-    unsafe { asm!("call {}", in(reg) code, clobber_abi("C")) };
+    unsafe {
+        asm!("invlpg [{code}]", "call {code}", code = in(reg) code, clobber_abi("C"));
+    };
     unreachable!("SMEP is off: the kernel executed a user page");
 }
 

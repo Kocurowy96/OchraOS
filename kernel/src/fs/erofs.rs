@@ -33,7 +33,7 @@ use crate::errno::{
 use crate::file;
 use crate::sched::Mutex;
 use crate::vfs::{
-    DirectoryEntry, Inode, InodeRef, Metadata, PageCache, SuperBlock, Timestamp, mode,
+    Backing, DirectoryEntry, Inode, InodeRef, Metadata, PageCache, SuperBlock, Timestamp, mode,
 };
 
 /// The most entries `read_directory` hands out per call (as ext4's).
@@ -215,7 +215,8 @@ impl Volume {
             .filesystem
             .read_inode(nid)
             .map_err(|problem| self.errno(problem))?;
-        let page_cache = (disk.file_type == FileType::Regular).then(PageCache::new);
+        let page_cache =
+            (disk.file_type == FileType::Regular).then(|| PageCache::new(Backing::Disk));
         let new = Arc::new(ErofsInode {
             volume: self.clone(),
             disk,
@@ -246,7 +247,7 @@ struct ErofsInode {
     volume: Arc<Volume>,
     disk: DiskInode,
     /// For a regular file: its pages, filled from the disk.
-    page_cache: Option<PageCache>,
+    page_cache: Option<Arc<PageCache>>,
 }
 
 /// The last user of an inode lets go: its entry leaves the volume's table, unless the nid
@@ -353,7 +354,7 @@ impl Inode for ErofsInode {
         Ok(String::from_utf8_lossy(&target).into_owned())
     }
 
-    fn page_cache(&self) -> Option<&PageCache> {
+    fn page_cache(&self) -> Option<&Arc<PageCache>> {
         self.page_cache.as_ref()
     }
 

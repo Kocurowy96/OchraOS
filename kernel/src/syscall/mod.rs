@@ -65,6 +65,8 @@ mod number {
     pub const PIPE: u64 = 22;
     pub const SELECT: u64 = 23;
     pub const SCHED_YIELD: u64 = 24;
+    pub const MREMAP: u64 = 25;
+    pub const MSYNC: u64 = 26;
     pub const MADVISE: u64 = 28;
     pub const DUP: u64 = 32;
     pub const DUP2: u64 = 33;
@@ -241,9 +243,11 @@ fn dispatch(context: &mut UserContext) {
         number::DUP3 => files::dup3(a0, a1, a2),
         number::FCNTL => files::fcntl(a0, a1, a2),
         number::BRK => memory::brk(a0),
-        number::MMAP => memory::mmap(a0, a1, a2, a3, a5),
+        number::MMAP => memory::mmap(a0, a1, a2, a3, a4, a5),
         number::MUNMAP => memory::munmap(a0, a1),
         number::MPROTECT => memory::mprotect(a0, a1, a2),
+        number::MREMAP => memory::mremap(a0, a1, a2, a3, a4),
+        number::MSYNC => memory::msync(a0, a1, a2),
         number::MADVISE => memory::madvise(a0, a1, a2),
         number::FORK | number::VFORK => process::fork(context),
         number::CLONE => process::clone(context, a0, a1),

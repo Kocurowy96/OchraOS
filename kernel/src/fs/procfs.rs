@@ -25,14 +25,16 @@ use ochra_frame::mm::{FRAME_SIZE, frames};
 use ochra_frame::sync::IrqMutex;
 
 use super::synthetic::{self, Attributes, Contents, Entry, Listing, Maker, Target};
+use crate::block;
 use crate::errno::{EACCES, ENOENT, Errno};
 use crate::exec::Strings;
 use crate::file::{PIPE_DEVICE, flags, major_minor};
+use crate::memory::MappedFile;
 use crate::pressure;
 use crate::process::{self, Process};
 use crate::syscall::{ABI_TARGET_RELEASE, VERSION};
 use crate::time::{self, NANOSECONDS_PER_SECOND};
-use crate::vfs::{InodeRef, anonymous_device, mode, mounts};
+use crate::vfs::{self, InodeRef, anonymous_device, mode, mounts};
 
 /// Clock ticks per second in the times `/proc` shows (`USER_HZ`, `sysconf(_SC_CLK_TCK)`).
 const USER_HZ: u64 = 100;
@@ -206,7 +208,7 @@ const PROCESS_FILES: &[ProcessFile] = &[
         number: 4,
         kind: ProcessKind::Link(|process| {
             let executable = process.executable.lock().clone();
-            executable.ok_or(ENOENT)?.absolute_name()
+            Ok(executable.ok_or(ENOENT)?.shown_name())
         }),
     },
     ProcessFile {
@@ -460,10 +462,10 @@ fn command(process: &Process) -> String {
 /// The memory of a process, in bytes: how much address space is mapped, and how much of it
 /// has pages now (shared ones count for everyone who has them, as in Linux).
 fn memory_size(process: &Process) -> (u64, u64) {
-    let resident = process
-        .space()
-        .map_or(0, |space| space.resident() * FRAME_SIZE);
-    (process.memory.lock().size(), resident)
+    process.space().map_or((0, 0), |space| {
+        let size = space.memory.lock().size();
+        (size, space.tables.resident() * FRAME_SIZE)
+    })
 }
 
 /// `/proc/<pid>/stat`: 52 fields on one line (`man 5 proc_pid_stat`).
@@ -565,36 +567,61 @@ fn status(process: &Process) -> Result<String, Errno> {
 
 /// `/proc/<pid>/maps`: one line per area (see `Memory::regions`).
 fn maps(process: &Process) -> Result<String, Errno> {
-    /// The longest line, about.
+    /// The longest line without a name, about.
     const LINE: usize = 90;
+    // A process that has exited has no memory, but its `maps` can still be read.
+    let Ok(space) = process.space() else {
+        return Ok(String::new());
+    };
+    // The files' names are looked up without the lock.
+    let regions = space.memory.lock().regions()?;
     let mut text = String::new();
-    let memory = process.memory.lock();
     // There may be tens of thousands of lines.
-    pressure::room_for(memory.regions().count() * LINE)?;
-    for region in memory.regions() {
+    pressure::room_for(regions.len() * LINE)?;
+    for region in regions {
         let access = region.access;
         let flag = |on: bool, letter: char| if on { letter } else { '-' };
         let start = text.len();
+        let (device, inode, name) = match &region.file {
+            None => (0, 0, String::from(region.name)),
+            Some(file) => {
+                let metadata = file.inode().metadata();
+                (metadata.device, metadata.inode, mapped_name(file))
+            }
+        };
+        let (major, minor) = major_minor(device);
         let _ = write!(
             text,
-            "{:08x}-{:08x} {}{}{}p 00000000 00:00 0 ",
+            "{:08x}-{:08x} {}{}{}{} {:08x} {major:02x}:{minor:02x} {inode} ",
             region.start,
             region.end,
             flag(access.readable, 'r'),
             flag(access.writable, 'w'),
             flag(access.executable, 'x'),
+            if region.shared { 's' } else { 'p' },
+            region.offset,
         );
-        if !region.name.is_empty() {
+        if !name.is_empty() {
             // Linux pads the name to column 73.
             while text.len() - start < 72 {
                 text.push(' ');
             }
             text.push(' ');
-            text.push_str(region.name);
+            text.push_str(&name);
         }
         text.push('\n');
     }
     Ok(text)
+}
+
+/// The name of a mapped file: its path, or what Linux says when it has none.
+fn mapped_name(file: &MappedFile) -> String {
+    let Some(file) = file.open_file() else {
+        return String::from("/dev/zero (deleted)");
+    };
+    let name = file.file.path().map(|path| path.shown_name());
+    // A line break in a name would look like the next line.
+    name.unwrap_or_default().replace('\n', "\\012")
 }
 
 /// `/proc/cpuinfo`: a block per CPU (the boot CPU's identity for all).
@@ -636,6 +663,8 @@ fn filesystems() -> Result<String, Errno> {
 /// `/proc/meminfo`: physical memory, in kB, as Linux formats it.
 fn meminfo() -> Result<String, Errno> {
     let stats = frames::stats();
+    let files = vfs::cache_stats();
+    let (buffers, evictable_buffers) = block::cached();
     let kilobytes = |frames: u64| frames * FRAME_SIZE / 1024;
     let mut text = String::new();
     for (name, value) in [
@@ -644,13 +673,17 @@ fn meminfo() -> Result<String, Errno> {
         // What programs can still get.
         (
             "MemAvailable:",
-            kilobytes(stats.free.saturating_sub(stats.reserve)),
+            kilobytes(
+                (stats.free + vfs::evictable() + evictable_buffers).saturating_sub(stats.reserve),
+            ),
         ),
-        ("Buffers:", 0),
-        ("Cached:", 0),
+        ("Buffers:", kilobytes(buffers)),
+        ("Cached:", kilobytes(files.on_disk + files.in_memory)),
         ("SwapCached:", 0),
         ("SwapTotal:", 0),
         ("SwapFree:", 0),
+        ("Dirty:", kilobytes(files.dirty)),
+        ("Shmem:", kilobytes(files.in_memory)),
     ] {
         let _ = writeln!(text, "{name:<16}{value:>8} kB");
     }

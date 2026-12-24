@@ -31,6 +31,8 @@ mod ext4;
 #[cfg(feature = "selftest")]
 mod locks;
 #[cfg(feature = "selftest")]
+mod mapped;
+#[cfg(feature = "selftest")]
 mod root;
 #[cfg(feature = "selftest")]
 mod storage;

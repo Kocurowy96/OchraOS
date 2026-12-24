@@ -1,12 +1,13 @@
 # Memory and running out of it
 
-Status: the first part is built (stage 4, step P1a): pages on demand, copy-on-write, and
-what happens when memory runs out. The rest of this file, from "Three layers" on, is a plan.
+Status: the first part is built (stage 4, steps P1a and P1b): pages on demand, copy-on-write,
+files in memory, and what happens when memory runs out. The rest of this file, from "Three
+layers" on, is a plan.
 
 ## Pages on demand
 
 `mmap`, `brk` and the stack only note which addresses a program may use, and how (an *area*,
-`kernel/src/memory.rs`; Linux's VMA). A page of memory comes with the first touch: the CPU
+`kernel/src/memory/`; Linux's VMA). A page of memory comes with the first touch: the CPU
 finds nothing at the address and raises a page fault, and the kernel looks the address up in
 the areas, maps a page, and lets the program go on as if nothing had happened.
 
@@ -30,6 +31,75 @@ with the old, writable entry would go on writing to a page that is shared by now
 `mprotect`, `munmap` and `madvise` interrupt every CPU that runs the address space and wait
 until it has dropped them (a *TLB shootdown*) before a frame is given to anyone else.
 
+## Files in memory
+
+`mmap` of a file maps the pages of its page cache (`docs/vfs.md`), the same frames that `read`
+and `write` use. So all programs that run one binary share its code, and a library is in memory
+once. `execve` maps programs this way too, instead of copying them.
+
+- **`MAP_PRIVATE`:** read-only until the program writes; then it gets its own copy, as after
+  `fork`. The file never changes.
+- **`MAP_SHARED`:** writes go to the file, and everyone sees them. Shared memory without a file
+  is a tmpfs file without a name.
+- A page past the end of the file is `SIGBUS`, also when the file became shorter meanwhile.
+
+**Who has written?** A program that writes to shared memory tells nobody. So a shared page is
+read-only at first although the program may write to it; the first write faults, and the kernel
+notes that the page is dirty, gives it blocks on the disk (a full disk is a `SIGBUS` now, not
+lost data later) and sets the file's `mtime`. Writing the file back takes the right to write
+away again, everywhere, *before* it copies the page: the next write is then noticed too, and
+none can fall between the copy and the "clean" mark.
+
+**Finding everyone.** Truncating, writing back and evicting have to reach every program that
+maps the file, so the page cache lists its address spaces (Linux's `i_mmap`). `fork` adds the
+child after its parent and hands on which round of visits the parent has already had: a child
+of a visited parent has nothing left to change, and is skipped. Without that, a round would
+never end while programs fork faster than it goes on.
+
+**Locks:** the file's write lock, then a process's memory lock, then the cache's pages. A
+process's memory lock is never held while waiting for a disk, because writing back holds the
+disk and waits for that lock. A fault that needs the disk therefore takes two steps: it finds
+out which page is missing, reads it with no lock held, and looks at everything again.
+
+**A file that runs cannot be written** (`ETXTBSY`), and a file open for writing cannot be run.
+
+**`mremap`** moves page table entries, not data. **`madvise`** knows everything Linux does
+except `MADV_FREE` (step P5) and what needs huge or broken pages.
+
+Different from Linux, for now:
+
+- `mremap` moves one mapping per call (Linux 6.17 can move several of the same length);
+- `MADV_REMOVE` works only on files in memory (ext4: `EOPNOTSUPP`), and block devices cannot
+  be mapped (`ENODEV`);
+- a fault brings in one page, never its neighbours.
+
+## Giving cached pages back
+
+A clean page of a file on a disk can be read again, so it is the first thing to go when memory
+is short (`kernel/src/vfs/evict.rs`). In this order, 64 frames at a time (`pressure::reclaim`):
+
+1. clean pages that no program maps;
+2. clean pages of the disks' own caches (metadata; `Buffers` in `/proc/meminfo`), but not the
+   64 used last;
+3. what the kernel's heap has left over;
+4. clean pages that programs map: they are taken out of every page table first, with a TLB
+   shootdown, and go only if nobody has them then. Not below 1/32 of the memory: these are
+   mostly the code of running programs, and without a floor all of them would do nothing but
+   read it again, while the program that takes all the memory never had to stop.
+
+If that gives nothing, and the caller holds no lock, dirty pages are written back and then go
+too (`reclaim_dirty`).
+
+Which page goes is decided by the *clock* algorithm: a hand goes round over all pages; one used
+since its last visit stays for another round, one that was not goes. That is close to "used
+longest ago" without a list to update at every use.
+
+A dirty page, one that a syscall is copying, and the pages of tmpfs (they *are* the file) never
+go. If there is no memory at all for a page that `read` needs, it goes through one frame of the
+reserve, one reader at a time, and is not kept: programs can still be read from the disk.
+
+`MemAvailable` counts the free memory above the reserve and what steps 1 and 2 can give.
+
 ## When memory runs out
 
 A part of the memory is a **reserve**: 1/32 of it, at least 2 and at most 128 MiB (5.5 MiB in
@@ -51,15 +121,16 @@ pipes counts as the kernel's memory too. The number of processes is limited by t
 **A page that a program touches** has no way to fail: there is no call that could return an
 error. So the kernel tries, in this order:
 
-1. to get memory back (for now, the free pages of its own heap; clean pages of cached files
-   come in step P1b);
+1. to get memory back: cached pages, written back first if need be (above);
 2. to wait, up to a second, if another process was just killed for the same reason and its
    memory is not free yet;
 3. to kill the process that asked, with `SIGKILL` and a line in the log, in Linux's words:
    `Out of memory: Killed process 68 (/checks/lowmemory), resident 134248 kB`.
 
 That is not always the right one: a small program may touch a page just after a large one took
-the last. Choosing the victim (`oom_score_adj`) comes in step P5. What holds already: the
+the last. After a `fork` that is easy to overlook: the first write to each shared page needs a
+new one. (`lowmemory` itself was killed so now and then, until it began to make its
+pages its own before it starts the program that takes all the memory.) Choosing the victim (`oom_score_adj`) comes in step P5. What holds already: the
 kernel does not panic, and the processes that ask for nothing are left alone.
 
 **Init past its limit.** When init has taken its half of the reserve:
@@ -79,8 +150,11 @@ holds all the memory cannot be helped by any of this.
 Tests: `cargo xtask test lowmemory` (`userspace/checks/lowmemory.c`: programs that touch
 everything, a fork bomb, masses of files, pipes and areas, while the shell has to answer),
 `lowmemoryinit` (init at its limit), `release` (the same with the kernel people run), the
-kernel's self-test `selftest/cow.rs` (races between CPUs), and `userspace/tests/cow.c` and
-`lazy.c`, compared with Linux.
+kernel's self-tests `selftest/cow.rs` and `selftest/mapped.rs` (step by step, and races between
+CPUs: fork, writing back, evicting and truncating against programs that write all the time),
+and `userspace/tests/` `cow.c`, `lazy.c`, `mapfile.c`, `mremap.c`, `madvise.c` and `busy.c`,
+compared with Linux. `/checks/ext4`, `/checks/erofs` and `/checks/write` also read and write
+through mappings.
 
 Not yet: page tables that became empty are freed only with the whole address space.
 
@@ -137,7 +211,7 @@ Proposed, to be settled when each stage is planned:
 | Piece | Stage or track |
 | --- | --- |
 | Pages on demand, the reserve, `ENOMEM` and `SIGKILL` without memory | stage 4, P1a (done) |
-| Clean pages of cached files given back | stage 4, P1b |
+| Files in memory, clean pages of cached files given back | stage 4, P1b (done) |
 | OOM killer, `oom_score_adj` | stage 4, P5 |
 | PSI, cgroups v2 memory controller | stage 5 (with cgroups v2) |
 | `MADV_FREE` | stage 4, P5 |

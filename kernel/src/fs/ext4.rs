@@ -48,7 +48,8 @@ use crate::errno::{
 use crate::file;
 use crate::sched::{Mutex, MutexGuard};
 use crate::vfs::{
-    DirectoryEntry, Inode, InodeRef, Metadata, NewNode, PageCache, SuperBlock, Timestamp, mode,
+    Backing, DirectoryEntry, Inode, InodeRef, Metadata, NewNode, PageCache, SuperBlock, Timestamp,
+    mode,
 };
 
 /// The most entries `read_directory` hands out per call, however large the caller's buffer:
@@ -324,7 +325,8 @@ impl Volume {
     /// A new in-use inode for `disk`, just read or created. The caller holds the lock, so
     /// no other copy of it can appear meanwhile.
     fn adopt(self: &Arc<Self>, disk: DiskInode) -> Arc<Ext4Inode> {
-        let page_cache = (disk.file_type == FileType::Regular).then(PageCache::new);
+        let page_cache =
+            (disk.file_type == FileType::Regular).then(|| PageCache::new(Backing::Disk));
         let inode = Arc::new(Ext4Inode {
             volume: self.clone(),
             number: disk.number,
@@ -385,7 +387,7 @@ impl Volume {
         let dirty: Vec<Arc<Ext4Inode>> = self.dirty.lock().values().cloned().collect();
         let mut result = Ok(());
         for inode in dirty {
-            result = result.and(inode.write_back());
+            result = result.and(inode.write_pages_back());
         }
         result.and(self.sync_filesystem())
     }
@@ -466,7 +468,7 @@ pub struct Ext4Inode {
     /// under the spin lock). Replaced under the volume's lock.
     disk: IrqMutex<Arc<DiskInode>>,
     /// For a regular file: its pages, filled from the disk.
-    page_cache: Option<PageCache>,
+    page_cache: Option<Arc<PageCache>>,
     /// A page that could not be written back: the next `fsync` reports it, once (Linux
     /// keeps such errors for `fsync` too).
     writeback_error: IrqMutex<Option<Errno>>,
@@ -531,19 +533,16 @@ impl Ext4Inode {
             .ok_or(EXDEV)
     }
 
-    /// Writes the file's dirty pages to the disk; then it leaves the dirty list. Holding
-    /// the page cache's write lock keeps `write` and `truncate` out meanwhile, so a page
+    /// Writes the file's dirty pages to the disk; then it leaves the dirty list. The page
+    /// cache holds its write lock meanwhile, which keeps `write` and `truncate` out, so a page
     /// copied here cannot land in blocks that a truncate freed and a write gave out again.
-    fn write_back(&self) -> Result<(), Errno> {
+    fn write_pages_back(&self) -> Result<(), Errno> {
         let mut result = Ok(());
-        if let Some(cache) = &self.page_cache {
-            let _writes = cache.lock_writes();
-            let mut bytes = vec![0; PAGE];
-            for (index, page) in cache.dirty_pages() {
-                page.take_for_writeback(&mut bytes);
+        let writes = self.page_cache.as_ref().map(|cache| {
+            cache.write_back(self, &mut |index, bytes| {
                 let offset = index * PAGE as u64;
                 let mut filesystem = self.volume.lock();
-                match filesystem.write_data(self.number, offset, &bytes, kernel_context()) {
+                match filesystem.write_data(self.number, offset, bytes, kernel_context()) {
                     Ok(disk) => self.volume.changed(&mut filesystem, disk),
                     Err(problem) => {
                         // As Linux, the page is not tried again (it might never fit): its
@@ -557,10 +556,13 @@ impl Ext4Inode {
                         result = Err(errno);
                     }
                 }
-            }
-        }
-        // Dropped outside the spin lock: it may be the last reference.
+            })
+        });
+        // Only now, so that another `sync` meanwhile still finds the file and waits; and with
+        // the write lock, so that nobody has made a page dirty since. Dropped outside the
+        // spin lock: it may be the last reference.
         let removed = self.volume.dirty.lock().remove(&self.number);
+        drop(writes);
         drop(removed);
         result
     }
@@ -769,7 +771,7 @@ impl Inode for Ext4Inode {
         Ok(String::from_utf8_lossy(&target).into_owned())
     }
 
-    fn page_cache(&self) -> Option<&PageCache> {
+    fn page_cache(&self) -> Option<&Arc<PageCache>> {
         self.page_cache.as_ref()
     }
 
@@ -805,6 +807,10 @@ impl Inode for Ext4Inode {
         Ok(())
     }
 
+    fn write_back(&self) -> Result<(), Errno> {
+        self.write_pages_back()
+    }
+
     /// `fsync`: the file's pages, then the superblock and the disk's cache (which holds the
     /// inode and every block it uses). A page that failed to go back earlier is reported
     /// here, once.
@@ -812,7 +818,7 @@ impl Inode for Ext4Inode {
         if self.volume.read_only {
             return Ok(());
         }
-        let pages = self.write_back();
+        let pages = self.write_pages_back();
         let earlier = self.writeback_error.lock().take();
         pages?;
         if let Some(errno) = earlier {

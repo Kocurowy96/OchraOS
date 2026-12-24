@@ -16,21 +16,27 @@
 // to another parent, EXDEV), link, symlink, mknod of a character device; chmod, chown,
 // utimensat (with nanoseconds where the inodes keep them); a directory of 3000 files with
 // half of them removed; names removed from and added to a directory with an index; a file
-// written and read after its last name went; filling the filesystem (a short write, then
-// ENOSPC) and getting the space back; fsync, fdatasync, syncfs, sync; and the errors
+// written and read after its last name went; stores through a shared mapping (also behind the
+// end of the file, and with nothing but umount2 to write them back); filling the filesystem
+// (a short write, then ENOSPC, and SIGBUS for a store into a hole) and getting the space back;
+// fsync, fdatasync, msync, syncfs, sync; and the errors
 // EEXIST, ENOTEMPTY, ENOTDIR, EISDIR, ENOENT, ENAMETOOLONG, EFBIG, EXDEV and EBUSY.
 
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <time.h>
 #include <unistd.h>
 
 // xtask/src/written.rs.
@@ -38,6 +44,7 @@
 #define EXISTING 10000
 #define DATA_SIZE (3 << 20)
 #define MANY 3000
+#define MAPPED_SIZE 100000
 
 #define DISK "/tmp/write"
 #define AGAIN "/tmp/write-again"
@@ -472,8 +479,69 @@ static void unlinked_while_open(void) {
 }
 
 // Writes until the filesystem is full; the space must come back when the file goes.
+// A file written through memory, which must hold `data_byte` in the end, on the disk too.
+static void mapped(void) {
+    subject = "mapped";
+    int fd = open(DISK "/mapped", O_CREAT | O_RDWR, 0644);
+    expect("create", fd >= 0 && ftruncate(fd, MAPPED_SIZE) == 0);
+    unsigned char *area = mmap(NULL, MAPPED_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    expect("mmap", area != MAP_FAILED);
+    // Every page is a hole until its first store. From the back to the front.
+    for (long offset = MAPPED_SIZE; offset-- > 0;) {
+        area[offset] = data_byte(offset);
+    }
+    check_file(DISK "/mapped", MAPPED_SIZE, data_byte);
+    // Behind the end of the file there is memory up to the end of the page, but no file.
+    area[MAPPED_SIZE] = 'X';
+    area[4096] = ~data_byte(4096);
+    expect("msync", msync(area, MAPPED_SIZE, MS_SYNC) == 0);
+    unsigned char byte = 1;
+    expect("make it longer", ftruncate(fd, MAPPED_SIZE + 100) == 0);
+    expect("a store behind the old end is gone",
+           pread(fd, &byte, 1, MAPPED_SIZE) == 1 && byte == 0 && area[MAPPED_SIZE] == 0);
+    area[MAPPED_SIZE + 5] = 'Y';
+    expect("shorter again", ftruncate(fd, MAPPED_SIZE) == 0);
+    area[MAPPED_SIZE + 6] = 'Z';
+    expect("write behind the end", pwrite(fd, "", 1, MAPPED_SIZE + 50) == 1);
+    expect("zeros up to there", area[MAPPED_SIZE + 5] == 0 && area[MAPPED_SIZE + 6] == 0);
+    expect("and shorter", ftruncate(fd, MAPPED_SIZE) == 0);
+    // The page is clean since msync. Nothing else says that it changed again, and only the
+    // umount writes it back.
+    struct stat before, after;
+    struct timespec moment = {0, 20000000};
+    expect("fsync", fsync(fd) == 0 && fstat(fd, &before) == 0);
+    nanosleep(&moment, NULL);
+    area[4096] = data_byte(4096);
+    expect("a store changes the time", fstat(fd, &after) == 0 &&
+                                           (!nanoseconds || after.st_mtim.tv_sec > before.st_mtim.tv_sec ||
+                                            after.st_mtim.tv_nsec > before.st_mtim.tv_nsec));
+    close(fd);
+    expect("munmap", munmap(area, MAPPED_SIZE) == 0);
+    check_file(DISK "/mapped", MAPPED_SIZE, data_byte);
+}
+
+static sigjmp_buf recover;
+
+static void on_bus_error(int signal) {
+    siglongjmp(recover, signal);
+}
+
+// Whether a store at `address` works (0), or the signal it gives.
+static int store(volatile unsigned char *address) {
+    int signal = sigsetjmp(recover, 1);
+    if (signal == 0) {
+        *address = 'S';
+    }
+    return signal;
+}
+
 static void fill(void) {
     struct stat status;
+    // A file that is one hole, mapped.
+    int hole = open(DISK "/hole", O_CREAT | O_RDWR, 0644);
+    ftruncate(hole, 8192);
+    unsigned char *area = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, hole, 0);
+    signal(SIGBUS, on_bus_error);
     static unsigned char buffer[1 << 20];
     subject = "a full filesystem";
     memset(buffer, 0x5a, sizeof buffer);
@@ -501,7 +569,13 @@ static void fill(void) {
     expect("the size is what was written", fstat(fd, &status) == 0 &&
                                                (uint64_t)status.st_size == total);
     close(fd);
+    expect("read a page of the hole", area[4096] == 0);
+    expect("no block for a store: SIGBUS", store(area) == SIGBUS && store(area + 4096) == SIGBUS);
     expect("unlink it", unlink(DISK "/fill") == 0);
+    expect("now there is one", store(area) == 0 && msync(area, 8192, MS_SYNC) == 0);
+    munmap(area, 8192);
+    close(hole);
+    expect("unlink the hole", unlink(DISK "/hole") == 0);
     fd = open(DISK "/after-fill", O_CREAT | O_WRONLY, 0644);
     expect("the space came back", fd >= 0 && write(fd, buffer, sizeof buffer) == (ssize_t)sizeof buffer);
     close(fd);
@@ -525,7 +599,7 @@ static void check_final_tree(void) {
     subject = "the tree";
     static const char *const root[] = {
         "appended", "data.bin", "dir",   "existing.txt", "indexed", "link-a", "link-b",
-        "lost+found", "modes",  "null",  "renamed",      "sparse",  "symlink", "truncated",
+        "lost+found", "mapped", "modes", "null", "renamed", "sparse", "symlink", "truncated",
         "victim",
     };
     int count = 0;
@@ -537,6 +611,7 @@ static void check_final_tree(void) {
     free_names(all, count < 0 ? 0 : count);
     expect("the names in /", same);
     check_file(DISK "/data.bin", DATA_SIZE, data_byte);
+    check_file(DISK "/mapped", MAPPED_SIZE, data_byte);
     check_file(DISK "/sparse", (6 << 20) + 4, sparse_byte);
     check_file(DISK "/truncated", 8000, truncated_byte);
     check_file(DISK "/existing.txt", EXISTING, existing_byte);
@@ -603,6 +678,7 @@ int main(int argc, char **argv) {
     names_and_links();
     attributes();
     unlinked_while_open();
+    mapped();
     fill();
     sync_all();
     check_final_tree();

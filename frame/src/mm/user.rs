@@ -18,6 +18,12 @@
 //! "this frame is mapped nowhere else": every function here that makes entries keeps that
 //! rule, whatever access it is asked for.
 //!
+//! **Shared pages** ([`UserSpace::map_shared`]) are the exception: `MAP_SHARED` memory, whose
+//! writes everyone who maps it must see. Their entries are marked ([`SHARED`]), and stay as
+//! they are across `fork`. They become writable only when the kernel says so, page by page
+//! ([`UserSpace::allow_write`]), so that it knows which pages of a file have changed, and
+//! [`UserSpace::write_protect`] takes the right away again before they are written to the disk.
+//!
 //! **Stale translations.** Each CPU keeps recently used entries in its TLB, and goes on using
 //! them after the entry in memory changed. Taking rights away therefore ends with a "TLB
 //! shootdown" ([`tlb::flush`]): when it returns, no CPU can still use the old entry. Only then
@@ -45,6 +51,10 @@ pub const USER_END: u64 = 0x0000_8000_0000_0000;
 
 /// Marks a level-1 entry that owns a frame (the CPU ignores bit 9).
 const OWNED: u64 = 1 << 9;
+
+/// Marks a level-1 entry of a page that is shared with whoever else maps it, instead of
+/// copied when written to (bit 10, which the CPU ignores too).
+const SHARED: u64 = 1 << 10;
 
 /// Permissions of a user page, as in `mmap`'s `PROT_*` flags. The CPU cannot make a page
 /// writable or executable without making it readable, so those imply `readable`.
@@ -149,6 +159,49 @@ impl UserSpace {
         self.put(virt, frame, bits, reserve)
     }
 
+    /// Maps `frame` at the page `virt` for sharing: writes go to the frame itself, whoever
+    /// else has it. Writable right away only if `access` says so.
+    pub fn map_shared(
+        &self,
+        virt: u64,
+        frame: SharedFrame,
+        access: UserAccess,
+        reserve: Reserve,
+    ) -> Result<(), MapError> {
+        self.put(virt, frame, shared_bits(access), reserve)
+    }
+
+    /// Lets the program write to the shared page `virt`, if it is mapped (and may be read).
+    pub fn allow_write(&self, virt: u64) {
+        let _guard = self.lock.lock();
+        if let Some(entry) = self.leaf(virt) {
+            let value = entry.load(Ordering::Relaxed);
+            if value & SHARED != 0 && value & PRESENT != 0 {
+                // One atomic step, as the CPU itself sets bits in the entry. Giving a right
+                // needs no flush.
+                entry.fetch_or(WRITABLE, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Takes the right to write to the shared pages among `pages` pages from `start` away.
+    /// When it returns, no CPU writes to them any more; the next write faults.
+    pub fn write_protect(&self, start: u64, pages: u64) {
+        let mut changed = false;
+        let range = start..start + pages * FRAME_SIZE;
+        let _ = self.for_each_page(range, &mut |_, entry| {
+            let value = entry.load(Ordering::Relaxed);
+            if value & SHARED != 0 && value & WRITABLE != 0 {
+                entry.fetch_and(!WRITABLE, Ordering::Relaxed);
+                changed = true;
+            }
+            Continue(())
+        });
+        if changed {
+            self.flush(start, pages);
+        }
+    }
+
     /// Writes the entry for `virt`: `frame` with the bits `bits`.
     fn put(
         &self,
@@ -184,6 +237,17 @@ impl UserSpace {
     /// Unmaps `pages` pages from `start` (holes are skipped) and returns how many were
     /// mapped. A frame that nobody else has is freed, once no CPU can use it any more.
     pub fn unmap(&self, start: u64, pages: u64) -> u64 {
+        self.unmap_if(start, pages, &mut |_, _| true)
+    }
+
+    /// The same for the pages that `chosen(address, frame)` picks. It is called with interrupts
+    /// off.
+    pub fn unmap_if(
+        &self,
+        start: u64,
+        pages: u64,
+        chosen: &mut dyn FnMut(u64, PhysAddr) -> bool,
+    ) -> u64 {
         let end = start + pages * FRAME_SIZE;
         let mut cursor = start;
         let mut unmapped = 0;
@@ -191,11 +255,19 @@ impl UserSpace {
             let mut batch = [PhysAddr(0); UNMAP_BATCH];
             let mut count = 0;
             let mut first = cursor;
+            let finished;
             {
                 let _guard = self.lock.lock();
-                let _ = self.visit_pages(cursor..end, &mut |virt, entry| {
-                    if count == UNMAP_BATCH {
+                let mut left = WALK_BATCH;
+                let walk = self.visit_pages(cursor..end, &mut |virt, entry| {
+                    if count == UNMAP_BATCH || left == 0 {
                         return Break(());
+                    }
+                    left -= 1;
+                    let frame = PhysAddr(entry.load(Ordering::Relaxed) & ADDRESS_MASK);
+                    if !chosen(virt, frame) {
+                        cursor = virt + FRAME_SIZE;
+                        return Continue(());
                     }
                     if count == 0 {
                         first = virt;
@@ -206,9 +278,13 @@ impl UserSpace {
                     cursor = virt + FRAME_SIZE;
                     Continue(())
                 });
+                finished = walk.is_continue();
             }
             if count == 0 {
-                return unmapped;
+                if finished {
+                    return unmapped;
+                }
+                continue;
             }
             self.flush(first, (cursor - first) / FRAME_SIZE);
             for address in &batch[..count] {
@@ -221,15 +297,90 @@ impl UserSpace {
         }
     }
 
+    /// Moves the mapped pages among `pages` pages from `from` to the same places from `to` on,
+    /// where nothing is mapped (the ranges do not overlap). If memory runs out for a page
+    /// table, everything is where it was before.
+    pub fn move_pages(
+        &self,
+        from: u64,
+        to: u64,
+        pages: u64,
+        reserve: Reserve,
+    ) -> Result<(), MapError> {
+        let mut result = Ok(());
+        let mut cursor = from;
+        while result.is_ok() {
+            // Find the next page, then make sure of its new page table, then move it: the
+            // tables come from the frame allocator, and this way nothing is half moved then.
+            let mut next = None;
+            let _ = self.for_each_page(cursor..from + pages * FRAME_SIZE, &mut |virt, _| {
+                next = Some(virt);
+                Break(())
+            });
+            let Some(virt) = next else {
+                break;
+            };
+            result = self.move_page(virt, to + (virt - from), reserve);
+            cursor = virt + FRAME_SIZE;
+        }
+        if result.is_err() {
+            // Back again; the old tables still exist, so this cannot fail.
+            let moved = (cursor - from) / FRAME_SIZE;
+            for page in 0..moved {
+                let (old, new) = (from + page * FRAME_SIZE, to + page * FRAME_SIZE);
+                let _ = self.move_page(new, old, reserve);
+            }
+            self.flush(to, moved);
+        }
+        // Until here a CPU may have gone on writing to a page through its old address. It is
+        // the same frame, so nothing is lost; but afterwards the old address is dead.
+        self.flush(from, pages);
+        result
+    }
+
+    /// Moves the page at `from`, if there is one. No flush.
+    fn move_page(&self, from: u64, to: u64, reserve: Reserve) -> Result<(), MapError> {
+        let _guard = self.lock.lock();
+        let Some(source) = self
+            .leaf(from)
+            .filter(|entry| entry.load(Ordering::Relaxed) & OWNED != 0)
+        else {
+            return Ok(());
+        };
+        let create = Create::Yes {
+            user: true,
+            reserve,
+        };
+        let mut created = 0;
+        // SAFETY: `root` is this space's live PML4, changed only under `lock`.
+        let target = unsafe { paging::walk(self.root, to, 1, create, &mut created) }
+            .ok_or(MapError::OutOfMemory)?;
+        // SAFETY: `walk` returned an entry inside a live table of this space.
+        let target = unsafe { AtomicU64::from_ptr(target) };
+        // The reference to the frame moves along with the entry.
+        target.store(source.swap(0, Ordering::Relaxed), Ordering::Release);
+        Ok(())
+    }
+
     /// Changes the permissions of the mapped pages among `pages` pages from `start`. Returns
     /// how many there are. A page that others have too stays read-only, as in [`map`]
-    /// (Self::map).
+    /// (Self::map), and a shared one becomes writable only by [`allow_write`]
+    /// (Self::allow_write).
     pub fn protect(&self, start: u64, pages: u64, access: UserAccess) -> u64 {
         let mut changed = 0;
         let range = start..start + pages * FRAME_SIZE;
         let _ = self.for_each_page(range, &mut |_, entry| {
-            let address = PhysAddr(entry.load(Ordering::Relaxed) & ADDRESS_MASK);
-            entry.store(address.0 | entry_bits(access, address), Ordering::Relaxed);
+            let value = entry.load(Ordering::Relaxed);
+            let address = PhysAddr(value & ADDRESS_MASK);
+            let bits = if value & SHARED != 0 {
+                shared_bits(UserAccess {
+                    writable: access.writable && value & WRITABLE != 0,
+                    ..access
+                })
+            } else {
+                entry_bits(access, address)
+            };
+            entry.store(address.0 | bits, Ordering::Relaxed);
             changed += 1;
             Continue(())
         });
@@ -347,9 +498,14 @@ impl UserSpace {
     pub fn duplicate(&self, reserve: Reserve) -> Option<Self> {
         let copy = Self::new(reserve)?;
         let result = self.for_each_page(0..USER_END, &mut |virt, entry| {
-            // Read-only from now on, for the parent too. One atomic step: the CPU itself
-            // sets bits in the entry (accessed, dirty) while programs run.
-            let value = entry.fetch_and(!WRITABLE, Ordering::Relaxed) & !WRITABLE;
+            // Read-only from now on, for the parent too (unless the page is for sharing). One
+            // atomic step: the CPU itself sets bits in the entry (accessed, dirty) while
+            // programs run.
+            let value = if entry.load(Ordering::Relaxed) & SHARED != 0 {
+                entry.load(Ordering::Relaxed)
+            } else {
+                entry.fetch_and(!WRITABLE, Ordering::Relaxed) & !WRITABLE
+            };
             // SAFETY: the entry holds a reference, and does not change under the lock.
             let frame = unsafe { SharedFrame::share(PhysAddr(value & ADDRESS_MASK)) };
             match copy.put(virt, frame, value & !ADDRESS_MASK, reserve) {
@@ -547,6 +703,22 @@ unsafe fn visit_table(
 
 fn is_user_page(virt: u64) -> bool {
     virt.is_multiple_of(FRAME_SIZE) && virt < USER_END
+}
+
+/// The entry's bits for a shared page: writable exactly if `access` says so.
+fn shared_bits(access: UserAccess) -> u64 {
+    if access.is_none() {
+        return OWNED | SHARED;
+    }
+    Access {
+        writable: access.writable,
+        executable: access.executable,
+        user: true,
+    }
+    .entry_bits()
+        | USER
+        | OWNED
+        | SHARED
 }
 
 /// The entry's bits for a page with `access` and the frame at `address`. Writable only if the

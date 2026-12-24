@@ -13,9 +13,13 @@
 //!    program and the system, `man 3 getauxval`);
 //! 3. run it from the ELF entry point with that stack pointer.
 //!
-//! The file is copied piece by piece straight into the program's pages, so a large program
-//! needs no large buffer in the kernel. Pages that hold nothing from the file (`.bss`, the
-//! stack below the arguments) are not made here but when the program touches them.
+//! Nothing is copied from the file: the segments are private mappings of it, so a page comes
+//! from the page cache when the program touches it, and all processes that run the program share
+//! what they do not change. Pages that hold nothing from the file (`.bss`, the stack below the
+//! arguments) are not made here either.
+//!
+//! While a program runs, nobody can open its file for writing (`ETXTBSY`): its code would
+//! change under it.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -27,10 +31,13 @@ use ochra_frame::mm::user::{USER_END, UserAccess, UserSpace};
 use ochra_frame::random;
 
 use crate::elf::{self, Elf, Kind};
-use crate::errno::{E2BIG, EACCES, EINVAL, ELOOP, ENOEXEC, ENOMEM, Errno};
-use crate::memory::{Memory, STACK_LIMIT, page_down, page_up};
+use crate::errno::{E2BIG, EACCES, EINVAL, EIO, ELOOP, ENOEXEC, ENOMEM, Errno};
+use crate::file::{OpenFile, flags};
+use crate::memory::{
+    AddressSpace, FaultError, MappedFile, Memory, STACK_LIMIT, Touch, page_down, page_up,
+};
 use crate::pressure;
-use crate::vfs::{self, Access, Credentials, InodeRef, Walk, may_access};
+use crate::vfs::{self, Access, Credentials, DenyWrite, InodeRef, VfsFile, Walk, may_access};
 
 /// The argument or environment strings of a program, one after another, each with its NUL:
 /// the way they are on its stack and in `/proc/<pid>/cmdline`.
@@ -76,8 +83,7 @@ impl Strings {
 
 /// A program loaded into a new address space, ready to run.
 pub struct Image {
-    pub space: Arc<UserSpace>,
-    pub memory: Memory,
+    pub space: Arc<AddressSpace>,
     pub entry: u64,
     pub stack_pointer: u64,
     pub executable: Option<vfs::Path>,
@@ -129,6 +135,8 @@ struct ProgramFile {
     path: vfs::Path,
     inode: InodeRef,
     size: u64,
+    /// From before the first byte is read, so that what was checked is what runs.
+    deny_write: DenyWrite,
 }
 
 impl ProgramFile {
@@ -142,13 +150,21 @@ impl ProgramFile {
             return Err(EACCES);
         }
         may_access(&metadata, credentials, Access::EXECUTE)?;
-        vfs::touch_accessed(&path);
         let inode = path.inode().clone();
+        let deny_write = inode.page_cache().ok_or(EACCES)?.deny_write()?;
+        vfs::touch_accessed(&path);
         Ok(Self {
             path,
+            size: inode.metadata().size,
             inode,
-            size: metadata.size,
+            deny_write,
         })
+    }
+
+    /// The file for mapping its segments.
+    fn mapped(&self) -> Result<Arc<MappedFile>, Errno> {
+        let file = VfsFile::new(self.path.clone(), flags::O_RDONLY, false)?;
+        MappedFile::new(&OpenFile::new(Arc::new(file), 0))?.ok_or(EACCES)
     }
 
     /// Reads from `offset` into `buffer`; returns how much there was.
@@ -207,13 +223,14 @@ fn load_elf(
     let mut table = alloc::vec![0; header.table_size];
     file.read_exact(header.table_offset, &mut table)?;
     let elf = elf::parse(&header, &table, file.size)?;
-    let space = UserSpace::new(Reserve::Keep).ok_or(ENOMEM)?;
     let layout = Layout::random();
-    let mut memory = Memory::new(layout.mmap_base);
-    let loaded = load(&space, &mut memory, &elf, file, layout.pie_base)?;
+    let space = AddressSpace::new(layout.mmap_base)?;
+    let loaded = load(&space, &elf, file, layout.pie_base)?;
+    let mut memory = space.memory.lock();
+    memory.set_program(file.deny_write.clone());
     memory.set_brk_start(loaded.end + layout.brk_gap);
     let stack_pointer = build_stack(
-        &space,
+        &space.tables,
         &mut memory,
         layout.stack_top,
         path,
@@ -221,9 +238,9 @@ fn load_elf(
         &environment,
         &loaded,
     )?;
+    drop(memory);
     Ok(Image {
-        space: Arc::new(space),
-        memory,
+        space,
         entry: loaded.entry,
         stack_pointer,
         executable: Some(file.path.clone()),
@@ -276,24 +293,25 @@ struct Loaded {
     end: u64,
 }
 
-/// Maps the ELF segments, with their permissions, and copies their bytes from the file.
+/// Maps the ELF segments, with their permissions.
 fn load(
-    space: &UserSpace,
-    memory: &mut Memory,
+    space: &Arc<AddressSpace>,
     elf: &Elf,
     file: &ProgramFile,
     pie_base: u64,
 ) -> Result<Loaded, Errno> {
-    /// How much is copied at once.
-    const PIECE: usize = 64 * 1024;
     let bias = match elf.kind {
         Kind::Fixed => 0,
         Kind::PositionIndependent => pie_base - page_down(elf.segments[0].address),
     };
-    let mut buffer = pressure::transfer_buffer(PIECE);
-    // The end of the previous segment's last page, and its permissions: two segments may
-    // share a page, which then gets both permissions.
-    let mut previous: Option<(u64, UserAccess)> = None;
+    let mapped = file.mapped()?;
+    // Addresses that cannot be mapped are the file's fault.
+    let map = |start, end, access, file| {
+        space
+            .map_program(start, end, access, file)
+            .map_err(|error| if error == EINVAL { ENOEXEC } else { error })
+    };
+    let mut program_end = 0;
     for segment in &elf.segments {
         let access = UserAccess {
             readable: true,
@@ -303,44 +321,54 @@ fn load(
         let address = segment.address + bias;
         let start = page_down(address);
         let end = page_up(address + segment.memory_size).ok_or(ENOEXEC)?;
-        let mut first_new_page = start;
-        if let Some((previous_end, previous_access)) = previous
-            && start < previous_end
-        {
-            let shared = UserAccess {
-                readable: true,
-                writable: access.writable || previous_access.writable,
-                executable: access.executable || previous_access.executable,
-            };
-            // W^X holds for shared pages too.
-            if shared.writable && shared.executable {
-                return Err(ENOEXEC);
+        // Whole pages of the file, so what is around the segment in the file is there too. Two
+        // segments may share a page of addresses; it is the later one's then, as on Linux.
+        // (Linkers put them next to each other in the file as well, so it holds both.)
+        let mut file_end = start;
+        if segment.file_size > 0 {
+            let data_end = address + segment.file_size;
+            file_end = page_up(data_end).ok_or(ENOEXEC)?;
+            map(
+                start,
+                file_end,
+                access,
+                Some((&mapped, segment.offset / FRAME_SIZE)),
+            )?;
+            // The rest of the last page is `.bss` if the segment has one: zeros.
+            if segment.memory_size > segment.file_size && segment.writable {
+                zero(space, data_end, file_end)?;
             }
-            memory.set_page_access(space, start, shared)?;
-            first_new_page = previous_end;
         }
-        if first_new_page < end {
-            // Addresses that cannot be mapped are the file's fault.
-            memory
-                .map_area(first_new_page, end, access)
-                .map_err(|error| if error == EINVAL { ENOEXEC } else { error })?;
+        if file_end < end {
+            map(file_end, end, access, None)?;
         }
-        let mut done = 0;
-        while done < segment.file_size {
-            let piece = (segment.file_size - done).min(buffer.len() as u64) as usize;
-            file.read_exact(segment.offset + done, &mut buffer[..piece])?;
-            memory.fill(space, address + done, &buffer[..piece])?;
-            done += piece as u64;
-        }
-        previous = Some((end, access));
+        program_end = end;
     }
-    let end = previous.map_or(0, |(end, _)| end);
     Ok(Loaded {
         entry: elf.entry + bias,
         header_address: elf.header_address.map_or(0, |address| address + bias),
         header_count: elf.header_count,
-        end,
+        end: program_end,
     })
+}
+
+/// Zeroes `start..end`, which is in one page that the program may write to.
+fn zero(space: &AddressSpace, start: u64, end: u64) -> Result<(), Errno> {
+    const ZEROS: [u8; FRAME_SIZE as usize] = [0; FRAME_SIZE as usize];
+    if start == end {
+        return Ok(());
+    }
+    // As if the program wrote to it: the page becomes its own copy.
+    space
+        .fault(start, Touch::Write, Reserve::Keep)
+        .map_err(|error| match error {
+            FaultError::NoMemory => ENOMEM,
+            _ => EIO,
+        })?;
+    space
+        .tables
+        .write_bytes(start, &ZEROS[..(end - start) as usize])
+        .map_err(|_| ENOMEM)
 }
 
 /// Auxiliary vector types (`include/uapi/linux/auxvec.h`).

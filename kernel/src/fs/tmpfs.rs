@@ -19,8 +19,8 @@ use ochra_frame::sync::IrqMutex;
 
 use crate::errno::{EEXIST, EINVAL, ENOENT, ENOTDIR, ENOTEMPTY, EXDEV, Errno};
 use crate::vfs::{
-    DirectoryEntry, Inode, InodeRef, Metadata, NewNode, PageCache, Timestamp, anonymous_device,
-    mode,
+    Backing, DirectoryEntry, Inode, InodeRef, Metadata, NewNode, PageCache, Timestamp,
+    anonymous_device, mode,
 };
 
 /// Linux's tmpfs reports a directory's size as 20 bytes per entry, `.` and `..` included
@@ -48,6 +48,31 @@ pub fn new(permissions: u32) -> InodeRef {
     )
 }
 
+/// A file of `size` zero bytes without a name, and its pages: the memory of
+/// `mmap(MAP_SHARED | MAP_ANONYMOUS)`, which Linux makes the same way (`shmem_zero_setup`).
+pub fn unlinked_file(size: u64) -> (InodeRef, Arc<PageCache>) {
+    /// They are all in one filesystem that is mounted nowhere.
+    static FILESYSTEM: IrqMutex<Option<Arc<Filesystem>>> = IrqMutex::new(None);
+    let filesystem = FILESYSTEM
+        .lock()
+        .get_or_insert_with(|| {
+            Arc::new(Filesystem {
+                device: anonymous_device(),
+                next_inode: AtomicU64::new(1),
+            })
+        })
+        .clone();
+    let inode =
+        TmpInode::create_inode(&filesystem, NewNode::Regular, mode::REGULAR | 0o777, (0, 0));
+    // Neither can fail: a tmpfs takes any size, and a regular file has pages.
+    let _ = inode.set_metadata(&mut |metadata| {
+        metadata.size = size;
+        metadata.links = 0;
+    });
+    let cache = inode.page_cache().expect("a regular file").clone();
+    (inode, cache)
+}
+
 struct TmpInode {
     filesystem: Arc<Filesystem>,
     metadata: IrqMutex<Metadata>,
@@ -55,7 +80,7 @@ struct TmpInode {
 }
 
 enum Contents {
-    Regular(PageCache),
+    Regular(Arc<PageCache>),
     Directory(IrqMutex<Directory>),
     Symlink(String),
     /// A device node: everything is in the metadata (`rdev`).
@@ -96,7 +121,7 @@ impl TmpInode {
     ) -> InodeRef {
         let now = Timestamp::now();
         let (contents, links, size, rdev) = match node {
-            NewNode::Regular => (Contents::Regular(PageCache::new()), 1, 0, 0),
+            NewNode::Regular => (Contents::Regular(PageCache::new(Backing::Memory)), 1, 0, 0),
             NewNode::Directory => (
                 Contents::Directory(IrqMutex::new(Directory::default())),
                 2,
@@ -348,7 +373,7 @@ impl Inode for TmpInode {
         }
     }
 
-    fn page_cache(&self) -> Option<&PageCache> {
+    fn page_cache(&self) -> Option<&Arc<PageCache>> {
         match &self.contents {
             Contents::Regular(cache) => Some(cache),
             _ => None,

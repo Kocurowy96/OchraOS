@@ -6,9 +6,10 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::{Metadata, Path, Timestamp};
-use crate::errno::{EBADF, EFBIG, EINVAL, EISDIR, Errno};
-use crate::file::{File, flags};
+use super::{InodeRef, Metadata, Path, Timestamp, WriteAccess, too_much_dirty};
+use crate::errno::{EBADF, EFBIG, EINVAL, EISDIR, ENODEV, ENOMEM, Errno};
+use crate::file::{File, Mapping, flags};
+use crate::pressure;
 use crate::sched::Mutex;
 
 /// The largest file size (Linux's `MAX_LFS_FILESIZE` on 64-bit).
@@ -25,19 +26,27 @@ pub struct VfsFile {
     path: Path,
     access_mode: u32,
     append: bool,
+    /// Keeps the file from being run as a program while it is open for writing.
+    _write_access: Option<WriteAccess>,
     /// For a regular file, the byte offset; for a directory, the cookie where a listing
     /// continues (0 at the start, 1 after `.`, 2 after `..`).
     position: Mutex<u64>,
 }
 
 impl VfsFile {
-    pub fn new(path: Path, access_mode: u32, append: bool) -> Self {
-        Self {
+    /// `ETXTBSY` if it is opened for writing and runs as a program.
+    pub fn new(path: Path, access_mode: u32, append: bool) -> Result<Self, Errno> {
+        let write_access = match path.inode().page_cache() {
+            Some(cache) if access_mode != flags::O_RDONLY => Some(cache.write_access()?),
+            _ => None,
+        };
+        Ok(Self {
             path,
             access_mode,
             append,
+            _write_access: write_access,
             position: Mutex::new(0),
-        }
+        })
     }
 
     fn readable(&self) -> bool {
@@ -71,6 +80,30 @@ impl VfsFile {
             return Err(EBADF);
         }
         let inode = self.path.inode();
+        let mut attempts = 0;
+        let written = loop {
+            match self.write_locked(inode, data, offset) {
+                // Dirty pages may be what fills the memory. Not for ever: others may take what
+                // is freed here.
+                Err(ENOMEM) if attempts < 10 && pressure::reclaim_dirty() > 0 => attempts += 1,
+                result => break result?,
+            }
+        };
+        // Without the lock, which writing back takes.
+        if too_much_dirty() {
+            // An error is kept for `fsync`.
+            let _ = inode.write_back();
+        }
+        Ok(written)
+    }
+
+    /// The part of `write_to` that holds the file's write lock.
+    fn write_locked(
+        &self,
+        inode: &InodeRef,
+        data: &[u8],
+        offset: u64,
+    ) -> Result<(usize, u64), Errno> {
         let cache = inode.page_cache().ok_or(EINVAL)?;
         let _writes = cache.lock_writes();
         let offset = if self.append {
@@ -84,6 +117,10 @@ impl VfsFile {
         }
         let mut data = &data[..data.len().min(room as usize)];
         let size_before = inode.metadata().size;
+        if offset > size_before && !data.is_empty() {
+            // A program that maps the last page may have written past the end.
+            cache.zero_after(size_before);
+        }
         if !data.is_empty() {
             let reserved = inode.reserve(offset, data.len() as u64)?;
             data = &data[..data.len().min(reserved as usize)];
@@ -281,6 +318,12 @@ impl File for VfsFile {
         truncate(&self.path, size)
     }
 
+    fn mapping(&self) -> Result<Mapping, Errno> {
+        let inode = self.path.inode();
+        inode.page_cache().ok_or(ENODEV)?;
+        Ok(Mapping::File(inode.clone()))
+    }
+
     fn sync(&self) -> Result<(), Errno> {
         self.path.inode().sync()
     }
@@ -299,7 +342,10 @@ pub fn truncate(path: &Path, size: u64) -> Result<(), Errno> {
     if size > MAX_FILE_SIZE {
         return Err(EFBIG);
     }
+    // `ETXTBSY` while it runs as a program.
+    let _access = cache.write_access()?;
     let _writes = cache.lock_writes();
+    let old_size = path.metadata().size;
     let now = Timestamp::now();
     // The size first: a read that comes between the two then stops at the new end, and so
     // cannot bring a page past it back from the disk after the cache dropped it.
@@ -308,7 +354,7 @@ pub fn truncate(path: &Path, size: u64) -> Result<(), Errno> {
         metadata.modified = now;
         metadata.changed = now;
     })?;
-    cache.truncate(size);
+    cache.truncate(old_size, size);
     Ok(())
 }
 
@@ -385,6 +431,10 @@ impl File for DeviceNode {
             return Err(EBADF);
         }
         self.device.write_at(data, offset)
+    }
+
+    fn mapping(&self) -> Result<Mapping, Errno> {
+        self.device.mapping()
     }
 
     fn sync(&self) -> Result<(), Errno> {

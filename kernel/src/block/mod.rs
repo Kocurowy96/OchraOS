@@ -352,6 +352,34 @@ pub fn sync_all() -> Result<(), Errno> {
         .fold(Ok(()), Result::and)
 }
 
+/// Drops up to `most` clean pages from the disks' caches; returns how many went. Does not wait
+/// for a lock that is held for long.
+pub fn evict(most: u64) -> u64 {
+    let mut dropped = 0;
+    let mut next = 0;
+    while dropped < most {
+        // One at a time: a list of them would need memory, and dropping pages takes a while.
+        let found = NODES.lock().get(next).map(|node| node.cache.clone());
+        let Some(cache) = found else {
+            break;
+        };
+        // (A partition's cache is its disk's: a second look finds nothing.)
+        dropped += cache.evict(most - dropped);
+        next += 1;
+    }
+    dropped
+}
+
+/// The frames of the disks' caches: how many there are, and how many [`evict`] could free.
+pub fn cached() -> (u64, u64) {
+    let disks = NODES
+        .lock()
+        .iter()
+        .filter(|node| node.partition.is_none())
+        .count();
+    (cache::loaded(), cache::evictable(disks as u64))
+}
+
 /// Linux's partition names: a `p` goes between a disk name that ends in a digit and the
 /// number (`nvme0n1p1`), none otherwise (`sda1`).
 fn partition_name(disk: &str, number: u32) -> String {

@@ -611,6 +611,29 @@ fn check_cache() {
         on_disk() == old,
         "self-test cache: the write reached the disk at once"
     );
+
+    // When memory is short, clean pages that were not used lately go, up to the number asked
+    // for. The dirty ones stay, although 200 others were used since.
+    let mut read_pages = || {
+        for at in (0..200 * 4096).step_by(piece.len()) {
+            cache
+                .read(pattern_node.start + at, &mut piece)
+                .expect("self-test cache: read failed");
+            check_pattern_bytes(&piece, PATTERN_START * 512 + at, "nvme0n1p1");
+        }
+    };
+    read_pages();
+    let (loaded, _) = block::cached();
+    assert_eq!(cache.evict(10), 10, "self-test cache: evicted");
+    let evicted = 10 + cache.evict(u64::MAX);
+    assert!(evicted > 1000, "self-test cache: only {evicted} evicted");
+    assert_eq!(block::cached().0, loaded - evicted);
+    cache
+        .read(scratch_node.start + offset, &mut back)
+        .expect("self-test cache: read failed");
+    assert!(back == new, "self-test cache: a dirty page was evicted");
+    assert!(on_disk() == old, "self-test cache: evict wrote to the disk");
+    read_pages();
     assert_eq!(cache.write_back(), Ok(()));
     assert!(
         on_disk() == new,

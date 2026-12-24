@@ -165,9 +165,9 @@ Checklist (the decisions behind it are in `docs/decisions.md`, 2026-12-23):
       it is touched, `SIGKILL` for the program whose page cannot be had, never a panic; tests
       of races between CPUs and of every way to use up memory; kernel stacks measured, in the
       release build too
-- [ ] P1b: `mmap` of files (private and shared), `msync`, `mremap`, the rest of `madvise`
-      except `MADV_FREE`; clean pages of the page cache that nobody maps given back when
-      memory is short, before anyone is killed
+- [x] P1b: `mmap` of files (private and shared), `msync`, `mremap`, the rest of `madvise`
+      except `MADV_FREE`; clean pages of the page cache given back when memory is short,
+      before anyone is killed, and written back first if they are dirty
 - [ ] P2: a disk with Arch Linux (packages of a fixed day from the Arch Linux Archive, their
       PGP signatures verified when the list is made, their SHA-256 at every build); `ld.so`,
       bash and coreutils, compared with the same programs on the host in a bwrap container;

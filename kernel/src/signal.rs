@@ -160,6 +160,7 @@ pub mod code {
     pub const CLD_CONTINUED: i32 = 6;
     pub const SEGV_MAPERR: i32 = 1;
     pub const SEGV_ACCERR: i32 = 2;
+    pub const BUS_ADRERR: i32 = 2;
 }
 
 impl Info {
@@ -422,12 +423,15 @@ pub fn for_fault(fault: &UserFault, reason: FaultError) -> (u8, Info) {
     const PRESENT: u64 = 1;
     let signal = match fault.vector {
         0 | 16 | 19 => SIGFPE, // divide error, x87 and SIMD floating point
-        1 | 3 => SIGTRAP,      // debug, breakpoint
-        6 => SIGILL,           // invalid opcode
-        17 => SIGBUS,          // alignment check
-        _ => SIGSEGV,          // page fault, general protection and the rest
+        // A page of a mapped file that is past its end, or could not be read.
+        _ if reason == FaultError::Bus => SIGBUS,
+        1 | 3 => SIGTRAP, // debug, breakpoint
+        6 => SIGILL,      // invalid opcode
+        17 => SIGBUS,     // alignment check
+        _ => SIGSEGV,     // page fault, general protection and the rest
     };
     let (code, address) = match (fault.address, reason) {
+        (Some(address), FaultError::Bus) => (code::BUS_ADRERR, address),
         (Some(address), FaultError::NoAccess) => (code::SEGV_ACCERR, address),
         (Some(address), _) => (code::SEGV_MAPERR, address),
         // A general protection fault has no address; Linux reports it from the kernel.

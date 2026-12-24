@@ -59,7 +59,8 @@ pub const EXT4: Spec = Spec {
     block_size: 4096,
     inode_size: 256,
     features: crate::ext4::FEATURES,
-    megabytes: 16,
+    // Room for a file larger than what the kernel keeps cached (`/checks/lowmemory`).
+    megabytes: 32,
     inodes: 4096,
     uuid: "4f434852-4100-4000-8000-0000000000e6",
     label: "ochra-write4",
@@ -239,6 +240,7 @@ fn check_written(spec: &Spec, image: &Path) -> std::result::Result<(), String> {
             "indexed",
             "existing.txt",
             "data.bin",
+            "mapped",
             "sparse",
             "truncated",
             "renamed",
@@ -290,6 +292,7 @@ fn check_written(spec: &Spec, image: &Path) -> std::result::Result<(), String> {
         }
     })?;
     compare_contents(image, "/data.bin", 3 << 20, data_byte)?;
+    compare_contents(image, "/mapped", 100_000, data_byte)?;
     compare_contents(image, "/sparse", (6 << 20) + 4, |offset| {
         let end = offset.wrapping_sub(5 << 20);
         let tail = offset.wrapping_sub(6 << 20);

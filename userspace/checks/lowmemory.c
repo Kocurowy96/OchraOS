@@ -7,9 +7,14 @@
 // types commands meanwhile: at three points this program waits until the shell has sent it
 // SIGUSR1 (see `shell_must_answer`). Only for OchraOS: nobody wants this on the host.
 //
+// Files on disks are the other way round: their cached pages go when memory is short, and come
+// back when they are needed (`cached_files`). With `ochra.checks=write` on the kernel command
+// line this is checked with a file that has changed, too, on the disk made for writing.
+//
 // Prints a line for each check that fails, and "lowmemory: all N checks passed" at the end.
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -17,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -55,6 +61,30 @@ static long meminfo(const char *name) {
     text[length] = 0;
     char *line = strstr(text, name);
     return line ? atol(line + strlen(name)) * 1024 : -1;
+}
+
+// Makes every page this program can write to its own. After `fork` they are shared with the
+// child until someone writes, and the write needs memory for the copy. Whoever asks for memory
+// when there is none is killed, so a program that is to go on then has to do this before.
+static void own_pages(void) {
+    char text[4096];
+    int fd = open("/proc/self/maps", O_RDONLY);
+    long length = read(fd, text, sizeof text - 1);
+    close(fd);
+    text[length > 0 ? length : 0] = 0;
+    int areas = 0;
+    for (char *line = text; line && *line; line = strchr(line, '\n'), line += line != NULL) {
+        unsigned long start, end;
+        char access[5];
+        if (sscanf(line, "%lx-%lx %4s", &start, &end, access) == 3 && strcmp(access, "rw-p") == 0) {
+            for (volatile char *page = (char *)start; page < (char *)end; page += PAGE) {
+                *page = *page;
+            }
+            areas++;
+        }
+    }
+    // At least the data and the stack.
+    expect("the program has its own pages", areas >= 2);
 }
 
 static volatile sig_atomic_t answered;
@@ -384,6 +414,263 @@ static void too_large(void) {
     _exit(ok && map(1L << 40, MAP_NORESERVE) != MAP_FAILED ? 0 : 1);
 }
 
+// Files on disks.
+
+#define DISK "/tmp/lowmemory-disk"
+
+// The pages of files that can go: those on a disk, not those that are in memory only.
+static long cached_from_disks(void) {
+    return meminfo("Cached:") - meminfo("Shmem:");
+}
+
+// The whole file at `path`, mapped; its size in `size`.
+static unsigned char *map_file(const char *path, int flags, long *size) {
+    struct stat status;
+    int fd = open(path, flags);
+    if (fd < 0 || fstat(fd, &status) < 0) {
+        return MAP_FAILED;
+    }
+    *size = status.st_size;
+    int writes = flags == O_RDWR;
+    unsigned char *area = mmap(NULL, *size, PROT_READ | (writes ? PROT_WRITE : 0),
+                               writes ? MAP_SHARED : MAP_PRIVATE, fd, 0);
+    close(fd);
+    return area;
+}
+
+// A program from the disk runs and gives the right answer (`sha256sum` of itself).
+static int runs_from_disk(void) {
+    char lines[2][65] = {{0}};
+    const char *programs[] = {DISK "/bin/busybox", "/bin/busybox"};
+    for (int i = 0; i < 2; i++) {
+        int fds[2];
+        if (pipe(fds) < 0) {
+            return 0;
+        }
+        pid_t child = fork();
+        if (child == 0) {
+            dup2(fds[1], 1);
+            execl(programs[i], "sha256sum", DISK "/bin/busybox", NULL);
+            _exit(127);
+        }
+        close(fds[1]);
+        for (long got = 0, count = 1; got < 64 && count > 0; got += count) {
+            count = read(fds[0], lines[i] + got, 64 - got);
+        }
+        close(fds[0]);
+        int status = -1;
+        if (waitpid(child, &status, 0) != child || !succeeded(status)) {
+            return 0;
+        }
+    }
+    return strlen(lines[0]) == 64 && strcmp(lines[0], lines[1]) == 0;
+}
+
+// Starts a child that leaves about 3 MiB and stays like that.
+static pid_t hold_memory(void) {
+    int ready[2];
+    pipe(ready);
+    pid_t holder = fork();
+    if (holder == 0) {
+        leave_little();
+        write(ready[1], "", 1);
+        pause();
+        _exit(0);
+    }
+    close(ready[1]);
+    char byte;
+    expect("little is left", read(ready[0], &byte, 1) == 1);
+    close(ready[0]);
+    return holder;
+}
+
+// The files on the disk that are read, and the same ones in the initramfs. They stay open: the
+// kernel forgets the pages of a file that nobody has open, and `open` may fail for want of
+// memory.
+static struct {
+    char name[64];
+    int on_disk, in_memory;
+} files[100];
+static int file_count;
+
+static void open_files(const char *directory) {
+    char path[256];
+    snprintf(path, sizeof path, DISK "%s", directory);
+    DIR *entries = opendir(path);
+    struct dirent *entry;
+    while (entries && (entry = readdir(entries)) && file_count < 100) {
+        snprintf(path, sizeof path, DISK "%s/%.40s", directory, entry->d_name);
+        struct stat status;
+        if (lstat(path, &status) == 0 && S_ISREG(status.st_mode)) {
+            strcpy(files[file_count].name, path + strlen(DISK));
+            files[file_count].in_memory = open(files[file_count].name, O_RDONLY);
+            files[file_count++].on_disk = open(path, O_RDONLY);
+        }
+    }
+    if (entries) {
+        closedir(entries);
+    }
+}
+
+// Reads all of them, and compares them with the same files in the initramfs. Returns how many
+// bytes there were, or -1 if something differs.
+static long compare_files(void) {
+    static char from_disk[65536], expected[65536];
+    long total = 0;
+    for (int i = 0; i < file_count; i++) {
+        ssize_t count;
+        for (long offset = 0;
+             (count = pread(files[i].on_disk, from_disk, sizeof from_disk, offset)) > 0;
+             offset += count) {
+            if (pread(files[i].in_memory, expected, count, offset) != count ||
+                memcmp(from_disk, expected, count) != 0) {
+                count = -1;
+                break;
+            }
+            total += count;
+        }
+        if (count < 0) {
+            printf("lowmemory: %s differs, errno %d\n", files[i].name, errno);
+            return -1;
+        }
+    }
+    return total;
+}
+
+static void cached_files(void) {
+    mkdir(DISK, 0700);
+    expect("mount a disk", mount("/dev/sdb3", DISK, "ext4", MS_RDONLY, NULL) == 0);
+    long size = 0, expected_size = 0;
+    unsigned char *file = map_file(DISK "/bin/busybox", O_RDONLY, &size);
+    unsigned char *expected = map_file("/bin/busybox", O_RDONLY, &expected_size);
+    expect("map a file on it", file != MAP_FAILED && expected != MAP_FAILED &&
+                                   size == expected_size);
+    expect("it holds what it should", memcmp(file, expected, size) == 0);
+    open_files("/bin");
+    open_files("/tests");
+    open_files("/checks");
+    long total = compare_files();
+    long cached = cached_from_disks();
+    expect("files on it are the same", total > 2 * MIB);
+    expect("their pages are cached", cached >= total);
+    expect("another program is killed", killed(run(touch_everything)));
+    long left = cached_from_disks();
+    printf("lowmemory: %ld KiB of files cached, %ld KiB when memory was short\n", cached / 1024,
+           left / 1024);
+    expect("cached pages went first", left < cached / 4);
+    expect("they come back with the same data", compare_files() == total);
+
+    // With so little left that the files do not fit in memory all at once, programs run from
+    // the disk.
+    pid_t holder = hold_memory();
+    int same = 1, runs = 0;
+    for (int round = 0; round < 5; round++) {
+        same = same && compare_files() == total && memcmp(file, expected, size) == 0;
+        runs += runs_from_disk();
+    }
+    kill(holder, SIGKILL);
+    waitpid(holder, NULL, 0);
+    expect("the files stay the same when memory is short", same);
+    expect("and programs from the disk run", runs == 5);
+
+    // Somebody wants more all the time. (Programs may be the ones that are killed then.)
+    pid_t eater = fork();
+    if (eater == 0) {
+        setpgid(0, 0);
+        for (;;) {
+            if (fork() == 0) {
+                touch_everything();
+            }
+            wait(NULL);
+        }
+    }
+    setpgid(eater, eater);
+    same = 1;
+    for (int round = 0; round < 10; round++) {
+        same = same && compare_files() == total;
+    }
+    kill(-eater, SIGKILL);
+    waitpid(eater, NULL, 0);
+    expect("the files stay the same when it runs out all the time", same);
+    munmap(file, size);
+    munmap(expected, expected_size);
+    while (file_count > 0) {
+        close(files[--file_count].on_disk);
+        close(files[file_count].in_memory);
+    }
+    expect("umount", umount(DISK) == 0);
+}
+
+static unsigned char changed_byte(long offset) {
+    return offset * 7 + (offset >> 12);
+}
+
+// A file that changed cannot just go: it has to get to the disk first.
+static void changed_files(void) {
+    char text[512] = "";
+    int fd = open("/proc/cmdline", O_RDONLY);
+    read(fd, text, sizeof text - 1);
+    close(fd);
+    if (strstr(text, "ochra.checks=write") == NULL) {
+        return;
+    }
+    // More than the kernel keeps of mapped files at any rate (1/32 of the memory).
+    const long size = 10 * MIB;
+    expect("mount the disk for writing", mount("/dev/nvme2n1", DISK, "ext4", 0, NULL) == 0);
+    fd = open(DISK "/pressure", O_CREAT | O_RDWR, 0600);
+    ftruncate(fd, size);
+    close(fd);
+    long found = 0;
+    unsigned char *file = map_file(DISK "/pressure", O_RDWR, &found);
+    expect("map a new file", file != MAP_FAILED && found == size);
+    int dirty = 0;
+    for (int round = 0; round < 3; round++) {
+        for (long offset = 0; offset < size; offset++) {
+            file[offset] = changed_byte(offset + round);
+        }
+        dirty += meminfo("Dirty:") >= size;
+        expect("another program is killed", killed(run(touch_everything)));
+        expect("the file was written back", meminfo("Dirty:") < size / 2);
+        expect("and some of it went", cached_from_disks() < size - MIB);
+        int same = 1;
+        for (long offset = 0; offset < size; offset++) {
+            same = same && file[offset] == changed_byte(offset + round);
+        }
+        expect("it holds what was stored", same);
+    }
+    // Not in every round: the kernel writes everything back every 5 seconds.
+    expect("it was dirty before", dirty > 0);
+    munmap(file, size);
+
+    // The same through write(2), with less memory than the file is long.
+    pid_t holder = hold_memory();
+    fd = open(DISK "/pressure", O_RDWR | O_TRUNC);
+    static unsigned char piece[65536];
+    int same = 1;
+    for (long offset = 0; offset < size && same; offset += sizeof piece) {
+        for (size_t at = 0; at < sizeof piece; at++) {
+            piece[at] = changed_byte(offset + at);
+        }
+        for (long done = 0, count = 1; done < (long)sizeof piece && same; done += count) {
+            count = write(fd, piece + done, sizeof piece - done);
+            same = count > 0;
+        }
+    }
+    expect("write more than fits in memory", same);
+    for (long offset = 0; offset < size && same; offset += sizeof piece) {
+        same = pread(fd, piece, sizeof piece, offset) == sizeof piece;
+        for (size_t at = 0; at < sizeof piece; at++) {
+            same = same && piece[at] == changed_byte(offset + at);
+        }
+    }
+    expect("and read it back", same);
+    close(fd);
+    kill(holder, SIGKILL);
+    waitpid(holder, NULL, 0);
+    expect("remove it", unlink(DISK "/pressure") == 0);
+    expect("umount", umount(DISK) == 0);
+}
+
 static void clean_up(void) {
     execl("/bin/rm", "rm", "-r", "/tmp/lowmemory", NULL);
     _exit(1);
@@ -474,14 +761,22 @@ int main(void) {
     expect("too many files: ENOMEM", succeeded(run(create_many)));
     expect("a program starts again", succeeded(run(clean_up)));
 
+    cached_files();
+    changed_files();
+    rmdir(DISK);
+
     pid_t bomb = start_fork_bomb();
     pause_ms(1000);
     shell_must_answer("a fork bomb is running");
     stop_fork_bomb(bomb);
 
     // Nearly nothing left, and somebody asks for more all the time.
+    int ready[2];
+    pipe(ready);
     pid_t holder = fork();
     if (holder == 0) {
+        char byte;
+        read(ready[0], &byte, 1);
         leave_little();
         for (;;) {
             if (fork() == 0) {
@@ -490,6 +785,8 @@ int main(void) {
             wait(NULL);
         }
     }
+    own_pages();
+    write(ready[1], "", 1);
     pause_ms(1000);
     shell_must_answer("memory is short");
     kill(holder, SIGKILL);

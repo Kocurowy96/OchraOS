@@ -21,10 +21,10 @@ use ochra_frame::mm::frames::{self, Frame};
 use ochra_frame::sync::IrqMutex;
 
 use crate::errno::{
-    EAGAIN, EBADF, EINVAL, EMFILE, ENOMEM, ENOSPC, ENOTDIR, ENOTTY, EPIPE, ESPIPE, Errno,
+    EAGAIN, EBADF, EINVAL, EMFILE, ENODEV, ENOMEM, ENOSPC, ENOTDIR, ENOTTY, EPIPE, ESPIPE, Errno,
 };
 use crate::sched::WaitQueue;
-use crate::vfs::{Credentials, Metadata, NewNode, Path, Timestamp, mode};
+use crate::vfs::{Credentials, InodeRef, Metadata, NewNode, Path, Timestamp, mode};
 
 /// Open flags (`include/uapi/asm-generic/fcntl.h`), in octal as there.
 pub mod flags {
@@ -110,12 +110,25 @@ pub trait File: Send + Sync {
         Err(EINVAL)
     }
 
+    /// What `mmap` of the file maps; `ENODEV` for files that cannot be mapped.
+    fn mapping(&self) -> Result<Mapping, Errno> {
+        Err(ENODEV)
+    }
+
     /// Writes what was written to the file to its disk (`fsync`, `fdatasync`). As on
     /// Linux, files that have no such operation (pipes, terminals, `/dev/null`) give
     /// `EINVAL`; files that live only in memory and do have it simply return.
     fn sync(&self) -> Result<(), Errno> {
         Err(EINVAL)
     }
+}
+
+/// What a mapping of a file shows.
+pub enum Mapping {
+    /// The pages of this file.
+    File(InodeRef),
+    /// New memory: `/dev/zero`, the old way to ask for anonymous memory.
+    Zeros,
 }
 
 /// `poll` events (`include/uapi/asm-generic/poll.h`).
@@ -350,6 +363,14 @@ impl File for Null {
         Ok(0)
     }
 
+    fn read_at(&self, buffer: &mut [u8], _offset: u64) -> Result<usize, Errno> {
+        self.read(buffer, false)
+    }
+
+    fn write_at(&self, data: &[u8], _offset: u64) -> Result<usize, Errno> {
+        self.write(data, false)
+    }
+
     fn access_mode(&self) -> u32 {
         flags::O_RDWR
     }
@@ -371,6 +392,13 @@ impl File for Zero {
         Ok(buffer.len())
     }
 
+    fn mapping(&self) -> Result<Mapping, Errno> {
+        if self.full {
+            return Err(ENODEV);
+        }
+        Ok(Mapping::Zeros)
+    }
+
     fn write(&self, data: &[u8], _nonblocking: bool) -> Result<usize, Errno> {
         if self.full && !data.is_empty() {
             return Err(ENOSPC);
@@ -380,6 +408,14 @@ impl File for Zero {
 
     fn seek(&self, _offset: i64, _whence: u32) -> Result<u64, Errno> {
         Ok(0)
+    }
+
+    fn read_at(&self, buffer: &mut [u8], _offset: u64) -> Result<usize, Errno> {
+        self.read(buffer, false)
+    }
+
+    fn write_at(&self, data: &[u8], _offset: u64) -> Result<usize, Errno> {
+        self.write(data, false)
     }
 
     fn access_mode(&self) -> u32 {
@@ -408,6 +444,14 @@ impl File for Random {
 
     fn seek(&self, _offset: i64, _whence: u32) -> Result<u64, Errno> {
         Ok(0)
+    }
+
+    fn read_at(&self, buffer: &mut [u8], _offset: u64) -> Result<usize, Errno> {
+        self.read(buffer, false)
+    }
+
+    fn write_at(&self, data: &[u8], _offset: u64) -> Result<usize, Errno> {
+        self.write(data, false)
     }
 
     fn access_mode(&self) -> u32 {

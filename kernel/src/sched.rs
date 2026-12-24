@@ -520,6 +520,15 @@ impl<T> Mutex<T> {
             waiters: &self.waiters,
         }
     }
+
+    /// The lock if it is free, without waiting: for work that can as well be done elsewhere
+    /// (reclaiming memory), by a task that may hold any other lock.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+        Some(MutexGuard {
+            guard: Some(self.inner.try_lock()?),
+            waiters: &self.waiters,
+        })
+    }
 }
 
 /// Access to the data of a locked [`Mutex`]; unlocking (and waking the waiters) happens on

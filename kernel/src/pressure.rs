@@ -19,6 +19,8 @@
 //!   the reserve if it is small, or the shell could not even read a key. The number of
 //!   processes is limited so that the reserve has [`RESERVE_PER_PROCESS`] for each
 //!   ([`process_limit`]).
+//! - **Cached pages of files** take what is left, and give it back first ([`reclaim`]): a clean
+//!   page of a file on a disk can be read again.
 //! - **Init** may use the reserve down to half. Beyond that its syscalls fail like everyone's,
 //!   and a page it touches makes it wait until memory is freed: killing it would be a kernel
 //!   panic.
@@ -27,16 +29,16 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use log::warn;
-use ochra_frame::mm::frames::{self, Reserve};
-use ochra_frame::mm::user::UserSpace;
+use ochra_frame::arch::interrupts;
+use ochra_frame::mm::frames::{self, Frame, Reserve};
 use ochra_frame::mm::{FRAME_SIZE, heap};
 use ochra_frame::sync::IrqMutex;
 
 use crate::errno::{ENOMEM, Errno};
-use crate::memory::{FaultError, Touch};
+use crate::memory::{AddressSpace, FaultError, Touch};
 use crate::process::{self, Process};
 use crate::signal::{self, SIGKILL};
-use crate::time;
+use crate::{block, fs, time, vfs};
 
 /// Allocations up to this size need no check: they may come from the reserve.
 const SMALL: usize = 4096;
@@ -75,12 +77,20 @@ pub fn room_for(bytes: usize) -> Result<(), Errno> {
 
 fn room(frames: u64) -> Result<(), Errno> {
     let reserve = reserve_for(process::current().as_deref());
-    let enough = || frames::available(reserve) > frames + headroom();
-    if enough() || (reclaim() > 0 && enough()) {
-        Ok(())
-    } else {
-        Err(ENOMEM)
+    // One call frees only a few frames, and others may take them.
+    while frames::available(reserve) <= frames + headroom() {
+        if reclaim() == 0 {
+            return Err(ENOMEM);
+        }
     }
+    Ok(())
+}
+
+/// A frame for a page of a file that `read` or `write` needs, or `None`: like a syscall, they
+/// leave some memory free for the pages programs touch.
+pub fn frame_for_copy() -> Option<Frame> {
+    room(1).ok()?;
+    frames::allocate_from(reserve_for(process::current().as_deref()))
 }
 
 /// Whether only the reserve is left: caches should not grow now.
@@ -119,10 +129,38 @@ pub fn transfer_buffer(length: usize) -> Vec<u8> {
     alloc::vec![0; length]
 }
 
-/// Gets memory back that nobody needs now; returns how many frames. (Clean pages of cached
-/// files come next, in step P1b of stage 4.)
+/// Gets some memory back that nobody needs now; returns how many frames. First clean pages of
+/// files that no program maps, then those of the disks' own caches, then what the heap has left
+/// over, then pages that programs map but can read again. Waits for no disk and no lock the
+/// caller may hold.
 fn reclaim() -> u64 {
-    heap::trim()
+    /// So much at once that the next few allocations need not come here.
+    const FRAMES: u64 = 64;
+    if !interrupts::are_enabled() {
+        // The caller holds a spin lock: it cannot sleep, and other CPUs may be waiting for it
+        // with their interrupts off, so they would not answer a TLB shootdown.
+        return heap::trim();
+    }
+    let steps: [fn() -> u64; 4] = [
+        || vfs::evict(FRAMES),
+        || block::evict(FRAMES),
+        heap::trim,
+        || vfs::evict_mapped(FRAMES),
+    ];
+    steps
+        .iter()
+        .map(|step| step())
+        .find(|&freed| freed > 0)
+        .unwrap_or(0)
+}
+
+/// Writes the dirty pages of all files back, so that they can go, and reclaims; returns how
+/// many frames that freed. Only for callers that hold no lock.
+pub fn reclaim_dirty() -> u64 {
+    // Even if no page is dirty now: another task may be writing them at this moment, and until
+    // it is done they cannot go. This waits for it.
+    fs::ext4::sync_all();
+    reclaim()
 }
 
 /// The most processes there can be (Linux's `kernel.threads-max` is also set by the amount
@@ -133,7 +171,7 @@ pub fn process_limit() -> usize {
 
 /// The address space of the process killed last for want of memory. While it exists, its
 /// memory is about to be freed.
-static VICTIM: IrqMutex<Weak<UserSpace>> = IrqMutex::new(Weak::new());
+static VICTIM: IrqMutex<Weak<AddressSpace>> = IrqMutex::new(Weak::new());
 
 /// Makes the page at `address` of `process` (the current one) ready for `touch`: after a page
 /// fault, or before the kernel copies to or from it. Without memory, the process gets
@@ -147,11 +185,11 @@ pub fn handle_fault(process: &Process, address: u64, touch: Touch) -> Result<(),
     let mut waited = 0;
     loop {
         let reserve = reserve_for(Some(process));
-        let result = process.memory.lock().fault(&space, address, touch, reserve);
+        let result = space.fault(address, touch, reserve);
         if result != Err(FaultError::NoMemory) {
             return result;
         }
-        if reclaim() > 0 {
+        if reclaim() > 0 || reclaim_dirty() > 0 {
             continue;
         }
         if is_init {
@@ -170,7 +208,7 @@ pub fn handle_fault(process: &Process, address: u64, touch: Touch) -> Result<(),
             "Out of memory: Killed process {} ({}), resident {} kB",
             process.id,
             process.name(),
-            space.resident() * FRAME_SIZE / 1024
+            space.tables.resident() * FRAME_SIZE / 1024
         );
         signal::force(process, SIGKILL, signal::from_kernel());
     }
@@ -179,7 +217,7 @@ pub fn handle_fault(process: &Process, address: u64, touch: Touch) -> Result<(),
 
 /// Whether a process other than the one with `space` was killed for want of memory and still
 /// has its memory. If not, `space`'s process is the next to go, and others see that.
-fn killed_another(space: &Arc<UserSpace>) -> bool {
+fn killed_another(space: &Arc<AddressSpace>) -> bool {
     let mut victim = VICTIM.lock();
     if victim.strong_count() > 0 && victim.as_ptr() != Arc::as_ptr(space) {
         return true;

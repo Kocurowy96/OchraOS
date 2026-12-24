@@ -8,11 +8,10 @@
 //
 // Covered: mount(2) errors (not EROFS, options, a disk that may not be written), a mount
 // for writing that is read-only, a second mount, the mount in /proc/mounts, stat(2),
-// getdents64(2) through readdir, read(2), pread(2), readlink(2), execve(2) of a program on
+// getdents64(2) through readdir, read(2), mmap(2), pread(2), readlink(2), execve(2) of a program on
 // the disk, large directories, hard links, EROFS for every change, fsync(2), EBUSY,
 // mount(8) without a type, several processes reading at once from a fresh mount, and
 // umount2(2).
-// Not yet: mmap(2) of a file, which comes in stage 4.
 
 #define _GNU_SOURCE
 #define NAME "erofs"

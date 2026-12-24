@@ -9,11 +9,10 @@
 //
 // Covered: mount(2) errors (not ext4, a writable mount of a disk that may not be written, a
 // second mount in another mode, options, ext2 and ext3), the mount
-// in /proc/mounts, stat(2), getdents64(2) through readdir, read(2), readlink(2), execve(2)
+// in /proc/mounts, stat(2), getdents64(2) through readdir, read(2), mmap(2), readlink(2), execve(2)
 // of a program on the disk, the directories with an index (htree/), EROFS for every
 // change, EBUSY, a second mount of the same disk, the read-only NVMe disk, a filesystem
 // marked read-only (on nvme2n2), and umount2(2).
-// Not yet: mmap(2) of a file, which comes in stage 4.
 
 #define _GNU_SOURCE
 #define NAME "ext4"

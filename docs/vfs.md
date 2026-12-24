@@ -52,12 +52,11 @@ cached page (one 4 KiB frame, "up to date" and "dirty" flags).
 - `write` fills or changes cached pages, marks them dirty and updates `size` and `mtime`.
 - Writeback (`fsync`, `sync`, unmount, and a periodic flush) writes dirty pages back through
   `write_page`. tmpfs has nowhere to write back: its pages are the file.
-- Pages are reference-counted (`Arc`), so in stage 4 `mmap` of a file maps the same frames
-  into processes (read-only or copy-on-write for `MAP_PRIVATE`, shared for `MAP_SHARED`), and
-  `ld.so` loads libraries without copying. `ochra-frame` will get the API to map a shared
-  frame that the address space does not own.
-- No eviction in stage 3 (memory is plentiful in tests); clean pages are given back when
-  memory is short from step P1b of stage 4 on (`docs/memory.md`).
+- Pages are reference-counted (`Arc`), and `mmap` of a file maps the same frames into
+  processes (stage 4, P1b: read-only or copy-on-write for `MAP_PRIVATE`, shared for
+  `MAP_SHARED`), so programs and libraries are loaded without copying.
+- Clean pages are given back when memory is short (stage 4, P1b). Both are described in
+  `docs/memory.md`.
 
 Disks get a separate block cache (P3) for metadata (superblock, inode tables, directories,
 bitmaps); file contents never pass through it twice.
@@ -110,7 +109,9 @@ Rules that prevent deadlocks:
   moved into its own subtree (`EINVAL`), then locks the two directories: if one is an
   ancestor of the other, the ancestor first; only for unrelated directories does the address
   decide the order (as Linux's `lock_rename`);
-- the page cache lock is never held while calling into the filesystem for another inode.
+- the page cache lock is never held while calling into the filesystem for another inode;
+- with mapped files (stage 4, P1b): a file's write lock, then a process's memory lock, then
+  the cache's pages, which are only *tried* under a memory lock (`docs/memory.md`).
 
 ## Root filesystem and boot
 
@@ -288,7 +289,22 @@ The root disk, as Linux's `prepare_namespace` and `kernel_init` (`init/do_mounts
 - **`rootwait`** is accepted and changes nothing: every disk is found before init starts,
   so there is nothing to wait for. Linux would wait for a device that never comes.
 
+## As built in stage 4, P1b
+
+- **`Backing`** says where a page cache's file lives: on a disk (its clean pages may go) or in
+  memory (tmpfs and shared anonymous memory: they stay).
+- **Writeback** changed for mapped files: `PageCache::write_back` holds the file's write lock,
+  takes the right to write away from everyone who maps the file, and hands the dirty pages to
+  the filesystem. It gives the lock back to the caller, so ext4 takes the file off its list of
+  dirty files before anyone can make a page dirty again.
+- **`write` with little memory** writes dirty pages back and goes on, as often as needed: a file
+  may be longer than the memory that is left.
+- **`File::mapping`** says what `mmap` of an open file gives: a file, zeros (`/dev/zero`), or
+  `ENODEV`. `/proc/<pid>/maps` shows the files; `(deleted)` marks one without a name.
+- `pread` and `pwrite` work on `/dev/zero`, `/dev/null`, `/dev/full` and `/dev/urandom`.
+- `O_PATH` does not exist yet (step P2).
+
 ## Not in stage 3
 
 File locks (`flock`, `fcntl` locks), `inotify`, extended attributes and ACLs, quotas,
-`O_DIRECT`, splice, page cache eviction.
+`O_DIRECT`, splice.

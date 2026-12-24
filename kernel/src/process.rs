@@ -28,7 +28,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use log::debug;
-use ochra_frame::mm::user::UserSpace;
 use ochra_frame::sync::IrqMutex;
 use ochra_frame::task::{self, Task};
 use ochra_frame::user_mode::UserContext;
@@ -36,9 +35,9 @@ use ochra_frame::user_mode::UserContext;
 use crate::errno::{EACCES, EAGAIN, ECHILD, ENOMEM, EPERM, ESRCH, Errno};
 use crate::exec::{Strings, load_program};
 use crate::file::FdTable;
-use crate::memory::Memory;
+use crate::memory::{AddressSpace, Memory};
 use crate::pressure;
-use crate::sched::{self, Mutex, WaitQueue};
+use crate::sched::{self, WaitQueue};
 use crate::signal::{self, SIGCHLD, Signals};
 use crate::tty::Tty;
 use crate::vfs::{self, Credentials};
@@ -80,10 +79,7 @@ pub struct Process {
     /// Permission bits taken away from new files (`umask`).
     pub umask: AtomicU32,
     /// `None` once the process has exited.
-    space: IrqMutex<Option<Arc<UserSpace>>>,
-    /// What is mapped where. Whoever changes the address space holds this lock; it may be
-    /// held for long (a page is read or copied), so it is one that sleeps.
-    pub memory: Mutex<Memory>,
+    space: IrqMutex<Option<Arc<AddressSpace>>>,
     pub files: IrqMutex<FdTable>,
     /// How the process ended, once it has.
     exit: IrqMutex<Option<Exit>>,
@@ -165,7 +161,7 @@ impl Process {
     }
 
     /// The address space; `ESRCH` once the process has exited (it never runs then).
-    pub fn space(&self) -> Result<Arc<UserSpace>, Errno> {
+    pub fn space(&self) -> Result<Arc<AddressSpace>, Errno> {
         self.space.lock().clone().ok_or(ESRCH)
     }
 
@@ -175,7 +171,7 @@ impl Process {
     }
 
     /// A new process record, not yet in the table and without a task.
-    fn new(parent: u32, group: u32, session: u32, name: String, space: Arc<UserSpace>) -> Self {
+    fn new(parent: u32, group: u32, session: u32, name: String, space: Arc<AddressSpace>) -> Self {
         Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             parent: AtomicU32::new(parent),
@@ -194,7 +190,6 @@ impl Process {
             credentials: IrqMutex::new(Credentials::root()),
             umask: AtomicU32::new(0o022),
             space: IrqMutex::new(Some(space)),
-            memory: Mutex::new(Memory::new(0)),
             files: IrqMutex::new(FdTable::default()),
             exit: IrqMutex::new(None),
             orphan: AtomicBool::new(false),
@@ -235,7 +230,6 @@ pub fn spawn(
         Strings::new(environment)?,
     )?;
     let process = Process::new(0, 0, 0, String::from(path), image.space.clone());
-    *process.memory.lock() = image.memory;
     *process.files.lock() = files;
     *process.executable.lock() = image.executable;
     *process.arguments.lock() = image.arguments;
@@ -246,7 +240,8 @@ pub fn spawn(
     process.session.store(process.id, Ordering::Relaxed);
     let process = Arc::new(process);
     let (entry, stack) = (image.entry, image.stack_pointer);
-    let task = sched::user_task("user", image.space, entry, stack, Some(process.clone()));
+    let tables = image.space.tables.clone();
+    let task = sched::user_task("user", tables, entry, stack, Some(process.clone()));
     start(&process, task.ok_or(ENOMEM)?);
     Ok(process)
 }
@@ -275,20 +270,15 @@ pub fn fork(parent: &Arc<Process>, context: &UserContext) -> Result<u32, Errno> 
     }
     pressure::check()?;
     let reserve = pressure::reserve_for(Some(parent));
-    let (space, memory) = {
-        // Under one lock, so that the areas and the pages belong together.
-        let memory = parent.memory.lock();
-        let space = parent.space()?.duplicate(reserve).ok_or(ENOMEM)?;
-        (Arc::new(space), memory.duplicate()?)
-    };
+    let space = parent.space()?.fork(reserve)?;
+    let tables = space.tables.clone();
     let group = parent.group.load(Ordering::Relaxed);
     let session = parent.session.load(Ordering::Relaxed);
-    let child = Process::new(parent.id, group, session, parent.name(), space.clone());
+    let child = Process::new(parent.id, group, session, parent.name(), space);
     *child.controlling_tty.lock() = parent.controlling_tty.lock().clone();
     *child.executable.lock() = parent.executable.lock().clone();
     *child.arguments.lock() = parent.arguments.lock().clone();
     *child.environment.lock() = parent.environment.lock().clone();
-    *child.memory.lock() = memory;
     *child.files.lock() = parent.files.lock().clone();
     *child.cwd.lock() = parent.cwd.lock().clone();
     *child.credentials.lock() = parent.credentials.lock().clone();
@@ -297,7 +287,10 @@ pub fn fork(parent: &Arc<Process>, context: &UserContext) -> Result<u32, Errno> 
         .store(parent.umask.load(Ordering::Relaxed), Ordering::Relaxed);
     *child.signals.lock() = parent.signals.lock().for_child();
     let child = Arc::new(child);
-    let task = sched::fork_task(space, context, child.clone(), reserve).ok_or(ENOMEM)?;
+    let Some(task) = sched::fork_task(tables, context, child.clone(), reserve) else {
+        release(&*child.space()?);
+        return Err(ENOMEM);
+    };
     start(&child, task);
     Ok(child.id)
 }
@@ -316,14 +309,16 @@ pub fn exec(
     let credentials = process.credentials.lock().clone();
     let image = load_program(&cwd, &credentials, path, arguments, environment)?;
     // From here on nothing can fail: the old program is gone.
-    *process.memory.lock() = image.memory;
-    *process.space.lock() = Some(image.space.clone());
+    let old = process.space.lock().replace(image.space.clone());
     *process.name.lock() = String::from(path);
     *process.executable.lock() = image.executable;
     *process.arguments.lock() = image.arguments;
     *process.environment.lock() = image.environment;
     process.executed.store(true, Ordering::Relaxed);
-    task::replace_space(image.space);
+    task::replace_space(image.space.tables.clone());
+    if let Some(old) = old {
+        release(&old);
+    }
     task::set_fs_base(0).expect("0 is a user address");
     task::reset_fpu();
     let closed = process.files.lock().take_close_on_exec();
@@ -339,6 +334,14 @@ pub fn exec(
     }
     context.start_program(image.entry, image.stack_pointer);
     Ok(())
+}
+
+/// Lets go of the files mapped in an address space that nobody runs in any more. Someone going
+/// through the users of a file may still hold the address space itself for a moment; the files
+/// are closed now, so that the program's file can be written to once its end is known.
+fn release(space: &AddressSpace) {
+    let memory = core::mem::replace(&mut *space.memory.lock(), Memory::new(0));
+    drop(memory);
 }
 
 /// Ends the current process: releases its memory and files, hands its children to init,
@@ -364,11 +367,12 @@ pub fn exit(process: Arc<Process>, exit: Exit) -> ! {
     // Closing the files may wake others (a pipe's other end), so not under the lock.
     let files = core::mem::take(&mut *process.files.lock());
     drop(files);
-    *process.memory.lock() = Memory::new(0);
     // Before the parent hears of it, as on Linux: it may count on having the memory back.
     let space = process.space.lock().take();
     task::leave_space();
-    drop(space);
+    if let Some(space) = space {
+        release(&space);
+    }
     *process.exit.lock() = Some(exit);
 
     let init = INIT.load(Ordering::Relaxed);

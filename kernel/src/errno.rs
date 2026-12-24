@@ -31,6 +31,8 @@ pub const EISDIR: Errno = 21;
 pub const EINVAL: Errno = 22;
 pub const EMFILE: Errno = 24;
 pub const ENOTTY: Errno = 25;
+/// A program that runs is opened for writing, or the other way round.
+pub const ETXTBSY: Errno = 26;
 pub const EFBIG: Errno = 27;
 pub const ENOSPC: Errno = 28;
 pub const ESPIPE: Errno = 29;
@@ -46,6 +48,7 @@ pub const ENOTEMPTY: Errno = 39;
 pub const ELOOP: Errno = 40;
 /// A checksum on the disk does not match (Linux's `EFSBADCRC`).
 pub const EBADMSG: Errno = 74;
+pub const EOVERFLOW: Errno = 75;
 pub const EOPNOTSUPP: Errno = 95;
 /// A directory entry names an inode that is no longer in use.
 pub const ESTALE: Errno = 116;

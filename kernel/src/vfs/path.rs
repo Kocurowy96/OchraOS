@@ -541,12 +541,29 @@ impl Path {
 
     /// The absolute path of this place (`getcwd`); `ENOENT` once it has been removed.
     pub fn absolute_name(&self) -> Result<String, Errno> {
+        match self.name_and_state() {
+            (name, false) => Ok(name),
+            (_, true) => Err(ENOENT),
+        }
+    }
+
+    /// The same for showing it (`/proc/<pid>/maps`, `exe`): what was removed is marked, as
+    /// Linux does.
+    pub fn shown_name(&self) -> String {
+        let (mut name, removed) = self.name_and_state();
+        if removed {
+            name.push_str(" (deleted)");
+        }
+        name
+    }
+
+    /// The absolute path, and whether it, or a directory on the way, has been removed.
+    fn name_and_state(&self) -> (String, bool) {
         let mut names = Vec::new();
+        let mut removed = false;
         let mut path = self.clone();
         loop {
-            if path.dentry.removed.load(Ordering::Relaxed) {
-                return Err(ENOENT);
-            }
+            removed |= path.dentry.removed.load(Ordering::Relaxed);
             let parent = path.parent();
             if Arc::ptr_eq(&parent.dentry, &path.dentry) {
                 break;
@@ -568,14 +585,14 @@ impl Path {
             path = parent;
         }
         if names.is_empty() {
-            return Ok(String::from("/"));
+            return (String::from("/"), removed);
         }
-        names.reverse();
-        Ok(names.iter().fold(String::new(), |mut all, name| {
+        let name = names.iter().rev().fold(String::new(), |mut all, name| {
             all.push('/');
             all.push_str(name);
             all
-        }))
+        });
+        (name, removed)
     }
 
     /// Whether this directory may get or lose entries: a directory, writable and searchable.

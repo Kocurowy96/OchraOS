@@ -169,6 +169,9 @@ static pid_t session_child(int ready, int (*body)(int terminal)) {
     pid_t child = fork();
     if (child == 0) {
         setsid();
+        // A shell script starts what it runs with `&` with these ignored, and that is inherited.
+        signal(SIGINT, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
         int terminal = open(slave_path, O_RDWR);
         if (terminal < 0) {
             _exit(100);

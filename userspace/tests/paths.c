@@ -91,6 +91,14 @@ int main(void) {
     check("openat /dev null", null >= 0);
     report("read /dev/null", read(null, &byte, 1));
     report("write /dev/null", write(null, "abc", 3));
+    report("pread /dev/null", pread(null, &byte, 1, 5));
+    report("pwrite /dev/null", pwrite(null, "abc", 3, 5));
+    static const char *const devices[] = {"/dev/zero", "/dev/full", "/dev/urandom"};
+    for (int i = 0; i < 3; i++) {
+        int fd = open(devices[i], O_RDONLY);
+        report(devices[i], pread(fd, &byte, 1, 5));
+        close(fd);
+    }
     report("newfstatat empty path",
            fstatat(dev, "", &info, AT_EMPTY_PATH) == 0 && S_ISDIR(info.st_mode));
     report("openat relative to a file", openat(null, "x", O_RDONLY));

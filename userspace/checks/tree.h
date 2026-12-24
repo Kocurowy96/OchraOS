@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -140,6 +141,33 @@ static int skipped_at_top(const char *name) {
     return 0;
 }
 
+// Whether a mapping of the file at `path` holds these bytes, and zeros up to the end of its last
+// page.
+static int same_when_mapped(const char *path, const char *bytes, size_t length) {
+    if (length == 0) {
+        return 1;
+    }
+    int fd = open(path, O_RDONLY);
+    size_t whole = (length + 4095) & ~(size_t)4095;
+    char *area = mmap(NULL, whole, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (area == MAP_FAILED) {
+        return 0;
+    }
+    // From the back, so not in the order in which read(2) went through the file.
+    int same = 1;
+    for (size_t page = whole; page > 0 && same; page -= 4096) {
+        size_t start = page - 4096;
+        size_t count = length - start < 4096 ? length - start : 4096;
+        same = memcmp(area + start, bytes + start, count) == 0;
+        for (size_t at = start + count; at < page; at++) {
+            same = same && area[at] == 0;
+        }
+    }
+    munmap(area, whole);
+    return same;
+}
+
 // Compares `relative` under the mount with the same path in /, and below it; returns how
 // many files it compared.
 static int compare(const char *relative) {
@@ -164,6 +192,8 @@ static int compare(const char *relative) {
         char *memory_bytes = slurp(in_memory, &memory_length);
         expect("the same contents", disk_bytes && memory_bytes && disk_length == memory_length &&
                                         memcmp(disk_bytes, memory_bytes, disk_length) == 0);
+        expect("the same through mmap",
+               memory_bytes && same_when_mapped(on_disk, memory_bytes, memory_length));
         free(disk_bytes);
         free(memory_bytes);
         return 1;

@@ -3,7 +3,8 @@
 //! The virtual filesystem: one interface over every filesystem, as `docs/vfs.md` describes.
 //!
 //! - [`Inode`] (`inode`): a file, directory, link or device node of some filesystem;
-//! - [`PageCache`] (`page_cache`): the cached pages of a regular file's contents;
+//! - [`PageCache`] (`page_cache`): the cached pages of a regular file's contents, and what
+//!   goes when memory is short (`evict`);
 //! - dentries, mounts and [`Path`] (`path`): names, mounts, and looking paths up;
 //! - [`may_access`] (`permission`): the one place that decides about access;
 //! - [`VfsFile`] (`file`): an open file or directory.
@@ -11,6 +12,7 @@
 //! At boot (`init`) a tmpfs becomes the root, the initramfs is unpacked into it, and tmpfs
 //! instances are mounted at `/dev` (with the device nodes) and `/tmp`.
 
+mod evict;
 mod file;
 mod inode;
 mod page_cache;
@@ -19,9 +21,13 @@ mod permission;
 
 use alloc::sync::Arc;
 
+pub use evict::{evict, evict_mapped, evictable};
 pub use file::{DeviceNode, VfsFile, touch_accessed, truncate};
 pub use inode::{DirectoryEntry, Inode, Metadata, NewNode, Timestamp};
-pub use page_cache::PageCache;
+pub use page_cache::{
+    Backing, DenyWrite, Page, PageCache, PageError, Purpose, WriteAccess, stats as cache_stats,
+    too_much_dirty,
+};
 pub use path::{
     NewMount, PATH_MAX, Parent, Path, SuperBlock, Unmount, Walk, mount, mounts, rename,
     replace_root, root, unmount,

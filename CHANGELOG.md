@@ -19,18 +19,26 @@ Stage 4, full userspace (in progress).
 
 ### Added
 
+- Programs can map files into memory (`mmap`), privately or shared with other programs, make
+  such mappings longer, shorter or move them (`mremap`), write them to the disk (`msync`), and
+  use the hints of `madvise`, all but `MADV_FREE`.
 - `debug` on the kernel's command line shows its detailed messages, as on Linux.
 
 ### Changed
 
 - Programs take memory only for what they use: a page comes when it is first touched, and
   starting a program from another one (`fork`) no longer copies all of its memory.
+- Programs that run from the same file share its code in memory. A running program's file
+  cannot be written to ("Text file busy"), as on Linux.
+- Files that were read stay in memory only as long as there is room: when a program needs the
+  memory, they go first. `free` shows how much of them there is.
 - When memory runs out, the program that asks for more gets an error, or is ended if there is
   no other way (a line in the log says which one). The system goes on, and a shell still
   answers beside a fork bomb.
 
 ### Fixed
 
+- `pread` and `pwrite` on `/dev/zero`, `/dev/null`, `/dev/full` and `/dev/urandom` failed.
 - Keys typed on the serial console got no answer while a lot of output was coming.
 
 ## Stage 3: files and disks — 2026-12-23

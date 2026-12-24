@@ -175,7 +175,7 @@ pub fn openat(dirfd: i32, path: u64, open_flags: u64, permissions: u64) -> Sysca
                     vfs::truncate(&found, 0)?;
                 }
                 let append = open_flags & flags::O_APPEND != 0;
-                Arc::new(VfsFile::new(found, access_mode, append))
+                Arc::new(VfsFile::new(found, access_mode, append)?)
             }
             // FIFOs and sockets cannot be made yet.
             _ => return Err(crate::errno::ENXIO),

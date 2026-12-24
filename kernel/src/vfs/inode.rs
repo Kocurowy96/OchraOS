@@ -212,7 +212,7 @@ pub trait Inode: Send + Sync {
     }
 
     /// A regular file's cached pages.
-    fn page_cache(&self) -> Option<&PageCache> {
+    fn page_cache(&self) -> Option<&Arc<PageCache>> {
         None
     }
 
@@ -230,6 +230,13 @@ pub trait Inode: Send + Sync {
     /// store (tmpfs), a page that is not cached is a hole: zeros.
     fn read_page(&self, _index: u64, frame: &mut Frame) -> Result<(), Errno> {
         frame.zero();
+        Ok(())
+    }
+
+    /// Writes the file's dirty pages to the disk, without waiting for the disk's own cache as
+    /// `fsync` does: to make them clean. A page that fails is kept for the next `fsync` to
+    /// report. Nothing to do for a file in memory.
+    fn write_back(&self) -> Result<(), Errno> {
         Ok(())
     }
 

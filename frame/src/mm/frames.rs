@@ -10,9 +10,9 @@
 //! and dropping it gives the frame back. So safe code cannot free a frame twice or keep using
 //! it after freeing it — the usual memory-corrupting bugs of a C kernel.
 //!
-//! A frame that several page tables map (after `fork`, until someone writes to it) is a
-//! [`SharedFrame`] instead: every page table entry holds one reference, counted per frame,
-//! and the last one to go frees the frame.
+//! A frame that several page tables map (after `fork`, until someone writes to it), or that
+//! holds a page of a cached file, is a [`SharedFrame`] instead: every page table entry (and
+//! the cache) holds one reference, counted per frame, and the last one to go frees the frame.
 //!
 //! The last part of free memory is a reserve ([`Reserve`]): programs cannot use it up, so the
 //! kernel can still do its own work (grow its heap, write a disk's data back) when they have
@@ -228,6 +228,36 @@ impl SharedFrame {
         Some(copy)
     }
 
+    /// Copies bytes from the frame at `offset` into `buffer`. Panics if they do not fit. If
+    /// someone writes to the frame meanwhile, some of the bytes are old and some new.
+    pub fn read_bytes(&self, offset: usize, buffer: &mut [u8]) {
+        check_range(offset, buffer.len());
+        // SAFETY: the range is inside the frame, which stays allocated while `self` exists;
+        // `buffer` is the caller's and cannot be in it (nobody has references into it).
+        unsafe {
+            copy_raw(
+                direct_map(self.address).wrapping_add(offset),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+            )
+        };
+    }
+
+    /// Copies `bytes` into the frame at `offset`, for everyone who has it. Panics if they do
+    /// not fit.
+    pub fn write_bytes(&self, offset: usize, bytes: &[u8]) {
+        check_range(offset, bytes.len());
+        // SAFETY: as in `read_bytes`. Others may be using the frame at the same time, but
+        // only through copies like this one or from user mode.
+        unsafe {
+            copy_raw(
+                bytes.as_ptr(),
+                direct_map(self.address).wrapping_add(offset),
+                bytes.len(),
+            )
+        };
+    }
+
     /// Reads the `index`-th 64-bit word. Panics if `index` is out of the frame.
     pub fn read_u64(&self, index: usize) -> u64 {
         assert!(
@@ -312,6 +342,16 @@ impl fmt::Debug for SharedFrame {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "SharedFrame({:#x})", self.address.0)
     }
+}
+
+/// Panics unless `length` bytes at `offset` are inside a frame.
+fn check_range(offset: usize, length: usize) {
+    assert!(
+        offset
+            .checked_add(length)
+            .is_some_and(|end| end <= FRAME_SIZE as usize),
+        "{length} bytes at offset {offset} are not inside a frame"
+    );
 }
 
 /// Whether the frame at `address` (of a [`SharedFrame`]) has exactly one reference.

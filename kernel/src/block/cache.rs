@@ -30,8 +30,23 @@ pub const PAGE_SIZE: u64 = 4096;
 /// metadata of a filesystem (P4); reading a whole disk through `/dev` then costs no more.
 pub const MAX_PAGES: usize = 2048;
 
-/// The same when memory is short (256 KiB): the pages come from the kernel's reserve then.
+/// The same when memory is short (256 KiB): the pages come from the kernel's reserve then. So
+/// many of the last uses also protect a page from [`Cache::evict`].
 const MAX_PAGES_WHEN_LOW: usize = 64;
+
+/// The pages of all caches that have their bytes in memory, and how many of those are dirty.
+static LOADED: AtomicU64 = AtomicU64::new(0);
+static DIRTY: AtomicU64 = AtomicU64::new(0);
+
+/// How many frames all caches have (`Buffers` in `/proc/meminfo`).
+pub fn loaded() -> u64 {
+    LOADED.load(Ordering::Relaxed)
+}
+
+/// How many of them [`Cache::evict`] could free, with `disks` caches.
+pub fn evictable(disks: u64) -> u64 {
+    loaded().saturating_sub(DIRTY.load(Ordering::Relaxed) + disks * MAX_PAGES_WHEN_LOW as u64)
+}
 
 /// When full, a cache drops this part of the pages it may have, not just one: finding the
 /// pages used longest ago sorts the whole map, which should not happen on every new page.
@@ -56,6 +71,26 @@ struct Page {
     dirty: AtomicBool,
     /// The clock when the page was last used.
     last_used: AtomicU64,
+}
+
+impl Page {
+    fn set_dirty(&self, dirty: bool) {
+        match (self.dirty.swap(dirty, Ordering::Relaxed), dirty) {
+            (false, true) => DIRTY.fetch_add(1, Ordering::Relaxed),
+            (true, false) => DIRTY.fetch_sub(1, Ordering::Relaxed),
+            _ => return,
+        };
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        self.set_dirty(false);
+        // Nobody else has the page any more, so the lock is free.
+        if self.data.try_lock().is_some_and(|data| data.is_some()) {
+            LOADED.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Cache {
@@ -99,7 +134,7 @@ impl Cache {
             let whole = piece == self.page_length(index);
             let buffer = self.load(index, &mut page_data, whole)?;
             buffer.write(in_page, &data[done..done + piece]);
-            page.dirty.store(true, Ordering::Relaxed);
+            page.set_dirty(true);
             done += piece;
         }
         Ok(())
@@ -208,6 +243,27 @@ impl Cache {
         }
     }
 
+    /// Drops up to `most` clean pages that no one uses, but not those used a moment ago, for
+    /// others who need the memory (`pressure`); returns how many. Unlike [`shrink`](Self::shrink)
+    /// it allocates nothing and does not wait.
+    pub fn evict(&self, most: u64) -> u64 {
+        let Some(mut pages) = self.pages.try_lock() else {
+            return 0;
+        };
+        let now = self.clock.load(Ordering::Relaxed);
+        let recent = now.saturating_sub(MAX_PAGES_WHEN_LOW as u64);
+        let mut dropped = 0;
+        pages.retain(|_, page| {
+            let keep = dropped == most
+                || Arc::strong_count(page) > 1
+                || page.dirty.load(Ordering::Relaxed)
+                || page.last_used.load(Ordering::Relaxed) >= recent;
+            dropped += u64::from(!keep);
+            keep
+        });
+        dropped
+    }
+
     /// Bytes of page `index` that are on the disk: all of it, except at the end of a disk
     /// whose size is not a multiple of the page size.
     fn page_length(&self, index: u64) -> usize {
@@ -230,6 +286,7 @@ impl Cache {
                 self.disk.read(lba, &mut buffer)?;
             }
             *data = Some(buffer);
+            LOADED.fetch_add(1, Ordering::Relaxed);
         }
         Ok(data.as_mut().expect("just filled"))
     }
@@ -244,7 +301,7 @@ impl Cache {
         let lba = index * PAGE_SIZE / u64::from(self.disk.block_size());
         match self.disk.write(lba, buffer) {
             Ok(()) => {
-                page.dirty.store(false, Ordering::Relaxed);
+                page.set_dirty(false);
                 self.unflushed.store(true, Ordering::Release);
                 Ok(())
             }
@@ -257,7 +314,8 @@ impl Cache {
                 if buffer.len() == 0 {
                     // The driver gave up on the disk and leaked the bytes: they are lost.
                     *data = None;
-                    page.dirty.store(false, Ordering::Relaxed);
+                    LOADED.fetch_sub(1, Ordering::Relaxed);
+                    page.set_dirty(false);
                 }
                 Err(errno)
             }
