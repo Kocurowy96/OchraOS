@@ -4,6 +4,7 @@
 //!
 //! Everything it produces goes to `build/` in the repository root (ignored by git).
 
+mod arch;
 mod busybox;
 mod check_unsafe;
 mod cpio;
@@ -41,9 +42,15 @@ commands:
                      test disk (root=PARTUUID=…)
   record             record the boot from ext4 into art/boot.cast (asciinema) and
                      make art/boot.gif from it (agg)
-  test [case…] [--repeat N]
+  test [case…] [--repeat N] [--programs a,b]
                      boot in QEMU headless and check the serial log: every case, or
                      only those named (boot, usertests, onecpu…), each N times
+  test-arch [script…]
+                     boot from a disk with Arch Linux and compare what its programs print
+                     with the same programs on the host, in a container (bwrap); all
+                     scripts in userspace/arch/cases, or only those named
+  arch-list          make xtask/arch-packages.txt again: which packages of Arch Linux the
+                     tests use; checks their PGP signatures (needs an Arch-based host)
   check-unsafe       fail if `unsafe` appears in code outside frame/, and check the
                      no-panic rules of the crates in fs/
   fuzz [format [target…]] [--time SECONDS]
@@ -57,11 +64,13 @@ commands:
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let command = arguments.first().map(String::as_str);
-    if matches!(command, Some("test" | "fuzz")) {
-        let result = if command == Some("test") {
-            test::parse(&arguments[1..]).and_then(|selection| test::run(&selection))
-        } else {
-            fuzz::parse(&arguments[1..]).and_then(|request| fuzz::run(&request))
+    if matches!(command, Some("test" | "test-arch" | "fuzz")) {
+        let result = match command {
+            Some("test") => {
+                test::parse(&arguments[1..]).and_then(|selection| test::run(&selection))
+            }
+            Some("test-arch") => arch::test::run(&arguments[1..]),
+            _ => fuzz::parse(&arguments[1..]).and_then(|request| fuzz::run(&request)),
         };
         return match result {
             Ok(()) => ExitCode::SUCCESS,
@@ -108,6 +117,7 @@ fn main() -> ExitCode {
             let disks = disk::build(&build_dir()?, &userspace.tree)?;
             qemu::run(&image, &disks)
         }),
+        Some("arch-list") => arch::packages::make_list(),
         Some("check-unsafe") => check_unsafe::run(),
         Some("record") => record::record(),
         _ => {

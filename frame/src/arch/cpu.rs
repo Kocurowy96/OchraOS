@@ -175,6 +175,11 @@ pub(crate) unsafe fn write_msr(msr: u32, value: u64) {
     }
 }
 
+/// What the CPU can do, as far as every x86-64 CPU has a bit for it: CPUID leaf 1, EDX.
+pub fn features() -> u32 {
+    core::arch::x86_64::__cpuid(1).edx
+}
+
 /// What the CPU says about itself (`/proc/cpuinfo`).
 #[derive(Clone, Copy, Debug)]
 pub struct Identity {

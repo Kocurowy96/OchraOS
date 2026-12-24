@@ -1,0 +1,21 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# run <directory> <name>…: runs the scripts /tests/cases/<name>.sh with bash and keeps what each
+# prints, and its exit status, in <directory>/<name>. The same in OchraOS and in the container
+# on the host; `cargo xtask test-arch` compares the two directories.
+
+results=$1
+shift
+umask 022
+for name in "$@"; do
+    echo "arch: running $name"
+    # Every script starts in an empty directory with the same environment, and must end in time.
+    mkdir /tmp/work
+    cd /tmp/work || exit 1
+    env -i PATH=/usr/bin HOME=/tmp/work LC_ALL=C.UTF-8 TZ=UTC \
+        timeout --kill-after=1 30 bash "/tests/cases/$name.sh" > "$results/$name" 2>&1 < /dev/null
+    echo "exit status $?" >> "$results/$name"
+    cd /
+    rm -rf /tmp/work
+done

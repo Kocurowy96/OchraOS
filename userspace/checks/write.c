@@ -226,7 +226,7 @@ static int exists(const char *path) {
 // The mount is in /proc/mounts as Linux shows it.
 static void check_proc_mounts(const char *mode) {
     char line[200], mounts[8192];
-    snprintf(line, sizeof line, "%s %s %s %s 0 0\n", device, DISK, type, mode);
+    snprintf(line, sizeof line, "%s %s %s %s,relatime 0 0\n", device, DISK, type, mode);
     int fd = open("/proc/mounts", O_RDONLY);
     ssize_t length = fd < 0 ? -1 : read(fd, mounts, sizeof mounts - 1);
     if (fd >= 0) {

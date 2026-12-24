@@ -49,7 +49,10 @@ pub const ELOOP: Errno = 40;
 /// A checksum on the disk does not match (Linux's `EFSBADCRC`).
 pub const EBADMSG: Errno = 74;
 pub const EOVERFLOW: Errno = 75;
+/// The interpreter of a program (`ld.so`) is not a proper ELF file.
+pub const ELIBBAD: Errno = 80;
 pub const EOPNOTSUPP: Errno = 95;
+pub const ETIMEDOUT: Errno = 110;
 /// A directory entry names an inode that is no longer in use.
 pub const ESTALE: Errno = 116;
 /// A structure on the disk is corrupted (Linux's `EFSCORRUPTED`).

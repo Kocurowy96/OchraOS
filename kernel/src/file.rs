@@ -11,29 +11,39 @@
 //! A file is closed for real when the last descriptor referring to it, in any process, is
 //! closed: then its `Arc` is dropped (a pipe end, for example, then tells the other end).
 
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use ochra_frame::mm::FRAME_SIZE;
-use ochra_frame::mm::frames::{self, Frame};
-use ochra_frame::sync::IrqMutex;
-
 use crate::errno::{
-    EAGAIN, EBADF, EINVAL, EMFILE, ENODEV, ENOMEM, ENOSPC, ENOTDIR, ENOTTY, EPIPE, ESPIPE, Errno,
+    EBADF, EINVAL, EMFILE, ENODEV, ENOSPC, ENOTDIR, ENOTTY, EOPNOTSUPP, ESPIPE, Errno,
 };
+use crate::pipe::Pipe;
+use crate::pressure;
 use crate::sched::WaitQueue;
-use crate::vfs::{Credentials, InodeRef, Metadata, NewNode, Path, Timestamp, mode};
+use crate::vfs::{Credentials, InodeRef, Metadata, NewNode, Path, mode};
 
 /// Open flags (`include/uapi/asm-generic/fcntl.h`), in octal as there.
 pub mod flags {
     pub const O_RDONLY: u32 = 0;
     pub const O_WRONLY: u32 = 1;
     pub const O_RDWR: u32 = 2;
+    /// The bits of the three above.
+    pub const ACCESS_MODE: u32 = 3;
+    pub const O_CREAT: u32 = 0o100;
+    pub const O_EXCL: u32 = 0o200;
+    pub const O_NOCTTY: u32 = 0o400;
+    pub const O_TRUNC: u32 = 0o1000;
     pub const O_APPEND: u32 = 0o2000;
     pub const O_NONBLOCK: u32 = 0o4000;
+    pub const O_DSYNC: u32 = 0o10000;
+    /// Set by the kernel for every 64-bit program, and shown by `F_GETFL`.
+    pub const O_LARGEFILE: u32 = 0o100_000;
+    pub const O_DIRECTORY: u32 = 0o200_000;
+    pub const O_NOFOLLOW: u32 = 0o400_000;
     pub const O_CLOEXEC: u32 = 0o2_000_000;
+    pub const O_PATH: u32 = 0o10_000_000;
 }
 
 pub trait File: Send + Sync {
@@ -80,6 +90,11 @@ pub trait File: Send + Sync {
         None
     }
 
+    /// For one end of a pipe or FIFO: the pipe.
+    fn pipe(&self) -> Option<&Arc<Pipe>> {
+        None
+    }
+
     /// Moves the file position (`lseek`); files without one (pipes, terminals) refuse.
     fn seek(&self, _offset: i64, _whence: u32) -> Result<u64, Errno> {
         Err(ESPIPE)
@@ -94,6 +109,31 @@ pub trait File: Send + Sync {
     fn write_at(&self, _data: &[u8], _offset: u64) -> Result<usize, Errno> {
         Err(ESPIPE)
     }
+
+    /// Writes at the end of the file if `append`, whatever it was opened with, else at `offset`
+    /// (`None`: at the file position) even with `O_APPEND` (`pwritev2`). The end is that of a
+    /// regular file: the others write as usual.
+    fn write_placed(
+        &self,
+        data: &[u8],
+        offset: Option<u64>,
+        _append: bool,
+        nonblocking: bool,
+    ) -> Result<usize, Errno> {
+        match offset {
+            Some(offset) => self.write_at(data, offset),
+            None => self.write(data, nonblocking),
+        }
+    }
+
+    /// Sets room aside for `length` bytes at `offset` (`fallocate`): writing them later cannot
+    /// fail for want of space. The file grows if it ends before.
+    fn allocate(&self, _offset: u64, _length: u64) -> Result<(), Errno> {
+        Err(EOPNOTSUPP)
+    }
+
+    /// Changes `O_APPEND` (`F_SETFL`); for files where it makes no difference, nothing.
+    fn set_append(&self, _append: bool) {}
 
     /// For a directory: where it is (`openat` relative to it, `fchdir`).
     fn directory(&self) -> Option<Path> {
@@ -195,9 +235,6 @@ pub fn create_device_nodes(dev: &Path) {
     }
 }
 
-/// The device number (`st_dev`) of the internal filesystem of pipes, as Linux's pipefs.
-pub const PIPE_DEVICE: u64 = 0x0d;
-
 /// A device number from its major and minor numbers, as glibc's `makedev` packs them: the
 /// low 8 bits of the minor, 12 bits of the major, then the rest of the minor and the major.
 pub const fn device(major: u64, minor: u64) -> u64 {
@@ -214,16 +251,62 @@ pub const fn major_minor(device: u64) -> (u64, u64) {
 /// One opening of a file.
 pub struct OpenFile {
     pub file: Arc<dyn File>,
-    /// Status flags that `fcntl(F_SETFL)` may change (only `O_NONBLOCK` for now).
+    /// Status flags that `fcntl(F_SETFL)` may change (`O_NONBLOCK`; `O_APPEND` is the file's).
     status: AtomicU32,
+    /// The other flags it was opened with, only to be shown (`F_GETFL`).
+    opened_with: u32,
+}
+
+/// A place in the tree and nothing more: a file opened with `O_PATH`.
+struct PlaceOnly(Path);
+
+impl File for PlaceOnly {
+    fn access_mode(&self) -> u32 {
+        flags::O_RDONLY
+    }
+
+    fn stat(&self) -> Metadata {
+        self.0.metadata()
+    }
+
+    fn path(&self) -> Option<Path> {
+        Some(self.0.clone())
+    }
+
+    fn directory(&self) -> Option<Path> {
+        self.stat().is_directory().then(|| self.0.clone())
+    }
 }
 
 impl OpenFile {
-    pub fn new(file: Arc<dyn File>, status: u32) -> Arc<Self> {
+    /// `opened_with`: the flags of `open`; those that only matter while opening are forgotten,
+    /// as on Linux.
+    pub fn new(file: Arc<dyn File>, opened_with: u32) -> Arc<Self> {
+        use flags::*;
+        const FORGOTTEN: u32 = O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC;
+        const ELSEWHERE: u32 = ACCESS_MODE | O_APPEND | O_NONBLOCK;
         Arc::new(Self {
             file,
-            status: AtomicU32::new(status & flags::O_NONBLOCK),
+            status: AtomicU32::new(opened_with & O_NONBLOCK),
+            opened_with: opened_with & !(FORGOTTEN | ELSEWHERE),
         })
+    }
+
+    /// Opened with `O_PATH`: only a place in the tree.
+    pub fn place(path: Path, open_flags: u32) -> Arc<Self> {
+        Self::new(Arc::new(PlaceOnly(path)), open_flags)
+    }
+
+    /// Whether what is written must be on the disk before `write` returns (`O_SYNC`, or
+    /// `O_DSYNC`, whose bit both have).
+    pub fn is_synchronous(&self) -> bool {
+        self.opened_with & flags::O_DSYNC != 0
+    }
+
+    /// Whether it was opened with `O_PATH`: it says where a file is (for `fstat`, or as the
+    /// start of a path), but the file itself is not open.
+    pub fn is_place(&self) -> bool {
+        self.opened_with & flags::O_PATH != 0
     }
 
     pub fn nonblocking(&self) -> bool {
@@ -237,14 +320,18 @@ impl OpenFile {
         } else {
             0
         };
-        self.file.access_mode() | append | self.status.load(Ordering::Relaxed)
+        self.file.access_mode() | append | self.status.load(Ordering::Relaxed) | self.opened_with
+    }
+
+    pub fn set_nonblocking(&self, on: bool) {
+        let status = if on { flags::O_NONBLOCK } else { 0 };
+        self.status.store(status, Ordering::Relaxed);
     }
 
     /// `fcntl(F_SETFL)`: other bits are ignored, as Linux ignores the ones it cannot change.
-    /// `O_APPEND` too, for now: it is fixed when the file is opened.
     pub fn set_status_flags(&self, value: u32) {
-        self.status
-            .store(value & flags::O_NONBLOCK, Ordering::Relaxed);
+        self.set_nonblocking(value & flags::O_NONBLOCK != 0);
+        self.file.set_append(value & flags::O_APPEND != 0);
     }
 }
 
@@ -254,13 +341,27 @@ pub struct Descriptor {
     pub close_on_exec: bool,
 }
 
-/// Most descriptors a process may have: Linux's default `RLIMIT_NOFILE` soft limit.
-pub const MAX_DESCRIPTORS: usize = 1024;
+/// How far root can raise that (Linux's `/proc/sys/fs/nr_open` is 16 times as much): the
+/// table is copied with interrupts off.
+pub const MAX_DESCRIPTORS: usize = 65536;
+/// How many descriptors a process may have at first (Linux's `RLIMIT_NOFILE` soft limit).
+pub const DEFAULT_DESCRIPTORS: usize = 1024;
 
 /// A process's file descriptors. `fork` copies the table (the open files are shared).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct FdTable {
     slots: Vec<Option<Descriptor>>,
+    /// No new descriptor gets a number from here on (`RLIMIT_NOFILE`); those there stay.
+    pub limit: usize,
+}
+
+impl Default for FdTable {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            limit: DEFAULT_DESCRIPTORS,
+        }
+    }
 }
 
 impl FdTable {
@@ -280,16 +381,29 @@ impl FdTable {
             .ok_or(EBADF)
     }
 
+    /// The open file of `fd`, to do something with it: `EBADF` for one opened with `O_PATH`
+    /// (Linux's `fdget`).
     pub fn file(&self, fd: u64) -> Result<Arc<OpenFile>, Errno> {
+        self.file_or_place(fd).and_then(|file| {
+            if file.is_place() {
+                Err(EBADF)
+            } else {
+                Ok(file)
+            }
+        })
+    }
+
+    /// The same with those opened by `O_PATH`, for what works with them too (`fdget_raw`).
+    pub fn file_or_place(&self, fd: u64) -> Result<Arc<OpenFile>, Errno> {
         self.get(fd).map(|descriptor| descriptor.file.clone())
     }
 
     /// Puts `descriptor` at the lowest free number that is at least `minimum`.
     pub fn insert(&mut self, descriptor: Descriptor, minimum: usize) -> Result<u64, Errno> {
-        let free = (minimum..MAX_DESCRIPTORS)
+        let free = (minimum..self.limit)
             .find(|&fd| self.slots.get(fd).is_none_or(Option::is_none))
             .ok_or(EMFILE)?;
-        self.place(free, descriptor);
+        self.place(free, descriptor)?;
         Ok(free as u64)
     }
 
@@ -302,10 +416,10 @@ impl FdTable {
     ) -> Result<Option<Descriptor>, Errno> {
         let fd = usize::try_from(fd)
             .ok()
-            .filter(|&fd| fd < MAX_DESCRIPTORS)
+            .filter(|&fd| fd < self.limit)
             .ok_or(EBADF)?;
         let old = self.slots.get_mut(fd).and_then(Option::take);
-        self.place(fd, descriptor);
+        self.place(fd, descriptor)?;
         Ok(old)
     }
 
@@ -334,11 +448,38 @@ impl FdTable {
             .collect()
     }
 
-    fn place(&mut self, fd: usize, descriptor: Descriptor) {
+    /// Removes the descriptors `range` and returns them (`close_range`).
+    pub fn take_range(&mut self, range: RangeInclusive<u64>) -> Vec<Descriptor> {
+        self.range_mut(range).filter_map(Option::take).collect()
+    }
+
+    /// Marks the descriptors `range` close-on-exec.
+    pub fn close_range_on_exec(&mut self, range: RangeInclusive<u64>) {
+        for descriptor in self.range_mut(range).flatten() {
+            descriptor.close_on_exec = true;
+        }
+    }
+
+    fn range_mut(
+        &mut self,
+        range: RangeInclusive<u64>,
+    ) -> impl Iterator<Item = &mut Option<Descriptor>> {
+        self.slots
+            .iter_mut()
+            .enumerate()
+            .filter(move |(fd, _)| range.contains(&(*fd as u64)))
+            .map(|(_, slot)| slot)
+    }
+
+    fn place(&mut self, fd: usize, descriptor: Descriptor) -> Result<(), Errno> {
         if self.slots.len() <= fd {
+            let more = fd + 1 - self.slots.len();
+            // With a high limit the table can be large.
+            pressure::reserve_room(&mut self.slots, more)?;
             self.slots.resize(fd + 1, None);
         }
         self.slots[fd] = Some(descriptor);
+        Ok(())
     }
 }
 
@@ -456,267 +597,5 @@ impl File for Random {
 
     fn access_mode(&self) -> u32 {
         flags::O_RDWR
-    }
-}
-
-/// How much a pipe holds: Linux's default, 16 pages.
-pub const PIPE_CAPACITY: usize = 64 * 1024;
-/// Writes up to this size are atomic: never mixed with other writers' bytes (POSIX).
-pub const PIPE_BUF: usize = 4096;
-
-/// A pipe: bytes written to one end come out of the other, in order.
-struct Pipe {
-    state: IrqMutex<PipeState>,
-    /// Readers wait here for data (or for the last writer to go).
-    readable: WaitQueue,
-    /// Writers wait here for room (or for the last reader to go).
-    writable: WaitQueue,
-    created: Timestamp,
-}
-
-struct PipeState {
-    buffer: PipeBuffer,
-    readers: usize,
-    writers: usize,
-}
-
-/// The bytes in a pipe, in frames of their own rather than on the kernel heap: with many full
-/// pipes they are a lot of memory, which a program must not take from the kernel's reserve.
-#[derive(Default)]
-struct PipeBuffer {
-    pages: VecDeque<Frame>,
-    /// Where the first byte is in the first page.
-    start: usize,
-    length: usize,
-}
-
-impl PipeBuffer {
-    const PAGE: usize = FRAME_SIZE as usize;
-
-    /// Adds as much of `data` as there is memory for, and returns how much.
-    fn push(&mut self, data: &[u8]) -> usize {
-        let mut done = 0;
-        while done < data.len() {
-            let end = self.start + self.length;
-            let (page, within) = (end / Self::PAGE, end % Self::PAGE);
-            if page == self.pages.len() {
-                match frames::allocate() {
-                    Some(frame) => self.pages.push_back(frame),
-                    None => break,
-                }
-            }
-            let count = (Self::PAGE - within).min(data.len() - done);
-            self.pages[page].write_bytes(within, &data[done..done + count]);
-            self.length += count;
-            done += count;
-        }
-        done
-    }
-
-    /// Takes as many bytes as `buffer` has room for (or as there are), and returns how many.
-    fn pop(&mut self, buffer: &mut [u8]) -> usize {
-        let total = buffer.len().min(self.length);
-        let mut done = 0;
-        while done < total {
-            let count = (Self::PAGE - self.start).min(total - done);
-            self.pages[0].read_bytes(self.start, &mut buffer[done..done + count]);
-            self.start += count;
-            self.length -= count;
-            done += count;
-            if self.start == Self::PAGE {
-                self.pages.pop_front();
-                self.start = 0;
-            }
-        }
-        if self.length == 0 {
-            // An empty pipe needs no memory.
-            self.pages.clear();
-            self.start = 0;
-        }
-        done
-    }
-
-    /// Whether `count` bytes (at most a page) can be added; gets the memory for them.
-    fn make_room(&mut self, count: usize) -> bool {
-        let needed = (self.start + self.length + count).div_ceil(Self::PAGE);
-        if needed > self.pages.len() {
-            match frames::allocate() {
-                Some(frame) => self.pages.push_back(frame),
-                None => return false,
-            }
-        }
-        true
-    }
-}
-
-/// One end of a pipe. When the last `Arc` of an end is dropped, the other side learns it.
-pub struct PipeEnd {
-    pipe: Arc<Pipe>,
-    writer: bool,
-}
-
-/// Creates a pipe and returns its read end and write end.
-pub fn pipe() -> (Arc<dyn File>, Arc<dyn File>) {
-    let pipe = Arc::new(Pipe {
-        state: IrqMutex::new(PipeState {
-            buffer: PipeBuffer::default(),
-            readers: 1,
-            writers: 1,
-        }),
-        readable: WaitQueue::new(),
-        writable: WaitQueue::new(),
-        created: Timestamp::now(),
-    });
-    let reader = Arc::new(PipeEnd {
-        pipe: pipe.clone(),
-        writer: false,
-    });
-    let writer = Arc::new(PipeEnd { pipe, writer: true });
-    (reader, writer)
-}
-
-impl File for PipeEnd {
-    fn read(&self, buffer: &mut [u8], nonblocking: bool) -> Result<usize, Errno> {
-        if self.writer {
-            return Err(EBADF);
-        }
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        let pipe = &self.pipe;
-        let result = pipe.readable.wait_interruptible(|| {
-            let mut state = pipe.state.lock();
-            if state.buffer.length > 0 {
-                Some(Ok(state.buffer.pop(buffer)))
-            } else if state.writers == 0 {
-                Some(Ok(0))
-            } else if nonblocking {
-                Some(Err(EAGAIN))
-            } else {
-                None
-            }
-        })?;
-        if matches!(result, Ok(count) if count > 0) {
-            pipe.writable.wake_all();
-        }
-        result
-    }
-
-    fn write(&self, data: &[u8], nonblocking: bool) -> Result<usize, Errno> {
-        if !self.writer {
-            return Err(EBADF);
-        }
-        let pipe = &self.pipe;
-        let mut written = 0;
-        while written < data.len() {
-            let rest = &data[written..];
-            let step = pipe.writable.wait_interruptible(|| {
-                let mut state = pipe.state.lock();
-                if state.readers == 0 {
-                    // The syscall layer adds `SIGPIPE`.
-                    return Some(Err(EPIPE));
-                }
-                let room = PIPE_CAPACITY - state.buffer.length;
-                // A small write goes in whole or waits; a large one goes in pieces.
-                let needed = if rest.len() <= PIPE_BUF {
-                    rest.len()
-                } else {
-                    1
-                };
-                if room >= needed {
-                    if !state.buffer.make_room(needed) {
-                        return Some(Err(ENOMEM));
-                    }
-                    let count = room.min(rest.len());
-                    Some(Ok(state.buffer.push(&rest[..count])))
-                } else if nonblocking {
-                    Some(Err(EAGAIN))
-                } else {
-                    None
-                }
-            });
-            match step.and_then(|step| step) {
-                Ok(count) => {
-                    written += count;
-                    pipe.readable.wake_all();
-                }
-                // What was written before counts; the error shows on the next call.
-                Err(_) if written > 0 => break,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(written)
-    }
-
-    fn access_mode(&self) -> u32 {
-        if self.writer {
-            flags::O_WRONLY
-        } else {
-            flags::O_RDONLY
-        }
-    }
-
-    fn poll(&self) -> u32 {
-        self.events()
-    }
-
-    fn wait_queues<'a>(&'a self, queues: &mut Vec<&'a WaitQueue>) {
-        queues.push(if self.writer {
-            &self.pipe.writable
-        } else {
-            &self.pipe.readable
-        });
-    }
-
-    fn stat(&self) -> Metadata {
-        // One number per pipe, as Linux's pipefs gives each its own inode.
-        let inode = Arc::as_ptr(&self.pipe) as u64;
-        let mut metadata = anonymous_metadata(mode::FIFO | 0o600, 0, PIPE_DEVICE, inode);
-        metadata.accessed = self.pipe.created;
-        metadata.modified = self.pipe.created;
-        metadata.changed = self.pipe.created;
-        metadata
-    }
-}
-
-impl PipeEnd {
-    /// `poll` for a pipe end, as Linux's `pipe_poll`: the read end is readable with data and
-    /// hung up without writers; the write end is writable with room for an atomic write and
-    /// in error without readers.
-    fn events(&self) -> u32 {
-        let state = self.pipe.state.lock();
-        let mut ready = 0;
-        if self.writer {
-            if PIPE_CAPACITY - state.buffer.length >= PIPE_BUF {
-                ready |= events::OUT | events::WRNORM;
-            }
-            if state.readers == 0 {
-                ready |= events::ERR;
-            }
-        } else {
-            if state.buffer.length > 0 {
-                ready |= events::IN | events::RDNORM;
-            }
-            if state.writers == 0 {
-                ready |= events::HUP;
-            }
-        }
-        ready
-    }
-}
-
-impl Drop for PipeEnd {
-    fn drop(&mut self) {
-        {
-            let mut state = self.pipe.state.lock();
-            if self.writer {
-                state.writers -= 1;
-            } else {
-                state.readers -= 1;
-            }
-        }
-        // Readers now see the end of file, or writers `EPIPE`.
-        self.pipe.readable.wake_all();
-        self.pipe.writable.wake_all();
     }
 }

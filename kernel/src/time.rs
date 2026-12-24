@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use log::info;
+use ochra_frame::arch::interrupts::Interrupt;
 use ochra_frame::arch::{rtc, tsc};
 use ochra_frame::cpu_local::cpu_index;
 use ochra_frame::sync::IrqMutex;
@@ -45,7 +46,7 @@ pub fn ticks_on(index: u32) -> u64 {
 }
 
 /// The timer interrupt handler.
-pub fn on_tick(_vector: u8) {
+pub fn on_tick(interrupt: Interrupt) {
     if let Some(count) = TICKS.lock().get_mut(cpu_index() as usize) {
         *count += 1;
     }
@@ -54,7 +55,9 @@ pub fn on_tick(_vector: u8) {
     if cpu_index() == 0 {
         crate::tty::poll_serial();
         SLEEPERS.wake_all();
+        crate::timers::on_tick();
     }
+    crate::sched::count_tick(interrupt.user_mode);
     // The time slice of the running task is over.
     crate::sched::schedule();
 }
@@ -134,6 +137,15 @@ pub fn sleep_until(deadline: u64) -> Result<(), crate::errno::Errno> {
 pub fn wait_for_tick() {
     let now = ticks();
     SLEEPERS.wait_until(|| (ticks() > now).then_some(()));
+}
+
+/// Clock ticks per second in the CPU times that programs see (`USER_HZ`,
+/// `sysconf(_SC_CLK_TCK)`).
+pub const USER_HZ: u64 = 100;
+
+/// Nanoseconds as such ticks.
+pub fn user_ticks(nanoseconds: u64) -> u64 {
+    nanoseconds / (NANOSECONDS_PER_SECOND / USER_HZ)
 }
 
 /// Seconds since 1970 of a date (UTC): days from the civil date, as in Howard Hinnant's

@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -183,7 +183,7 @@ const CASES: &[Case] = &[
             "blockdev: all 180 checks passed",
             "ext4: all checks passed (",
             "erofs: all checks passed (",
-            "/dev/sdc3 on /tmp/mnt type ext4 (ro)",
+            "/dev/sdc3 on /tmp/mnt type ext4 (ro,relatime)",
             "init: mounted one inode, many names, 5000 files",
             "write (nvme2n1, ext4): all ",
             "write (sde, ext2): all ",
@@ -498,7 +498,7 @@ const CASES: &[Case] = &[
             "VFS: Mounted root (ext4 filesystem) on device 259:3.",
             "started /sbin/init as process 1",
             "init: running as process 1",
-            "init: root /dev/root / ext4 rw 0 0",
+            "init: root /dev/root / ext4 rw,relatime 0 0",
             "Hello from musl",
             "init: /bin/hello from the root disk exited with status 0",
             // The log loses the space at the end of the line.
@@ -526,7 +526,7 @@ const CASES: &[Case] = &[
         expected: &[
             "VFS: Mounted root (ext4 filesystem) readonly on device 8:35.",
             "started /init as process 1",
-            "init: root /dev/root / ext4 ro 0 0",
+            "init: root /dev/root / ext4 ro,relatime 0 0",
             "init: the root disk is read-only",
             "init: checks done",
             "init: starting a shell",
@@ -545,7 +545,7 @@ const CASES: &[Case] = &[
         expected: &[
             "VFS: Mounted root (erofs filesystem) readonly on device 259:11.",
             "started /sbin/init as process 1",
-            "init: root /dev/root / erofs ro 0 0",
+            "init: root /dev/root / erofs ro,relatime 0 0",
             "Hello from musl",
             "init: /bin/hello from the root disk exited with status 0",
             "init: mounted on / /dev /dev/pts /tmp /proc /sys",
@@ -642,17 +642,17 @@ const FINAL_LINES: &[&str] = &["idling", "system halted", "KERNEL PANIC"];
 /// Keys typed on the serial console during a boot (as if on a terminal), step by step; that
 /// boot is complete only when every line in `until` has appeared (or on a crash), since
 /// `/init` keeps running after the kernel reports "idling".
-struct Typing {
-    case: &'static str,
-    steps: &'static [Keys],
-    until: &'static [&'static str],
+pub struct Typing {
+    pub case: &'static str,
+    pub steps: &'static [Keys],
+    pub until: &'static [&'static str],
 }
 
 /// One step: `keys` are typed once a line containing `after` appears (after the previous
 /// step was typed) and `delay` has passed. The delay gives the shell time to hand the
 /// terminal to a job (or take it back): a Ctrl-C typed while the shell's line editor still
 /// has the terminal in raw mode would be read as a character, not become a signal.
-struct Keys {
+pub struct Keys {
     after: &'static str,
     delay: Duration,
     keys: &'static str,
@@ -810,12 +810,15 @@ const DRAIN_TIME: Duration = Duration::from_millis(500);
 pub struct Selection {
     cases: Vec<&'static Case>,
     repeat: u32,
+    /// The programs that the `usertests` case runs, separated by commas; `None`: all.
+    programs: Option<String>,
 }
 
-/// Reads `[case…] [--repeat N]` from the command line.
+/// Reads `[case…] [--repeat N] [--programs a,b]` from the command line.
 pub fn parse(arguments: &[String]) -> Result<Selection> {
     let mut cases = Vec::new();
     let mut repeat = 1;
+    let mut programs = None;
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
         if argument == "--repeat" {
@@ -824,6 +827,9 @@ pub fn parse(arguments: &[String]) -> Result<Selection> {
                 .and_then(|count| count.parse().ok())
                 .filter(|count| *count > 0)
                 .ok_or("--repeat needs a number of times, at least 1")?;
+        } else if argument == "--programs" {
+            let names = arguments.next().ok_or("--programs needs names")?;
+            programs = Some(names.clone());
         } else if let Some(case) = CASES.iter().find(|case| case.name == argument) {
             if !cases.iter().any(|chosen: &&Case| chosen.name == case.name) {
                 cases.push(case);
@@ -838,7 +844,11 @@ pub fn parse(arguments: &[String]) -> Result<Selection> {
     if cases.is_empty() {
         cases = CASES.iter().collect();
     }
-    Ok(Selection { cases, repeat })
+    Ok(Selection {
+        cases,
+        repeat,
+        programs,
+    })
 }
 
 pub fn run(selection: &Selection) -> Result<()> {
@@ -879,13 +889,13 @@ pub fn run(selection: &Selection) -> Result<()> {
                 _ => &debug_kernel,
             };
             let with_initramfs = case.initramfs.then_some(initramfs.as_path());
-            image::create(
-                &image,
-                kernel,
-                &bootloader,
-                with_initramfs,
-                case.command_line,
-            )?;
+            let command_line = match &selection.programs {
+                Some(names) if case.name == "usertests" => {
+                    format!("{} programs={names}", case.command_line)
+                }
+                _ => String::from(case.command_line),
+            };
+            image::create(&image, kernel, &bootloader, with_initramfs, &command_line)?;
             step(&format!("test {}: booting{suffix}", case.name));
             let typing = TYPING.iter().find(|typing| typing.case == case.name);
             disks.refresh()?;
@@ -963,9 +973,13 @@ pub fn run(selection: &Selection) -> Result<()> {
         &mut |log| check_partition_sums(log, &sum).map(|()| PATTERN_PARTITIONS.join(", ")),
     );
     // Stage 2: Linux programs behave the same on OchraOS as on Linux.
+    let chosen = |name: &str| match &selection.programs {
+        Some(names) => names.split(',').any(|other| other == name),
+        None => true,
+    };
     let tests: Vec<&userspace::Program> = programs
         .iter()
-        .filter(|program| program.path.starts_with("/tests/"))
+        .filter(|program| program.path.strip_prefix("/tests/").is_some_and(chosen))
         .collect();
     let mut on_host = Vec::new();
     if !logs_of("usertests").is_empty() {
@@ -1121,7 +1135,7 @@ fn host_result(program: &userspace::Program) -> Result<std::result::Result<Outco
     let use_sudo = match std::env::var("OCHRA_ROOT_ON_HOST").as_deref() {
         Ok("sudo") => {
             // Otherwise sudo's own refusal would look like a wrong expected file.
-            let works = std::process::Command::new("sudo")
+            let works = Command::new("sudo")
                 .args(["-n", "true"])
                 .stdin(Stdio::null())
                 .status()
@@ -1166,11 +1180,11 @@ fn run_on_host(program: &userspace::Program, sudo: bool) -> Result<Outcome> {
 
     let mut command = if sudo {
         // `env -i`: an empty environment for the program, whatever sudo sets.
-        let mut command = std::process::Command::new("sudo");
+        let mut command = Command::new("sudo");
         command.args(["-n", "--", "env", "-i"]).arg(&program.file);
         command
     } else {
-        let mut command = std::process::Command::new(&program.file);
+        let mut command = Command::new(&program.file);
         command.arg0(&program.path).env_clear();
         command
     };
@@ -1211,7 +1225,7 @@ fn result_in_log(log: &str, name: &str) -> Option<Outcome> {
 
 /// Saves the log of a failed boot under `build/failed/`, with the reason and QEMU's error
 /// output, and returns its path.
-fn keep_failed_log(name: &str, problem: &str, log: &str, qemu_errors: &str) -> Result<PathBuf> {
+pub fn keep_failed_log(name: &str, problem: &str, log: &str, qemu_errors: &str) -> Result<PathBuf> {
     let dir = build_dir()?.join("failed");
     std::fs::create_dir_all(&dir)?;
     let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
@@ -1232,8 +1246,18 @@ fn boot(
     typing: Option<&Typing>,
 ) -> Result<(String, String)> {
     let mut qemu = qemu::command(image, disks)?;
+    qemu.args(extra_args);
+    watch(qemu, typing, BOOT_TIMEOUT)
+}
+
+/// Starts QEMU headless and follows its serial output until the kernel is done, QEMU exits, or
+/// `timeout` runs out. Returns the serial output and QEMU's own error output.
+pub fn watch(
+    mut qemu: Command,
+    typing: Option<&Typing>,
+    timeout: Duration,
+) -> Result<(String, String)> {
     qemu.args(["-display", "none", "-serial", "stdio", "-monitor", "none"])
-        .args(extra_args)
         // QEMU's stdin is the serial port's input.
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1264,7 +1288,7 @@ fn boot(
     });
 
     let stdin = child.stdin.take().expect("stdin is piped");
-    let result = collect(&receiver, typing, stdin);
+    let result = collect(&receiver, typing, timeout, stdin);
     stop(&mut child);
     let qemu_errors = errors.join().unwrap_or_default();
     Ok((result?, qemu_errors))
@@ -1275,11 +1299,12 @@ fn boot(
 fn collect(
     lines: &mpsc::Receiver<String>,
     typing: Option<&Typing>,
+    timeout: Duration,
     mut console: impl std::io::Write,
 ) -> Result<String> {
     // In the log too, for whoever reads it later: times mean nothing without it.
     let mut log = format!("[xtask: QEMU accelerator: {}]\n", qemu::accelerator()?);
-    let deadline = Instant::now() + BOOT_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let mut finished = false;
     let mut next_step = 0;
     loop {

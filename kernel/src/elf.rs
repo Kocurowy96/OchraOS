@@ -3,17 +3,23 @@
 //! Reading ELF executables (`man 5 elf`): the file header and the program headers, which
 //! say which parts of the file go where in memory ("segments").
 //!
-//! Two kinds are accepted, both statically linked (a dynamic linker comes later):
+//! Two kinds are accepted:
 //! - `ET_EXEC`, a classic executable for one fixed address;
-//! - `ET_DYN` without an interpreter, a static-PIE executable: it can run at any address
-//!   (the loader picks a random one, ASLR) and relocates itself at start (musl's `rcrt1.o`).
+//! - `ET_DYN`, one that can run at any address (the loader picks a random one, ASLR).
+//!
+//! Either may name an interpreter (`PT_INTERP`): the dynamic linker, `ld.so`, itself an
+//! `ET_DYN` file. A program without one is statically linked; if it is `ET_DYN` ("static PIE"),
+//! it relocates itself at start (musl's `rcrt1.o`).
 //!
 //! Every number is checked against the file's size, so a broken or hostile file gives
 //! `ENOEXEC`, never a kernel crash.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::errno::{ENOEXEC, Errno};
+use crate::memory::{page_down, page_up};
+use crate::vfs::PATH_MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -51,8 +57,21 @@ pub struct Elf {
     /// them (needed for `AT_PHDR`).
     pub header_count: u16,
     pub header_address: Option<u64>,
-    /// The `PT_LOAD` segments, in ascending address order.
+    /// The `PT_LOAD` segments, in ascending address order; at least one.
     pub segments: Vec<Segment>,
+    /// Where in the file the path of the interpreter is, with its NUL: offset and length.
+    pub interpreter: Option<(u64, usize)>,
+}
+
+impl Elf {
+    /// The pages the segments cover, from the first to the last, as addresses in the file.
+    pub fn span(&self) -> Result<Range<u64>, Errno> {
+        let (Some(first), Some(last)) = (self.segments.first(), self.segments.last()) else {
+            return Err(ENOEXEC);
+        };
+        let end = page_up(last.address + last.memory_size).ok_or(ENOEXEC)?;
+        Ok(page_down(first.address)..end)
+    }
 }
 
 /// Size of the file header.
@@ -107,6 +126,7 @@ pub fn parse(header: &Header, table: &[u8], file_size: u64) -> Result<Elf, Errno
     }
     let mut segments: Vec<Segment> = Vec::new();
     let mut header_address = None;
+    let mut interpreter = None;
     for entry in table.chunks_exact(usize::from(PROGRAM_HEADER_SIZE)) {
         let kind = read_u32(entry, 0);
         let flags = read_u32(entry, 4);
@@ -115,9 +135,13 @@ pub fn parse(header: &Header, table: &[u8], file_size: u64) -> Result<Elf, Errno
         let size_in_file = read_u64(entry, 32);
         let memory_size = read_u64(entry, 40);
         match kind {
-            PT_INTERP => {
-                log::debug!("exec: dynamically linked programs are not supported yet");
-                return Err(ENOEXEC);
+            // The first one counts, as in Linux.
+            PT_INTERP if interpreter.is_none() => {
+                let length = usize::try_from(size_in_file).map_err(|_| ENOEXEC)?;
+                if !(2..=PATH_MAX).contains(&length) {
+                    return Err(ENOEXEC);
+                }
+                interpreter = Some((offset, length));
             }
             PT_PHDR => header_address = Some(address),
             PT_LOAD => {
@@ -161,6 +185,7 @@ pub fn parse(header: &Header, table: &[u8], file_size: u64) -> Result<Elf, Errno
         header_count: (header.table_size / usize::from(PROGRAM_HEADER_SIZE)) as u16,
         header_address,
         segments,
+        interpreter,
     })
 }
 

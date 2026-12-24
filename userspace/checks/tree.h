@@ -6,6 +6,8 @@
 //
 //   NAME    the filesystem's name, for the messages
 //   DEVICE  st_dev of the files on the disk
+//
+// and right_blocks() below.
 
 #include <dirent.h>
 #include <errno.h>
@@ -25,6 +27,9 @@
 #define MANY_FILES 5000
 #define LINKS 10000
 #define TARGET_DATA "one inode, many names\n"
+
+// Whether `st_blocks` is right for a file with these contents.
+static int right_blocks(const struct stat *status, const char *bytes, size_t length);
 
 #define DISK "/tmp/disk"
 #define AGAIN "/tmp/again"
@@ -186,10 +191,10 @@ static int compare(const char *relative) {
     expect("the disk's device", disk.st_dev == DEVICE);
     if (S_ISREG(disk.st_mode)) {
         expect("the same size", disk.st_size == memory.st_size);
-        expect("blocks for the size", disk.st_blocks * 512 >= disk.st_size);
         size_t disk_length = 0, memory_length = 0;
         char *disk_bytes = slurp(on_disk, &disk_length);
         char *memory_bytes = slurp(in_memory, &memory_length);
+        expect("the blocks it takes", right_blocks(&disk, memory_bytes, memory_length));
         expect("the same contents", disk_bytes && memory_bytes && disk_length == memory_length &&
                                         memcmp(disk_bytes, memory_bytes, disk_length) == 0);
         expect("the same through mmap",

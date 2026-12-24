@@ -42,6 +42,7 @@ use ochra_frame::mm::user::UserSpace;
 use ochra_frame::sync::{IrqMutex, TryMutex, TryMutexGuard};
 use ochra_frame::task::{self, Task};
 
+use crate::cpu_time::{Leaving, Reading, Stopwatch};
 use crate::errno::{ERESTARTSYS, Errno};
 use crate::process::Process;
 
@@ -53,6 +54,8 @@ pub struct Thread {
     pub process: Option<Arc<Process>>,
     /// A CPU's idle task: never queued, never blocks.
     idle: bool,
+    /// How long it has run.
+    stopwatch: Stopwatch,
 }
 
 mod state {
@@ -74,6 +77,7 @@ impl Thread {
             state: AtomicU8::new(state::READY),
             process,
             idle,
+            stopwatch: Stopwatch::default(),
         })
     }
 }
@@ -110,8 +114,12 @@ struct Cpu {
 
 impl RunQueue {
     /// The task CPU `cpu` runs next: the first one in the queue, or its idle task. Marks it
-    /// running.
-    fn next(&mut self, cpu: usize) -> Arc<Task> {
+    /// running. `leaving` is the one that had the CPU, and why it goes.
+    fn next(&mut self, cpu: usize, leaving: Option<(&Thread, Leaving)>) -> Arc<Task> {
+        let now = crate::time::monotonic();
+        if let Some((leaving, why)) = leaving {
+            leaving.stopwatch.stop(now, why);
+        }
         let slot = &mut self.cpus[cpu];
         let next = match self.ready.pop_front() {
             Some(task) => {
@@ -125,7 +133,9 @@ impl RunQueue {
                     .expect("sched::spawn_idle_tasks gives every CPU an idle task")
             }
         };
-        thread(&next).state.store(state::RUNNING, Ordering::Relaxed);
+        let thread = thread(&next);
+        thread.state.store(state::RUNNING, Ordering::Relaxed);
+        thread.stopwatch.start(now);
         next
     }
 
@@ -185,6 +195,32 @@ pub fn fork_task(
     task::fork_user("user", space, context, Some(thread), reserve)
 }
 
+/// How long `task` has run.
+pub fn time_of(task: &Task) -> Reading {
+    // The lock: another CPU may be about to stop it.
+    let _queue = RUN_QUEUE.lock();
+    thread(task).stopwatch.read(crate::time::monotonic())
+}
+
+/// Nanoseconds the CPUs had nothing to do, all of them together.
+pub fn idle_time() -> u64 {
+    let queue = RUN_QUEUE.lock();
+    let now = crate::time::monotonic();
+    let idle = queue.cpus.iter().filter_map(|cpu| cpu.idle.as_ref());
+    idle.map(|task| thread(task).stopwatch.read(now).ran).sum()
+}
+
+/// A timer tick, which interrupted this CPU in user mode or in the kernel.
+pub fn count_tick(user_mode: bool) {
+    if let Some(current) = task::current() {
+        let thread = thread(&current);
+        thread.stopwatch.tick(user_mode);
+        if let Some(process) = &thread.process {
+            crate::timers::check_cpu_timers(process);
+        }
+    }
+}
+
 /// Whether the code runs in a task (and so may sleep), rather than on the boot path before
 /// the scheduler starts.
 pub fn in_task() -> bool {
@@ -237,7 +273,7 @@ pub fn start(boot_cpu: bool) -> ! {
     // Interrupts off until the task runs: a tick in between would find no current task and
     // do nothing, but the popped task must not wait outside the queue for long.
     interrupts::disable();
-    let first = RUN_QUEUE.lock().next(cpu);
+    let first = RUN_QUEUE.lock().next(cpu, None);
     task::start(first)
 }
 
@@ -270,7 +306,7 @@ pub fn schedule() {
                     if !thread.idle {
                         queue.ready.push_back(current.clone());
                     }
-                    Some(queue.next(cpu))
+                    Some(queue.next(cpu, Some((thread, Leaving::Preempted))))
                 }
                 _ => None,
             }
@@ -311,7 +347,8 @@ fn block(current: &Task) {
         let thread = thread(current);
         (thread.state.load(Ordering::Relaxed) == state::SLEEPING).then(|| {
             thread.state.store(state::BLOCKED, Ordering::Relaxed);
-            queue.next(cpu_local::cpu_index() as usize)
+            let cpu = cpu_local::cpu_index() as usize;
+            queue.next(cpu, Some((thread, Leaving::ToWait)))
         })
     };
     if let Some(next) = next {
@@ -370,10 +407,10 @@ pub fn exit_current() -> ! {
     let current = task::current().expect("a task is running");
     let next = {
         let mut queue = RUN_QUEUE.lock();
-        thread(&current)
-            .state
-            .store(state::EXITED, Ordering::Relaxed);
-        queue.next(cpu_local::cpu_index() as usize)
+        let thread = thread(&current);
+        thread.state.store(state::EXITED, Ordering::Relaxed);
+        let cpu = cpu_local::cpu_index() as usize;
+        queue.next(cpu, Some((thread, Leaving::ToWait)))
     };
     drop(current);
     task::exit_to(next)
@@ -443,9 +480,12 @@ impl WaitQueue {
     }
 
     fn remove(&self, task: &Arc<Task>) {
-        self.waiters
-            .lock()
-            .retain(|waiter| !Arc::ptr_eq(waiter, task));
+        let mut waiters = self.waiters.lock();
+        waiters.retain(|waiter| !Arc::ptr_eq(waiter, task));
+        if waiters.is_empty() {
+            // As after `wake_all`: an empty queue keeps no memory.
+            *waiters = Vec::new();
+        }
     }
 }
 

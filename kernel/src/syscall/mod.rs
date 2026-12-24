@@ -6,18 +6,26 @@
 //! picks the function, and the result goes back in RAX: a value, or `-errno` on failure.
 //! The functions are grouped by topic: files, memory and processes.
 
+mod attributes;
 mod credentials;
 mod files;
+mod futex;
+mod limits;
 mod memory;
 mod mounts;
 mod names;
 mod paths;
 mod poll;
 mod process;
+mod scheduling;
 mod signal;
+mod stat;
 mod system;
+mod timers;
+mod transfer;
+mod usage;
 
-pub use system::{ABI_TARGET_RELEASE, VERSION};
+pub use system::{ABI_TARGET_RELEASE, SYSTEM_NAME, VERSION};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -31,9 +39,11 @@ use ochra_frame::user_mode::{
     self, BadAddress, UserContext, UserFault, copy_from_user, copy_to_user,
 };
 
+use self::attributes::Target;
 use crate::errno::{
     EFAULT, ENOSYS, ERESTART_RESTARTBLOCK, ERESTARTNOHAND, ERESTARTNOINTR, ERESTARTSYS, Errno,
 };
+use crate::hostname;
 use crate::memory::{FaultError, Touch};
 use crate::pressure;
 use crate::process::Process;
@@ -72,7 +82,11 @@ mod number {
     pub const DUP2: u64 = 33;
     pub const PAUSE: u64 = 34;
     pub const NANOSLEEP: u64 = 35;
+    pub const GETITIMER: u64 = 36;
+    pub const ALARM: u64 = 37;
+    pub const SETITIMER: u64 = 38;
     pub const GETPID: u64 = 39;
+    pub const SENDFILE: u64 = 40;
     pub const CLONE: u64 = 56;
     pub const FORK: u64 = 57;
     pub const VFORK: u64 = 58;
@@ -104,6 +118,10 @@ mod number {
     pub const LCHOWN: u64 = 94;
     pub const UMASK: u64 = 95;
     pub const GETTIMEOFDAY: u64 = 96;
+    pub const GETRLIMIT: u64 = 97;
+    pub const GETRUSAGE: u64 = 98;
+    pub const SYSINFO: u64 = 99;
+    pub const TIMES: u64 = 100;
     pub const GETUID: u64 = 102;
     pub const GETGID: u64 = 104;
     pub const SETUID: u64 = 105;
@@ -126,17 +144,51 @@ mod number {
     pub const GETSID: u64 = 124;
     pub const RT_SIGPENDING: u64 = 127;
     pub const RT_SIGSUSPEND: u64 = 130;
+    pub const SIGALTSTACK: u64 = 131;
     pub const MKNOD: u64 = 133;
+    pub const STATFS: u64 = 137;
+    pub const FSTATFS: u64 = 138;
+    pub const GETPRIORITY: u64 = 140;
+    pub const SETPRIORITY: u64 = 141;
+    pub const SCHED_GETPARAM: u64 = 143;
+    pub const SCHED_GETSCHEDULER: u64 = 145;
+    pub const SCHED_GET_PRIORITY_MAX: u64 = 146;
+    pub const SCHED_GET_PRIORITY_MIN: u64 = 147;
+    pub const PRCTL: u64 = 157;
     pub const ARCH_PRCTL: u64 = 158;
+    pub const SETRLIMIT: u64 = 160;
+    pub const CHROOT: u64 = 161;
     pub const SYNC: u64 = 162;
     pub const MOUNT: u64 = 165;
     pub const UMOUNT2: u64 = 166;
+    pub const SETHOSTNAME: u64 = 170;
+    pub const SETDOMAINNAME: u64 = 171;
     pub const GETTID: u64 = 186;
+    pub const SETXATTR: u64 = 188;
+    pub const LSETXATTR: u64 = 189;
+    pub const FSETXATTR: u64 = 190;
+    pub const GETXATTR: u64 = 191;
+    pub const LGETXATTR: u64 = 192;
+    pub const FGETXATTR: u64 = 193;
+    pub const LISTXATTR: u64 = 194;
+    pub const LLISTXATTR: u64 = 195;
+    pub const FLISTXATTR: u64 = 196;
+    pub const REMOVEXATTR: u64 = 197;
+    pub const LREMOVEXATTR: u64 = 198;
+    pub const FREMOVEXATTR: u64 = 199;
     pub const TKILL: u64 = 200;
     pub const TIME: u64 = 201;
+    pub const FUTEX: u64 = 202;
+    pub const SCHED_GETAFFINITY: u64 = 204;
     pub const GETDENTS64: u64 = 217;
     pub const SET_TID_ADDRESS: u64 = 218;
     pub const RESTART_SYSCALL: u64 = 219;
+    pub const FADVISE64: u64 = 221;
+    pub const TIMER_CREATE: u64 = 222;
+    pub const TIMER_SETTIME: u64 = 223;
+    pub const TIMER_GETTIME: u64 = 224;
+    pub const TIMER_GETOVERRUN: u64 = 225;
+    pub const TIMER_DELETE: u64 = 226;
     pub const CLOCK_GETTIME: u64 = 228;
     pub const CLOCK_GETRES: u64 = 229;
     pub const CLOCK_NANOSLEEP: u64 = 230;
@@ -157,12 +209,22 @@ mod number {
     pub const PSELECT6: u64 = 270;
     pub const PPOLL: u64 = 271;
     pub const UTIMENSAT: u64 = 280;
+    pub const FALLOCATE: u64 = 285;
     pub const DUP3: u64 = 292;
     pub const PIPE2: u64 = 293;
+    pub const PREADV: u64 = 295;
+    pub const PWRITEV: u64 = 296;
+    pub const PRLIMIT64: u64 = 302;
     pub const SYNCFS: u64 = 306;
     pub const RENAMEAT2: u64 = 316;
     pub const GETRANDOM: u64 = 318;
+    pub const COPY_FILE_RANGE: u64 = 326;
+    pub const PREADV2: u64 = 327;
+    pub const PWRITEV2: u64 = 328;
+    pub const STATX: u64 = 332;
+    pub const CLOSE_RANGE: u64 = 436;
     pub const FACCESSAT2: u64 = 439;
+    pub const FCHMODAT2: u64 = 452;
 }
 
 /// Registers the handlers with `ochra-frame`. Call once, before any user task runs.
@@ -181,18 +243,30 @@ fn dispatch(context: &mut UserContext) {
     // A directory descriptor argument is an `int`.
     let dirfd = a0 as i32;
     let result = match number {
-        number::READ => files::read(a0, a1, a2),
-        number::WRITE => files::write(a0, a1, a2),
-        number::READV => files::readv(a0, a1, a2),
-        number::WRITEV => files::writev(a0, a1, a2),
+        number::READ => transfer::read(a0, a1, a2),
+        number::WRITE => transfer::write(a0, a1, a2),
+        number::READV => transfer::readv(a0, a1, a2),
+        number::WRITEV => transfer::writev(a0, a1, a2),
         number::CLOSE => files::close(a0),
         number::OPEN => paths::open(a0, a1, a2),
         number::OPENAT => paths::openat(dirfd, a1, a2, a3),
         number::CREAT => paths::creat(a0, a1),
         number::LSEEK => files::lseek(a0, a1, a2),
-        number::PREAD64 => files::pread64(a0, a1, a2, a3),
-        number::PWRITE64 => files::pwrite64(a0, a1, a2, a3),
-        number::FSTAT => files::fstat(a0, a1),
+        number::PREAD64 => transfer::pread64(a0, a1, a2, a3),
+        number::PWRITE64 => transfer::pwrite64(a0, a1, a2, a3),
+        number::PREADV => transfer::preadv(a0, a1, a2, a3),
+        number::PWRITEV => transfer::pwritev(a0, a1, a2, a3),
+        number::PREADV2 => transfer::preadv2(a0, a1, a2, a3, a5),
+        number::PWRITEV2 => transfer::pwritev2(a0, a1, a2, a3, a5),
+        number::SENDFILE => transfer::sendfile(a0, a1, a2, a3),
+        number::COPY_FILE_RANGE => transfer::copy_file_range(a0, a1, a2, a3, a4, a5),
+        number::FADVISE64 => files::fadvise64(a0, a1, a2, a3),
+        number::FALLOCATE => files::fallocate(a0, a1, a2, a3),
+        number::CLOSE_RANGE => files::close_range(a0, a1, a2),
+        number::GETRLIMIT => limits::getrlimit(a0, a1),
+        number::SETRLIMIT => limits::setrlimit(a0, a1),
+        number::PRLIMIT64 => limits::prlimit64(a0, a1, a2, a3),
+        number::FSTAT => stat::fstat(a0, a1),
         number::FTRUNCATE => files::ftruncate(a0, a1),
         number::FSYNC | number::FDATASYNC => files::fsync(a0),
         number::SYNCFS => files::syncfs(a0),
@@ -200,9 +274,13 @@ fn dispatch(context: &mut UserContext) {
         number::MOUNT => mounts::mount(a0, a1, a2, a3, a4),
         number::UMOUNT2 => mounts::umount2(a0, a1),
         number::GETDENTS64 => files::getdents64(a0, a1, a2),
-        number::STAT => paths::stat(a0, a1),
-        number::LSTAT => paths::lstat(a0, a1),
-        number::NEWFSTATAT => paths::newfstatat(dirfd, a1, a2, a3),
+        number::STAT => stat::stat(a0, a1),
+        number::LSTAT => stat::lstat(a0, a1),
+        number::NEWFSTATAT => stat::newfstatat(dirfd, a1, a2, a3),
+        number::STATX => stat::statx(dirfd, a1, a2, a3, a4),
+        number::STATFS => stat::statfs(a0, a1),
+        number::FSTATFS => stat::fstatfs(a0, a1),
+        number::CHROOT => paths::chroot(a0),
         number::ACCESS => paths::access(a0, a1),
         number::FACCESSAT => paths::faccessat2(dirfd, a1, a2, 0),
         number::FACCESSAT2 => paths::faccessat2(dirfd, a1, a2, a3),
@@ -213,7 +291,8 @@ fn dispatch(context: &mut UserContext) {
         number::READLINKAT => paths::readlinkat(dirfd, a1, a2, a3),
         number::CHMOD => paths::chmod(a0, a1),
         number::FCHMOD => paths::fchmod(a0, a1),
-        number::FCHMODAT => paths::fchmodat(dirfd, a1, a2),
+        number::FCHMODAT => paths::fchmodat2(dirfd, a1, a2, 0),
+        number::FCHMODAT2 => paths::fchmodat2(dirfd, a1, a2, a3),
         number::CHOWN => paths::chown(a0, a1, a2),
         number::FCHOWN => paths::fchown(a0, a1, a2),
         number::LCHOWN => paths::lchown(a0, a1, a2),
@@ -221,6 +300,18 @@ fn dispatch(context: &mut UserContext) {
         number::UMASK => paths::umask(a0),
         number::UTIMENSAT => paths::utimensat(dirfd, a1, a2, a3),
         number::TRUNCATE => paths::truncate(a0, a1),
+        number::SETXATTR | number::GETXATTR | number::REMOVEXATTR => {
+            attributes::one(Target::Path(a0), a1)
+        }
+        number::LSETXATTR | number::LGETXATTR | number::LREMOVEXATTR => {
+            attributes::one(Target::Link(a0), a1)
+        }
+        number::FSETXATTR | number::FGETXATTR | number::FREMOVEXATTR => {
+            attributes::one(Target::Descriptor(a0), a1)
+        }
+        number::LISTXATTR => attributes::list(Target::Path(a0)),
+        number::LLISTXATTR => attributes::list(Target::Link(a0)),
+        number::FLISTXATTR => attributes::list(Target::Descriptor(a0)),
         number::MKDIR => names::mkdir(a0, a1),
         number::MKDIRAT => names::mkdirat(dirfd, a1, a2),
         number::RMDIR => names::rmdir(a0),
@@ -250,7 +341,7 @@ fn dispatch(context: &mut UserContext) {
         number::MSYNC => memory::msync(a0, a1, a2),
         number::MADVISE => memory::madvise(a0, a1, a2),
         number::FORK | number::VFORK => process::fork(context),
-        number::CLONE => process::clone(context, a0, a1),
+        number::CLONE => process::clone(context, a0, a1, a3),
         number::EXECVE => process::execve(context, a0, a1, a2),
         number::EXIT | number::EXIT_GROUP => process::exit(a0 as i32),
         number::WAIT4 => process::wait4(a0 as i64, a1, a2, a3),
@@ -279,9 +370,29 @@ fn dispatch(context: &mut UserContext) {
         number::PPOLL => poll::ppoll(a0, a1, a2, a3, a4),
         number::SELECT => poll::select(a0, a1, a2, a3, a4),
         number::PSELECT6 => poll::pselect6(a0, a1, a2, a3, a4, a5),
-        number::SCHED_YIELD => process::sched_yield(),
+        number::SCHED_YIELD => scheduling::sched_yield(),
+        number::SCHED_GETAFFINITY => scheduling::sched_getaffinity(a0, a1, a2),
+        number::SCHED_GETSCHEDULER => scheduling::sched_getscheduler(a0),
+        number::SCHED_GETPARAM => scheduling::sched_getparam(a0, a1),
+        number::SCHED_GET_PRIORITY_MAX => scheduling::priority_limit(a0, true),
+        number::SCHED_GET_PRIORITY_MIN => scheduling::priority_limit(a0, false),
+        number::GETPRIORITY => scheduling::getpriority(a0, a1),
+        number::SETPRIORITY => scheduling::setpriority(a0, a1, a2),
+        number::GETRUSAGE => usage::getrusage(a0, a1),
+        number::TIMES => usage::times(a0),
+        number::SYSINFO => usage::sysinfo(a0),
+        number::ALARM => timers::alarm(a0),
+        number::GETITIMER => timers::getitimer(a0, a1),
+        number::SETITIMER => timers::setitimer(a0, a1, a2),
+        number::TIMER_CREATE => timers::timer_create(a0, a1, a2),
+        number::TIMER_SETTIME => timers::timer_settime(a0, a1, a2, a3),
+        number::TIMER_GETTIME => timers::timer_gettime(a0, a1),
+        number::TIMER_GETOVERRUN => timers::timer_getoverrun(a0),
+        number::TIMER_DELETE => timers::timer_delete(a0),
+        number::PRCTL => process::prctl(a0, a1, a2, a3, a4),
         number::ARCH_PRCTL => process::arch_prctl(a0, a1),
         number::SET_TID_ADDRESS => process::getpid(),
+        number::FUTEX => futex::futex(a0, a1, a2, a3, a4, a5),
         number::GETRANDOM => process::getrandom(a0, a1, a2),
         number::RT_SIGACTION => signal::rt_sigaction(a0, a1, a2, a3),
         number::RT_SIGPROCMASK => signal::rt_sigprocmask(a0, a1, a2, a3),
@@ -290,7 +401,10 @@ fn dispatch(context: &mut UserContext) {
         number::RT_SIGSUSPEND => signal::rt_sigsuspend(a0, a1),
         number::PAUSE => signal::pause(),
         number::KILL => signal::kill(a0 as i32, a1),
+        number::SIGALTSTACK => signal::sigaltstack(context, a0, a1),
         number::UNAME => system::uname(a0),
+        number::SETHOSTNAME => system::set_name(&hostname::HOST, a0, a1),
+        number::SETDOMAINNAME => system::set_name(&hostname::DOMAIN, a0, a1),
         number::CLOCK_GETTIME => system::clock_gettime(a0, a1),
         number::CLOCK_GETRES => system::clock_getres(a0, a1),
         number::CLOCK_NANOSLEEP => system::clock_nanosleep(a0, a1, a2, a3),

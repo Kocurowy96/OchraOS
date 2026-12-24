@@ -15,7 +15,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ochra_frame::sync::IrqMutex;
 
@@ -27,7 +27,7 @@ use crate::pressure;
 use crate::sched::{Mutex, MutexGuard};
 
 /// Longest name of one entry (Linux's `NAME_MAX`).
-const NAME_MAX: usize = 255;
+pub const NAME_MAX: usize = 255;
 /// Longest path, with its NUL (Linux's `PATH_MAX`).
 pub const PATH_MAX: usize = 4096;
 /// Most symbolic links followed in one walk (Linux's `MAXSYMLINKS`).
@@ -123,6 +123,8 @@ impl Dentry {
 
 /// A filesystem attached somewhere in the tree.
 pub struct Mount {
+    /// Its number in `/proc/<pid>/mountinfo`, never used again.
+    id: u64,
     /// The filesystem's root directory.
     pub root: Arc<Dentry>,
     /// The filesystem type (`tmpfs`, `proc`…), and what was mounted (Linux's "source"), for
@@ -139,11 +141,58 @@ pub struct Mount {
     expiring: AtomicBool,
 }
 
+impl Mount {
+    fn new(new: NewMount, mountpoint: Option<(Arc<Mount>, Arc<Dentry>)>) -> Arc<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Arc::new(Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            root: Dentry::new("/", None, new.root),
+            kind: new.kind,
+            source: new.source,
+            read_only: new.read_only,
+            superblock: new.superblock,
+            mountpoint,
+            expiring: AtomicBool::new(false),
+        })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// What `statfs` reports.
+    pub fn space(&self) -> Space {
+        match &self.superblock {
+            Some(superblock) => superblock.space(),
+            None => crate::fs::memory_space(self.kind),
+        }
+    }
+}
+
+/// How large a filesystem is, and which one (`struct statfs`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Space {
+    /// The number that tells what kind it is (`include/uapi/linux/magic.h`).
+    pub magic: u64,
+    pub block_size: u32,
+    pub blocks: u64,
+    pub free_blocks: u64,
+    /// Free for programs that are not root.
+    pub available_blocks: u64,
+    /// Inodes, in filesystems with a fixed number of them.
+    pub files: u64,
+    pub free_files: u64,
+    pub id: [u32; 2],
+}
+
 /// One mounted filesystem as a whole (Linux's `struct super_block`), for the filesystems
 /// on a disk; the in-memory ones need none yet (`docs/vfs.md`).
 pub trait SuperBlock: Send + Sync {
     /// Writes everything changed to the disk (`syncfs`, before unmounting).
     fn sync(&self) -> Result<(), Errno>;
+
+    /// What `statfs` reports.
+    fn space(&self) -> Space;
 }
 
 /// What [`mount`] attaches.
@@ -168,8 +217,13 @@ impl NewMount {
     }
 }
 
-/// One line of the mount table (`/proc/mounts`).
+/// One line of the mount table (`/proc/<pid>/mounts` and `mountinfo`).
 pub struct MountInfo {
+    pub id: u64,
+    /// The mount it is attached to (for `/`: itself).
+    pub parent: u64,
+    /// The filesystem's device number.
+    pub device: u64,
     pub kind: &'static str,
     pub source: String,
     /// Where it is mounted.
@@ -193,15 +247,7 @@ pub struct Path {
 
 /// Makes a filesystem with root directory `inode` the root of the tree.
 pub(super) fn set_root(inode: InodeRef, kind: &'static str) {
-    let mount = Arc::new(Mount {
-        root: Dentry::new("/", None, inode),
-        kind,
-        source: String::from(kind),
-        read_only: false,
-        superblock: None,
-        mountpoint: None,
-        expiring: AtomicBool::new(false),
-    });
+    let mount = Mount::new(NewMount::memory(inode, kind), None);
     *ROOT.lock() = Some(Path {
         dentry: mount.root.clone(),
         mount,
@@ -225,15 +271,7 @@ pub fn replace_root(new: NewMount) -> Vec<(String, Errno)> {
             Some((at.absolute_name().ok()?, mount))
         })
         .collect();
-    let root_mount = Arc::new(Mount {
-        root: Dentry::new("/", None, new.root),
-        kind: new.kind,
-        source: new.source,
-        read_only: new.read_only,
-        superblock: new.superblock,
-        mountpoint: None,
-        expiring: AtomicBool::new(false),
-    });
+    let root_mount = Mount::new(new, None);
     *ROOT.lock() = Some(Path {
         dentry: root_mount.root.clone(),
         mount: root_mount,
@@ -258,9 +296,15 @@ pub fn replace_root(new: NewMount) -> Vec<(String, Errno)> {
     failed
 }
 
-/// `/`.
+/// `/`, the top of the tree.
 pub fn root() -> Path {
     ROOT.lock().clone().expect("the root is mounted at boot")
+}
+
+/// `/` as the current process sees it (`chroot`): where its absolute paths start, and where
+/// `..` stops.
+fn own_root() -> Path {
+    crate::process::current().map_or_else(root, |process| process.root.lock().clone())
 }
 
 /// Attaches `new` on the directory `at`. Its root must be a directory too (Linux's
@@ -269,15 +313,7 @@ pub fn mount(at: &Path, new: NewMount) -> Result<(), Errno> {
     if !at.metadata().is_directory() || !new.root.metadata().is_directory() {
         return Err(ENOTDIR);
     }
-    let mount = Arc::new(Mount {
-        root: Dentry::new("/", None, new.root),
-        kind: new.kind,
-        source: new.source,
-        read_only: new.read_only,
-        superblock: new.superblock,
-        mountpoint: Some((at.mount.clone(), at.dentry.clone())),
-        expiring: AtomicBool::new(false),
-    });
+    let mount = Mount::new(new, Some((at.mount.clone(), at.dentry.clone())));
     MOUNTS.lock().push(mount);
     Ok(())
 }
@@ -337,31 +373,30 @@ pub fn unmount(path: &Path, how: Unmount) -> Result<(), Errno> {
     Ok(())
 }
 
-/// Every mount, `/` first, in mount order (`/proc/mounts`).
+/// Every mount below the caller's root, `/` first, in mount order.
 pub fn mounts() -> Vec<MountInfo> {
-    let root = root();
-    let mut all = alloc::vec![MountInfo {
-        kind: root.mount.kind,
-        source: root.mount.source.clone(),
-        at: String::from("/"),
-        read_only: root.mount.read_only,
-    }];
-    let mounts = MOUNTS.lock().clone();
-    for mount in mounts {
-        let at = Path {
+    let mut mounts = alloc::vec![root().mount];
+    mounts.extend(MOUNTS.lock().iter().cloned());
+    let info = |mount: Arc<Mount>| {
+        let place = Path {
             dentry: mount.root.clone(),
             mount: mount.clone(),
         };
-        if let Ok(name) = at.absolute_name() {
-            all.push(MountInfo {
-                kind: mount.kind,
-                source: mount.source.clone(),
-                at: name,
-                read_only: mount.read_only,
-            });
-        }
-    }
-    all
+        let name = place.name_and_state();
+        (!name.removed && !name.unreachable).then(|| MountInfo {
+            id: mount.id,
+            parent: match &mount.mountpoint {
+                Some((parent, _)) => parent.id,
+                None => mount.id,
+            },
+            device: mount.root.metadata().device,
+            kind: mount.kind,
+            source: mount.source.clone(),
+            at: name.text,
+            read_only: mount.read_only,
+        })
+    };
+    mounts.into_iter().filter_map(info).collect()
 }
 
 /// The mount attached at `path`, if any.
@@ -406,7 +441,36 @@ fn components(path: &str) -> Result<Vec<String>, Errno> {
     Ok(parts)
 }
 
+/// A path's name, and what `getcwd` and procfs need to know about it.
+struct Name {
+    text: String,
+    /// It, or a directory on the way, has been removed.
+    removed: bool,
+    /// It is not below the caller's root (a program changed its root, but not its current
+    /// directory): the name is that from the top of the tree.
+    unreachable: bool,
+}
+
 impl Path {
+    /// A place for `inode` that is nowhere in the tree.
+    pub(super) fn outside(inode: InodeRef) -> Path {
+        let mount = Mount::new(NewMount::memory(inode, "pipefs"), None);
+        Path {
+            dentry: mount.root.clone(),
+            mount,
+        }
+    }
+
+    /// Whether it is the root of the mount it is in.
+    pub fn is_mount_root(&self) -> bool {
+        Arc::ptr_eq(&self.dentry, &self.mount.root)
+    }
+
+    /// Whether both are the same directory in the same mount.
+    fn is(&self, other: &Path) -> bool {
+        Arc::ptr_eq(&self.mount, &other.mount) && Arc::ptr_eq(&self.dentry, &other.dentry)
+    }
+
     pub fn inode(&self) -> &InodeRef {
         &self.dentry.inode
     }
@@ -493,13 +557,10 @@ impl Path {
             return Err(ENAMETOOLONG);
         }
         let trailing_slash = path.ends_with('/');
-        let start = if path.starts_with('/') {
-            root()
-        } else {
-            self.clone()
-        };
+        let root = own_root();
+        let start = if path.starts_with('/') { &root } else { self };
         let follow_last = last == Walk::Follow || trailing_slash;
-        let found = walk_components(start, components(path)?, follow_last, credentials)?;
+        let found = walk_components(start, &root, components(path)?, follow_last, credentials)?;
         if trailing_slash && !found.metadata().is_directory() {
             return Err(ENOTDIR);
         }
@@ -514,21 +575,18 @@ impl Path {
         if path.len() >= PATH_MAX {
             return Err(ENAMETOOLONG);
         }
-        let start = if path.starts_with('/') {
-            root()
-        } else {
-            self.clone()
-        };
+        let root = own_root();
+        let start = if path.starts_with('/') { &root } else { self };
         let mut parts = components(path)?;
         let Some(name) = (!parts.is_empty()).then(|| parts.remove(0)) else {
             // `/` itself.
             return Ok(Parent {
-                directory: start,
+                directory: start.clone(),
                 name: String::from("."),
                 trailing_slash: true,
             });
         };
-        let directory = walk_components(start, parts, true, credentials)?;
+        let directory = walk_components(start, &root, parts, true, credentials)?;
         if !directory.metadata().is_directory() {
             return Err(ENOTDIR);
         }
@@ -539,33 +597,41 @@ impl Path {
         })
     }
 
-    /// The absolute path of this place (`getcwd`); `ENOENT` once it has been removed.
+    /// The absolute path of this place (`getcwd`); `ENOENT` once it has been removed. A place
+    /// outside the caller's root is marked, as on Linux.
     pub fn absolute_name(&self) -> Result<String, Errno> {
-        match self.name_and_state() {
-            (name, false) => Ok(name),
-            (_, true) => Err(ENOENT),
+        let name = self.name_and_state();
+        if name.removed {
+            return Err(ENOENT);
         }
+        Ok(if name.unreachable {
+            alloc::format!("(unreachable){}", name.text)
+        } else {
+            name.text
+        })
     }
 
     /// The same for showing it (`/proc/<pid>/maps`, `exe`): what was removed is marked, as
     /// Linux does.
     pub fn shown_name(&self) -> String {
-        let (mut name, removed) = self.name_and_state();
-        if removed {
-            name.push_str(" (deleted)");
+        let mut name = self.name_and_state();
+        if name.removed {
+            name.text.push_str(" (deleted)");
         }
-        name
+        name.text
     }
 
-    /// The absolute path, and whether it, or a directory on the way, has been removed.
-    fn name_and_state(&self) -> (String, bool) {
+    fn name_and_state(&self) -> Name {
+        let root = own_root();
         let mut names = Vec::new();
         let mut removed = false;
+        let mut unreachable = false;
         let mut path = self.clone();
-        loop {
+        while !path.is(&root) {
             removed |= path.dentry.removed.load(Ordering::Relaxed);
             let parent = path.parent();
             if Arc::ptr_eq(&parent.dentry, &path.dentry) {
+                unreachable = true;
                 break;
             }
             // At a mount's root, the name is that of the mount point.
@@ -584,15 +650,15 @@ impl Path {
             names.push(named.dentry.name.lock().clone());
             path = parent;
         }
-        if names.is_empty() {
-            return (String::from("/"), removed);
+        let mut text: String = names.iter().rev().flat_map(|name| ["/", name]).collect();
+        if text.is_empty() {
+            text.push('/');
         }
-        let name = names.iter().rev().fold(String::new(), |mut all, name| {
-            all.push('/');
-            all.push_str(name);
-            all
-        });
-        (name, removed)
+        Name {
+            text,
+            removed,
+            unreachable,
+        }
     }
 
     /// Whether this directory may get or lose entries: a directory, writable and searchable.
@@ -733,14 +799,16 @@ impl Path {
     }
 }
 
-/// Walks `parts` (last first) from `start`.
+/// Walks `parts` (last first) from `start`; `root` is where absolute links start, and has no
+/// parent.
 fn walk_components(
-    start: Path,
+    start: &Path,
+    root: &Path,
     mut parts: Vec<String>,
     follow_last: bool,
     credentials: &Credentials,
 ) -> Result<Path, Errno> {
-    let mut current = start;
+    let mut current = start.clone();
     let mut links = 0;
     while let Some(name) = parts.pop() {
         let metadata = current.metadata();
@@ -751,7 +819,9 @@ fn walk_components(
         match name.as_str() {
             "." => continue,
             ".." => {
-                current = current.parent();
+                if !current.is(root) {
+                    current = current.parent();
+                }
                 continue;
             }
             _ => {}
@@ -763,6 +833,10 @@ fn walk_components(
             if links > MAX_LINKS {
                 return Err(ELOOP);
             }
+            if let Some(place) = next.inode().follow() {
+                current = place?;
+                continue;
+            }
             let target = next.inode().readlink()?;
             if target.is_empty() {
                 return Err(ENOENT);
@@ -772,7 +846,7 @@ fn walk_components(
             // the root.
             parts.append(&mut components(&target)?);
             if target.starts_with('/') {
-                current = root();
+                current = root.clone();
             }
             continue;
         }
@@ -822,14 +896,25 @@ fn lock_pair<'a>(
     }
 }
 
-/// `rename`: moves `old_name` in `old_directory` to `new_name` in `new_directory`, replacing
-/// what is there if allowed (unless `no_replace`).
+/// What `rename` does with what is at the new name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Rename {
+    /// Replaces it, if that is allowed.
+    Replace,
+    /// Fails with `EEXIST` (`RENAME_NOREPLACE`).
+    Keep,
+    /// Gives it the old name (`RENAME_EXCHANGE`); there must be something.
+    Exchange,
+}
+
+/// `rename`: moves `old_name` in `old_directory` to `new_name` in `new_directory`; `how` says
+/// what happens to what is there.
 pub fn rename(
     old_directory: &Path,
     old_name: &str,
     new_directory: &Path,
     new_name: &str,
-    no_replace: bool,
+    how: Rename,
     credentials: &Credentials,
 ) -> Result<(), Errno> {
     let old_metadata = old_directory.check_writable_directory(credentials)?;
@@ -859,7 +944,7 @@ pub fn rename(
     let source = old_directory.dentry.lookup_locked(old_name)?;
     let target = match new_directory.dentry.lookup_locked(new_name) {
         Ok(target) => Some(target),
-        Err(ENOENT) => None,
+        Err(ENOENT) if how != Rename::Exchange => None,
         Err(error) => return Err(error),
     };
     may_delete(&old_metadata, &source_metadata, credentials)?;
@@ -873,7 +958,7 @@ pub fn rename(
             // Two names of one file: nothing to do (POSIX).
             return Ok(());
         }
-        if no_replace {
+        if how == Rename::Keep {
             return Err(EEXIST);
         }
         let target_metadata = target.metadata();
@@ -881,19 +966,31 @@ pub fn rename(
             source_metadata.is_directory(),
             target_metadata.is_directory(),
         ) {
+            _ if how == Rename::Exchange => {}
             (true, false) => return Err(ENOTDIR),
             (false, true) => return Err(EISDIR),
             _ => {}
         }
         may_delete(&new_metadata, &target_metadata, credentials)?;
-        if new_directory.is_mount_point(target) || source.is_within(target) {
+        if new_directory.is_mount_point(target) {
             return Err(EBUSY);
+        }
+        if source.is_within(target) {
+            // Exchanged, the target would be inside itself.
+            return Err(if how == Rename::Exchange {
+                EINVAL
+            } else {
+                EBUSY
+            });
         }
     }
     // A directory that changes parent gets a new `..`: that writes the directory itself.
     if source_metadata.is_directory() && !Arc::ptr_eq(&old_directory.dentry, &new_directory.dentry)
     {
         may_access(&source_metadata, credentials, Access::WRITE)?;
+    }
+    if let (Rename::Exchange, Some(target)) = (how, &target) {
+        return exchange(old_directory, &source, new_directory, target);
     }
     old_directory
         .inode()
@@ -913,5 +1010,32 @@ pub fn rename(
     touch_directory(old_directory.inode());
     touch_directory(new_directory.inode());
     touch_changed(&source.inode);
+    Ok(())
+}
+
+/// The end of [`rename`] with [`Rename::Exchange`], when everything is checked and locked.
+fn exchange(
+    old_directory: &Path,
+    source: &Arc<Dentry>,
+    new_directory: &Path,
+    target: &Arc<Dentry>,
+) -> Result<(), Errno> {
+    let old_name = source.name.lock().clone();
+    let new_name = target.name.lock().clone();
+    old_directory
+        .inode()
+        .exchange(&old_name, new_directory.inode(), &new_name)?;
+    for (dentry, directory, name) in [
+        (source, new_directory, new_name),
+        (target, old_directory, old_name),
+    ] {
+        *dentry.parent.lock() = Some(directory.dentry.clone());
+        let mut children = directory.dentry.children.lock();
+        children.insert(name.clone(), Arc::downgrade(dentry));
+        drop(children);
+        *dentry.name.lock() = name;
+        touch_directory(directory.inode());
+        touch_changed(&dentry.inode);
+    }
     Ok(())
 }

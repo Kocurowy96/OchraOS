@@ -25,20 +25,25 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use log::debug;
+use ochra_frame::mm::FRAME_SIZE;
+use ochra_frame::mm::frames::Reserve;
 use ochra_frame::sync::IrqMutex;
 use ochra_frame::task::{self, Task};
 use ochra_frame::user_mode::UserContext;
 
+use crate::cpu_time::Split;
 use crate::errno::{EACCES, EAGAIN, ECHILD, ENOMEM, EPERM, ESRCH, Errno};
 use crate::exec::{Strings, load_program};
 use crate::file::FdTable;
-use crate::memory::{AddressSpace, Memory};
+use crate::limits::Limits;
+use crate::memory::{AddressSpace, FaultError, Memory, Touch};
 use crate::pressure;
 use crate::sched::{self, WaitQueue};
 use crate::signal::{self, SIGCHLD, Signals};
+use crate::timers::{self, Timers};
 use crate::tty::Tty;
 use crate::vfs::{self, Credentials};
 
@@ -72,8 +77,14 @@ pub struct Process {
     pub environment: IrqMutex<Arc<Strings>>,
     /// The program's path, for the log.
     name: IrqMutex<String>,
+    /// The name that `ps` shows.
+    command: IrqMutex<String>,
     /// The current directory.
     pub cwd: IrqMutex<vfs::Path>,
+    /// What `/` means to the process (`chroot`).
+    pub root: IrqMutex<vfs::Path>,
+    /// How much of some things it may use (`ulimit`).
+    pub limits: IrqMutex<Limits>,
     /// Who the process is, for permission checks; everyone is root until there are users.
     pub credentials: IrqMutex<Credentials>,
     /// Permission bits taken away from new files (`umask`).
@@ -88,8 +99,60 @@ pub struct Process {
     /// Woken when a child exits (`wait4` waits here).
     children_changed: WaitQueue,
     pub signals: IrqMutex<Signals>,
+    /// The alarms it has set, and other timers.
+    pub timers: IrqMutex<Timers>,
+    /// Whether it ever set one on its CPU time: only then the tick looks for them.
+    pub has_cpu_timers: AtomicBool,
+    /// How polite it is to others, from -20 to 19 (`nice`). Kept for the program; the
+    /// scheduler treats everyone the same so far.
+    pub nice: AtomicI32,
+    /// The signal it wants when its parent ends (`PR_SET_PDEATHSIG`); 0: none.
+    pub parent_death_signal: AtomicU8,
+    /// Whether others of the same user may look into it (`PR_SET_DUMPABLE`).
+    pub dumpable: AtomicBool,
+    /// It gave up getting more rights through `execve`, for good (`PR_SET_NO_NEW_PRIVS`).
+    pub no_new_privileges: AtomicBool,
+    accounts: IrqMutex<Accounts>,
+    /// Page faults that were no mistake: a page came, or was copied.
+    pub faults: AtomicU64,
+    /// The most memory it was seen to have, in bytes.
+    largest_memory: AtomicU64,
     /// The process's task (thread), for signals to wake it.
     task: IrqMutex<Weak<Task>>,
+}
+
+/// What a process has used so far (`getrusage`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+    pub time: Split,
+    pub faults: u64,
+    /// The most memory it had, in bytes.
+    pub largest_memory: u64,
+    /// How often it left the CPU by itself, and how often it had to.
+    pub waits: u64,
+    pub preemptions: u64,
+}
+
+impl Usage {
+    /// Adds what another process used. Memory does not add up: the larger one counts.
+    pub fn add(&mut self, other: &Self) {
+        self.time.user += other.time.user;
+        self.time.system += other.time.system;
+        self.faults += other.faults;
+        self.largest_memory = self.largest_memory.max(other.largest_memory);
+        self.waits += other.waits;
+        self.preemptions += other.preemptions;
+    }
+}
+
+#[derive(Default)]
+struct Accounts {
+    /// The last answer to "how much time so far": see [`Split::next`].
+    time: Split,
+    /// Everything, once the process has ended.
+    last: Option<Usage>,
+    /// What the children used that it has waited for, and theirs.
+    children: Usage,
 }
 
 /// Job control state.
@@ -147,6 +210,18 @@ impl Process {
         self.name.lock().clone()
     }
 
+    /// The name that `ps` shows.
+    pub fn command(&self) -> String {
+        self.command.lock().clone()
+    }
+
+    /// Changes it: to the name of the program just started, or to what the program wants
+    /// (`PR_SET_NAME`). At most 15 bytes are kept (Linux's `TASK_COMM_LEN` with the NUL).
+    pub fn set_command(&self, name: &str) {
+        let kept = String::from(&name[..name.floor_char_boundary(15)]);
+        *self.command.lock() = kept;
+    }
+
     pub fn group(&self) -> u32 {
         self.group.load(Ordering::Relaxed)
     }
@@ -163,6 +238,49 @@ impl Process {
     /// The address space; `ESRCH` once the process has exited (it never runs then).
     pub fn space(&self) -> Result<Arc<AddressSpace>, Errno> {
         self.space.lock().clone().ok_or(ESRCH)
+    }
+
+    /// The CPU time it has used.
+    pub fn cpu_time(&self) -> Split {
+        self.usage_now().time
+    }
+
+    /// Everything it has used.
+    pub fn usage(&self) -> Usage {
+        self.note_memory();
+        self.usage_now()
+    }
+
+    fn usage_now(&self) -> Usage {
+        // Before the lock: this takes others.
+        let reading = self.task().map(|task| sched::time_of(&task));
+        let mut accounts = self.accounts.lock();
+        if let Some(last) = accounts.last {
+            return last;
+        }
+        let reading = reading.unwrap_or_default();
+        accounts.time = accounts.time.next(&reading);
+        Usage {
+            time: accounts.time,
+            faults: self.faults.load(Ordering::Relaxed),
+            largest_memory: self.largest_memory.load(Ordering::Relaxed),
+            waits: reading.waits,
+            preemptions: reading.preemptions,
+        }
+    }
+
+    /// What its children used, as far as it has waited for them, and theirs.
+    pub fn children_usage(&self) -> Usage {
+        self.accounts.lock().children
+    }
+
+    /// Looks how much memory it has now, for the largest amount. Called when somebody asks,
+    /// and before the memory goes: a peak in between that is over goes unnoticed.
+    fn note_memory(&self) {
+        if let Ok(space) = self.space() {
+            let bytes = space.tables.resident() * FRAME_SIZE;
+            self.largest_memory.fetch_max(bytes, Ordering::Relaxed);
+        }
     }
 
     /// The process's task, while it exists.
@@ -186,7 +304,10 @@ impl Process {
             arguments: IrqMutex::new(Arc::new(Strings::default())),
             environment: IrqMutex::new(Arc::new(Strings::default())),
             name: IrqMutex::new(name),
+            command: IrqMutex::new(String::new()),
             cwd: IrqMutex::new(vfs::root()),
+            root: IrqMutex::new(vfs::root()),
+            limits: IrqMutex::new(Limits::new()),
             credentials: IrqMutex::new(Credentials::root()),
             umask: AtomicU32::new(0o022),
             space: IrqMutex::new(Some(space)),
@@ -195,6 +316,15 @@ impl Process {
             orphan: AtomicBool::new(false),
             children_changed: WaitQueue::new(),
             signals: IrqMutex::new(Signals::new()),
+            timers: IrqMutex::new(Timers::default()),
+            has_cpu_timers: AtomicBool::new(false),
+            nice: AtomicI32::new(0),
+            parent_death_signal: AtomicU8::new(0),
+            dumpable: AtomicBool::new(true),
+            no_new_privileges: AtomicBool::new(false),
+            accounts: IrqMutex::new(Accounts::default()),
+            faults: AtomicU64::new(0),
+            largest_memory: AtomicU64::new(0),
             task: IrqMutex::new(Weak::new()),
         }
     }
@@ -231,6 +361,7 @@ pub fn spawn(
     )?;
     let process = Process::new(0, 0, 0, String::from(path), image.space.clone());
     *process.files.lock() = files;
+    process.set_command(path.rsplit('/').next().unwrap_or(path));
     *process.executable.lock() = image.executable;
     *process.arguments.lock() = image.arguments;
     *process.environment.lock() = image.environment;
@@ -264,7 +395,14 @@ pub fn set_init(process: &Process) {
 ///
 /// `EAGAIN` when there are as many processes as there may be, `ENOMEM` when memory is short,
 /// as on Linux; nothing has changed then.
-pub fn fork(parent: &Arc<Process>, context: &UserContext) -> Result<u32, Errno> {
+///
+/// The child finds its ID at `id_address` in its own memory, if one is given. As on Linux,
+/// nobody is told when it cannot be written there.
+pub fn fork(
+    parent: &Arc<Process>,
+    context: &UserContext,
+    id_address: Option<u64>,
+) -> Result<u32, Errno> {
     if TABLE.lock().len() >= pressure::process_limit() {
         return Err(EAGAIN);
     }
@@ -280,12 +418,27 @@ pub fn fork(parent: &Arc<Process>, context: &UserContext) -> Result<u32, Errno> 
     *child.arguments.lock() = parent.arguments.lock().clone();
     *child.environment.lock() = parent.environment.lock().clone();
     *child.files.lock() = parent.files.lock().clone();
+    *child.command.lock() = parent.command.lock().clone();
     *child.cwd.lock() = parent.cwd.lock().clone();
+    *child.root.lock() = parent.root.lock().clone();
+    *child.limits.lock() = parent.limits.lock().clone();
     *child.credentials.lock() = parent.credentials.lock().clone();
     child
         .umask
         .store(parent.umask.load(Ordering::Relaxed), Ordering::Relaxed);
+    child
+        .nice
+        .store(parent.nice.load(Ordering::Relaxed), Ordering::Relaxed);
+    for (of_child, of_parent) in [
+        (&child.dumpable, &parent.dumpable),
+        (&child.no_new_privileges, &parent.no_new_privileges),
+    ] {
+        of_child.store(of_parent.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
     *child.signals.lock() = parent.signals.lock().for_child();
+    if let Some(address) = id_address {
+        let _ = store(&*child.space()?, address, &child.id.to_le_bytes(), reserve);
+    }
     let child = Arc::new(child);
     let Some(task) = sched::fork_task(tables, context, child.clone(), reserve) else {
         release(&*child.space()?);
@@ -293,6 +446,28 @@ pub fn fork(parent: &Arc<Process>, context: &UserContext) -> Result<u32, Errno> 
     };
     start(&child, task);
     Ok(child.id)
+}
+
+/// Writes `bytes` into the memory of a process that does not run yet, as if it did so itself:
+/// a page it still shares with its parent is copied first.
+fn store(
+    space: &AddressSpace,
+    mut address: u64,
+    mut bytes: &[u8],
+    reserve: Reserve,
+) -> Result<(), FaultError> {
+    while !bytes.is_empty() {
+        let in_page = (FRAME_SIZE - address % FRAME_SIZE) as usize;
+        let (now, rest) = bytes.split_at(in_page.min(bytes.len()));
+        space.fault(address, Touch::Write, reserve)?;
+        space
+            .tables
+            .write_bytes(address, now)
+            .map_err(|_| FaultError::NotMapped)?;
+        address = address.wrapping_add(now.len() as u64);
+        bytes = rest;
+    }
+    Ok(())
 }
 
 /// `execve`: replaces the program of the current process. On success the caller's context
@@ -309,8 +484,12 @@ pub fn exec(
     let credentials = process.credentials.lock().clone();
     let image = load_program(&cwd, &credentials, path, arguments, environment)?;
     // From here on nothing can fail: the old program is gone.
+    process.note_memory();
+    timers::delete_all(process, true);
+    process.dumpable.store(true, Ordering::Relaxed);
     let old = process.space.lock().replace(image.space.clone());
     *process.name.lock() = String::from(path);
+    process.set_command(path.rsplit('/').next().unwrap_or(path));
     *process.executable.lock() = image.executable;
     *process.arguments.lock() = image.arguments;
     *process.environment.lock() = image.environment;
@@ -367,6 +546,9 @@ pub fn exit(process: Arc<Process>, exit: Exit) -> ! {
     // Closing the files may wake others (a pipe's other end), so not under the lock.
     let files = core::mem::take(&mut *process.files.lock());
     drop(files);
+    timers::delete_all(&process, false);
+    let usage = process.usage();
+    process.accounts.lock().last = Some(usage);
     // Before the parent hears of it, as on Linux: it may count on having the memory back.
     let space = process.space.lock().take();
     task::leave_space();
@@ -377,6 +559,7 @@ pub fn exit(process: Arc<Process>, exit: Exit) -> ! {
 
     let init = INIT.load(Ordering::Relaxed);
     let mut orphaned = Vec::new();
+    let mut to_tell = Vec::new();
     let parent = {
         let mut table = TABLE.lock();
         let mut orphans_exited = false;
@@ -387,6 +570,10 @@ pub fn exit(process: Arc<Process>, exit: Exit) -> ! {
                 continue;
             }
             children.push(child_id);
+            let signal = child.parent_death_signal.load(Ordering::Relaxed);
+            if signal != 0 {
+                to_tell.push((child.clone(), signal));
+            }
             child.parent.store(init, Ordering::Relaxed);
             if init == 0 {
                 child.orphan.store(true, Ordering::Relaxed);
@@ -416,6 +603,9 @@ pub fn exit(process: Arc<Process>, exit: Exit) -> ! {
         }
         parent
     };
+    for (child, signal) in to_tell {
+        signal::send(&child, signal, signal::from_user(&process));
+    }
     // Groups this exit orphaned, with stopped members: they would stay stopped forever, so
     // they get `SIGHUP` (which usually ends them) and `SIGCONT` (POSIX, `man 2 _exit`).
     for group in orphaned {
@@ -424,7 +614,7 @@ pub fn exit(process: Arc<Process>, exit: Exit) -> ! {
     }
     match parent {
         Some(parent) => {
-            signal::send(&parent, SIGCHLD, signal::child_info(id, exit));
+            signal::send(&parent, SIGCHLD, signal::child_info(&process, exit));
             parent.children_changed.wake_all();
         }
         None => KERNEL_CHILDREN.wake_all(),
@@ -450,7 +640,8 @@ pub struct WaitFor {
 }
 
 /// `wait4`: waits for a child of `process` that matches `selector` to exit (or stop or
-/// continue, if `also` asks), and returns its ID and status word. An exited child is removed
+/// continue, if `also` asks), and returns its ID, its status word, and what it and its own
+/// children used. An exited child is removed
 /// from the table. With `no_hang`, returns `None` at once if nothing happened. A signal ends
 /// the wait (`ERESTARTSYS`).
 pub fn wait(
@@ -458,7 +649,7 @@ pub fn wait(
     selector: Selector,
     also: WaitFor,
     no_hang: bool,
-) -> Result<Option<(u32, u32)>, Errno> {
+) -> Result<Option<(u32, u32, Usage)>, Errno> {
     process.children_changed.wait_interruptible(|| {
         let mut table = TABLE.lock();
         let matches = |child: &Process| {
@@ -477,7 +668,7 @@ pub fn wait(
             }
             any = true;
             if let Some(exit) = child.exit() {
-                found = Some((child.id, exit.wait_status(), true));
+                found = Some((child.clone(), exit.wait_status(), true));
                 break;
             }
             let mut job = child.job.lock();
@@ -488,15 +679,18 @@ pub fn wait(
                 _ => continue,
             };
             job.report = None;
-            found = Some((child.id, status, false));
+            found = Some((child.clone(), status, false));
             break;
         }
         match found {
-            Some((id, status, exited)) => {
+            Some((child, status, exited)) => {
+                let mut usage = child.usage();
+                usage.add(&child.children_usage());
                 if exited {
-                    table.remove(&id);
+                    table.remove(&child.id);
+                    process.accounts.lock().children.add(&usage);
                 }
-                Some(Ok(Some((id, status))))
+                Some(Ok(Some((child.id, status, usage))))
             }
             None if !any => Some(Err(ECHILD)),
             None if no_hang => Some(Ok(None)),
@@ -518,7 +712,7 @@ pub fn stop(process: &Arc<Process>, signal: u8) {
         process.id,
         process.name()
     );
-    notify_parent(process, signal::child_stopped(process.id, Some(signal)));
+    notify_parent(process, signal::child_stopped(process, Some(signal)));
     // Not interruptible: other signals wait until `SIGCONT`; only `SIGKILL` ends a stop.
     process.resumed.wait_until(|| {
         let stopped = process.job.lock().stopped;
@@ -540,7 +734,7 @@ pub fn resume(process: &Process) {
     if was_stopped {
         debug!("process {} ({}) continued", process.id, process.name());
         process.resumed.wake_all();
-        notify_parent(process, signal::child_stopped(process.id, None));
+        notify_parent(process, signal::child_stopped(process, None));
     }
 }
 

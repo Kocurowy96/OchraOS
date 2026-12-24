@@ -44,10 +44,10 @@ pub fn spawn_tasks() {
             log::info!("self-test lock contention: ok ({total} locks by {TASKS} tasks)");
             CHECKED.store(true, Ordering::Release);
         }
-        sched::exit_current()
+        super::end_background_task()
     }
     for _ in 0..TASKS {
-        sched::spawn("lock contention", contend);
+        super::start_in_background("lock contention", contend);
     }
 }
 

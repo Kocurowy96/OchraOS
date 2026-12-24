@@ -104,6 +104,9 @@ pub struct Inode {
     pub gid: u32,
     pub links: u32,
     pub size: u64,
+    /// The room its data takes, in units of 512 bytes (`st_blocks`): for a compressed file,
+    /// what is on the disk.
+    pub sectors: u64,
     /// The only time EROFS stores.
     pub modified: Time,
     /// For a device node: its number, encoded as in `st_rdev`.
@@ -213,6 +216,12 @@ impl Inode {
             3 => Layout::Compressed { compact: true },
             _ => return Err(Error::Unsupported("an unknown data layout")),
         };
+        let blocks = match layout {
+            // For these the field counts the blocks of compressed data.
+            Layout::Compressed { .. } => u64::from(place),
+            _ => size.div_ceil(superblock.block_size.get()),
+        };
+        let sectors = blocks.saturating_mul(superblock.block_size.get() / 512);
         let is_device = matches!(file_type, FileType::CharacterDevice | FileType::BlockDevice);
         Ok(Self {
             nid,
@@ -222,6 +231,7 @@ impl Inode {
             gid,
             links,
             size,
+            sectors,
             modified,
             device: if is_device { u64::from(place) } else { 0 },
             layout,

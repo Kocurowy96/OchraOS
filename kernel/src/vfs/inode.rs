@@ -16,7 +16,7 @@ use ochra_frame::mm::frames::Frame;
 
 use super::mode;
 use super::{PageCache, Path};
-use crate::errno::{EINVAL, ENOTDIR, EPERM, Errno};
+use crate::errno::{EINVAL, ENOTDIR, EOPNOTSUPP, EPERM, Errno};
 use crate::file::File;
 
 /// A point in time: seconds and nanoseconds since 1970 (UTC).
@@ -53,13 +53,21 @@ pub struct Metadata {
     pub group: u32,
     pub links: u32,
     pub size: u64,
+    /// How much room the contents take, in 512-byte units (`st_blocks`): less than the size
+    /// when there are holes.
+    pub blocks: u64,
     /// For a device node: the device's number.
     pub rdev: u64,
     pub accessed: Timestamp,
     pub modified: Timestamp,
     /// Last change of the inode itself (metadata or contents).
     pub changed: Timestamp,
+    /// When the file was made, for filesystems that keep it (`statx`).
+    pub created: Option<Timestamp>,
 }
+
+/// The block size that `st_blksize` suggests for reading and writing.
+pub const BLOCK_SIZE: u32 = 4096;
 
 impl Metadata {
     pub fn file_type(&self) -> u32 {
@@ -80,8 +88,6 @@ impl Metadata {
 
     /// `struct stat` on x86-64: 144 bytes.
     pub fn to_stat(self) -> [u8; 144] {
-        /// The block size `st_blksize` suggests for I/O.
-        const BLOCK: u64 = 4096;
         let mut bytes = [0; 144];
         let mut put = |offset: usize, value: u64| {
             bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
@@ -91,8 +97,8 @@ impl Metadata {
         put(16, u64::from(self.links));
         put(40, self.rdev);
         put(48, self.size);
-        put(56, BLOCK);
-        put(64, self.size.div_ceil(512)); // st_blocks, in 512-byte units
+        put(56, u64::from(BLOCK_SIZE));
+        put(64, self.blocks);
         for (offset, time) in [
             (72, self.accessed),
             (88, self.modified),
@@ -123,6 +129,10 @@ pub enum NewNode {
     CharacterDevice(u64),
     /// A block device node with this device number.
     BlockDevice(u64),
+    /// A named pipe (`crate::pipe`).
+    Fifo,
+    /// A socket's name. Nothing can be connected to it yet.
+    Socket,
 }
 
 /// One entry from [`Inode::read_directory`].
@@ -205,10 +215,30 @@ pub trait Inode: Send + Sync {
         Err(EINVAL)
     }
 
+    /// For a link in procfs that leads to a file itself rather than to a name (such as
+    /// `/proc/<pid>/fd/3`, whose file may have been removed, or never had a name): the file's
+    /// place. A walk that follows the link goes on from there (Linux's `nd_jump_link`).
+    fn follow(&self) -> Option<Result<Path, Errno>> {
+        None
+    }
+
     /// For filesystems that make their own open files (procfs): the file for an `open` of
     /// this inode at `path`. `None` (the default) lets the VFS open it as usual.
     fn open(&self, _path: &Path, _access_mode: u32) -> Option<Result<Arc<dyn File>, Errno>> {
         None
+    }
+
+    /// Swaps `old` in this directory with `new` in `new_parent` (`RENAME_EXCHANGE`): both
+    /// exist, and may be of any kind. `EINVAL` from a filesystem that cannot.
+    fn exchange(&self, _old: &str, _new_parent: &Arc<dyn Inode>, _new: &str) -> Result<(), Errno> {
+        Err(EINVAL)
+    }
+
+    /// The first byte from `offset` (inside the file) on that is data, or with `hole`, that is
+    /// in a hole; `size` counts as a hole. A filesystem that does not know says that all is
+    /// data (Linux's `generic_file_llseek`).
+    fn seek_data(&self, offset: u64, size: u64, hole: bool) -> Result<u64, Errno> {
+        Ok(if hole { size } else { offset })
     }
 
     /// A regular file's cached pages.
@@ -224,6 +254,12 @@ pub trait Inode: Send + Sync {
     /// part way, and the write is then short.
     fn reserve(&self, _offset: u64, length: u64) -> Result<u64, Errno> {
         Ok(length)
+    }
+
+    /// Sets room aside for `length` bytes at `offset`, where there is none yet (`fallocate`),
+    /// or fails with `ENOSPC`. The caller holds the page cache's write lock and sets the size.
+    fn allocate(&self, _offset: u64, _length: u64) -> Result<(), Errno> {
+        Err(EOPNOTSUPP)
     }
 
     /// Fills `frame` with page `index` of the file, for the page cache. Without a backing

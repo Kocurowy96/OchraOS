@@ -19,6 +19,21 @@
 #define DEVICE makedev(8, 19)
 #include "tree.h"
 
+// Exactly the blocks that hold something: mkfs.ext4 leaves out those with only zeros, so the
+// file has a hole there. A large file has one more, with the list of the others.
+static int right_blocks(const struct stat *status, const char *bytes, size_t length) {
+    long full = 0;
+    for (size_t start = 0; start < length; start += 4096) {
+        size_t end = start + 4096 < length ? start + 4096 : length;
+        size_t at = start;
+        while (at < end && bytes[at] == 0) {
+            at++;
+        }
+        full += at < end;
+    }
+    return status->st_blocks == full * 8 || status->st_blocks == (full + 1) * 8;
+}
+
 int main(void) {
     struct stat status, other;
     subject = "setup";
@@ -44,7 +59,7 @@ int main(void) {
     expect("nothing mounted yet", stat(DISK, &status) == 0 && stat("/tmp", &other) == 0 &&
                                       status.st_dev == other.st_dev);
     expect("mount it read-only", mount("/dev/sdb3", DISK, "ext4", MS_RDONLY, NULL) == 0);
-    check_proc_mounts("/dev/sdb3 " DISK " ext4 ro 0 0\n");
+    check_proc_mounts("/dev/sdb3 " DISK " ext4 ro,relatime 0 0\n");
     expect("stat its root", stat(DISK, &status) == 0 && status.st_ino == 2 &&
                                 status.st_dev == makedev(8, 19) && S_ISDIR(status.st_mode));
 
@@ -106,7 +121,7 @@ int main(void) {
     expect_error("mount it writable as ext2", mount("/dev/nvme2n2", DISK, "ext2", 0, NULL),
                  EINVAL);
     expect("mount it writable as ext4", mount("/dev/nvme2n2", DISK, "ext4", 0, NULL) == 0);
-    check_proc_mounts("/dev/nvme2n2 " DISK " ext4 ro 0 0\n");
+    check_proc_mounts("/dev/nvme2n2 " DISK " ext4 ro,relatime 0 0\n");
     subject = "/dev/nvme2n2";
     expect_error("create a file", open(DISK "/new", O_CREAT | O_WRONLY, 0644), EROFS);
     expect_error("open a file for writing", open(DISK "/hello.txt", O_WRONLY), EROFS);
@@ -116,7 +131,7 @@ int main(void) {
     free(hello);
     expect("umount2 it", umount2(DISK, 0) == 0);
     expect("mount it read-only as ext2", mount("/dev/nvme2n2", DISK, "ext2", MS_RDONLY, NULL) == 0);
-    check_proc_mounts("/dev/nvme2n2 " DISK " ext2 ro 0 0\n");
+    check_proc_mounts("/dev/nvme2n2 " DISK " ext2 ro,relatime 0 0\n");
     subject = "/dev/nvme2n2";
     expect("umount2 it read-only", umount2(DISK, 0) == 0);
 

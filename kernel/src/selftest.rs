@@ -84,14 +84,19 @@ pub fn runs_user_tests(command_line: &str) -> bool {
 ///
 /// As on the host, stdin is empty (`/dev/null`), stdout is a pipe read until its end (so
 /// output from children that outlive the program counts too), stderr is the console.
+///
+/// With `programs=a,b` on the command line only those run.
 #[cfg(feature = "selftest")]
 fn run_user_tests() -> ! {
     use alloc::vec::Vec;
 
+    let chosen = CHOSEN_PROGRAMS.lock().take();
     let mut names: Vec<&str> = crate::initramfs::files()
         .filter_map(|(path, _)| path.strip_prefix("tests/"))
+        .filter(|name| chosen.is_none_or(|chosen| chosen.split(',').any(|other| other == *name)))
         .collect();
     names.sort_unstable();
+    crate::sched::spawn("watchdog", end_hanging_programs);
     for name in &names {
         let started = crate::time::monotonic();
         let (ending, output) = run_user_test(name);
@@ -105,33 +110,116 @@ fn run_user_tests() -> ! {
     }
     log::info!("user tests: {} programs finished", names.len());
 
-    // Everything a process had (pages, page tables, kernel stack, its records on the heap)
-    // must come back. The first round also grew the kernel heap and its tables, so compare
-    // two more rounds with each other.
-    let mut free = [0; 2];
-    let mut heap_used = [0; 2];
-    for (round, used) in free.iter_mut().zip(&mut heap_used) {
-        for name in &names {
-            run_user_test(name);
-        }
-        // Exited tasks are freed by the next switch on their CPU: a few ticks are plenty.
-        let start = crate::time::ticks();
-        while crate::time::ticks() < start + 3 {
-            ochra_frame::arch::interrupts::wait();
-        }
-        *round = ochra_frame::mm::frames::stats().free;
-        *used = ochra_frame::mm::heap::stats().used;
+    // The self-tests that started at boot must not free their memory while it is counted.
+    while BACKGROUND_TASKS.load(core::sync::atomic::Ordering::Acquire) > 0 {
+        crate::time::wait_for_tick();
     }
-    let leaked = free[0].saturating_sub(free[1]);
-    assert_eq!(leaked, 0, "user tests: {leaked} frames leaked in one round");
-    let heap_leaked = heap_used[1].saturating_sub(heap_used[0]);
-    assert_eq!(
-        heap_leaked, 0,
-        "user tests: {heap_leaked} heap bytes leaked in one round"
-    );
-    log::info!("user tests: no frames or heap memory leaked over two more rounds");
+    // Everything a process had (pages, page tables, kernel stack, its records on the heap)
+    // must come back. The first round also filled the kernel's own lists.
+    let run_all = || names.iter().for_each(|name| drop(run_user_test(name)));
+    /// So many rounds may need more memory than the one before. Some lists grow when more
+    /// tasks than ever wait for the same thing; that happens once. A leak happens every time.
+    const ROUNDS: u32 = 4;
+    run_all();
+    let mut before = settled_memory();
+    let mut round = 1;
+    loop {
+        run_all();
+        let now = settled_memory();
+        let frames = now.0.saturating_sub(before.0);
+        let bytes = now.1.saturating_sub(before.1);
+        if frames == 0 && bytes == 0 {
+            break;
+        }
+        assert!(
+            round < ROUNDS,
+            "user tests: {frames} frames and {bytes} heap bytes leaked, and some in every round"
+        );
+        log::info!("user tests: {frames} frames and {bytes} heap bytes more in use; once more");
+        before = now;
+        round += 1;
+    }
+    log::info!("user tests: no frames or heap memory leaked");
     USER_TESTS_RUNNING.store(false, core::sync::atomic::Ordering::Release);
     crate::sched::exit_current()
+}
+
+/// Self-test tasks that run beside the boot and have not finished yet.
+#[cfg(feature = "selftest")]
+static BACKGROUND_TASKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Starts a self-test task that ends with [`end_background_task`].
+#[cfg(feature = "selftest")]
+fn start_in_background(name: &'static str, entry: fn() -> !) {
+    BACKGROUND_TASKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    crate::sched::spawn(name, entry);
+}
+
+/// Ends a task started with [`start_in_background`].
+#[cfg(feature = "selftest")]
+fn end_background_task() -> ! {
+    BACKGROUND_TASKS.fetch_sub(1, core::sync::atomic::Ordering::Release);
+    crate::sched::exit_current()
+}
+
+/// How many frames and bytes of the heap are in use once that no longer changes. (Exited tasks
+/// are freed by the next switch on their CPU, and the kernel's own tasks may just be busy.)
+///
+/// The frames do not count those of the heap, which may still grow: what is free in it does not
+/// always lie where it is needed. What is in use there is the second number.
+#[cfg(feature = "selftest")]
+fn settled_memory() -> (u64, usize) {
+    use ochra_frame::mm::{FRAME_SIZE, frames, heap};
+
+    let mut last = (0, 0);
+    let mut same = 0;
+    // One second at most, for the case that something never rests.
+    for _ in 0..100 {
+        crate::time::wait_for_tick();
+        let (frames, heap) = (frames::stats(), heap::stats());
+        let in_use = frames.total - frames.free - heap.mapped / FRAME_SIZE;
+        let now = (in_use, heap.used);
+        same = if now == last { same + 1 } else { 0 };
+        last = now;
+        if same == 3 {
+            break;
+        }
+    }
+    last
+}
+
+/// The value of `programs=`, until the tests start.
+#[cfg(feature = "selftest")]
+static CHOSEN_PROGRAMS: ochra_frame::sync::IrqMutex<Option<&'static str>> =
+    ochra_frame::sync::IrqMutex::new(None);
+
+/// When the test program that runs now started, in ticks.
+#[cfg(feature = "selftest")]
+static PROGRAM_STARTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A task that kills a test program, and everything it started, when it takes much longer than
+/// any of them needs. Its output up to there then shows where it hangs, and the others run.
+#[cfg(feature = "selftest")]
+fn end_hanging_programs() -> ! {
+    use crate::{process, signal, time};
+
+    const LIMIT_SECONDS: u64 = 20;
+    loop {
+        time::wait_for_tick();
+        let started = PROGRAM_STARTED.load(core::sync::atomic::Ordering::Relaxed);
+        if time::ticks() < started + LIMIT_SECONDS * u64::from(time::HZ) {
+            continue;
+        }
+        for process in process::matching(|process| process.exit().is_none()) {
+            log::warn!(
+                "user test: process {} ({}) hangs",
+                process.id,
+                process.name()
+            );
+            signal::send(&process, signal::SIGKILL, signal::from_kernel());
+        }
+        PROGRAM_STARTED.store(time::ticks(), core::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Runs one test program from `/tests` and returns how it ended (`exit N` or `signal N`) and
@@ -142,9 +230,11 @@ fn run_user_test(name: &str) -> (alloc::string::String, alloc::vec::Vec<u8>) {
     use alloc::vec::Vec;
 
     use crate::file::{self, Descriptor, FdTable, Null, OpenFile};
+    use crate::pipe::pipe;
 
     let path = alloc::format!("/tests/{name}");
-    let (reader, writer) = file::pipe();
+    PROGRAM_STARTED.store(crate::time::ticks(), core::sync::atomic::Ordering::Relaxed);
+    let (reader, writer) = pipe();
     let mut files = FdTable::default();
     let descriptor = |file, mode| Descriptor {
         file: OpenFile::new(file, mode),
@@ -444,8 +534,11 @@ fn check_interrupts() {
 
     const VECTOR: u8 = 0x40;
     static RECEIVED: AtomicU32 = AtomicU32::new(0);
-    fn handler(vector: u8) {
-        assert_eq!(vector, VECTOR, "self-test interrupts: wrong vector");
+    fn handler(interrupt: interrupts::Interrupt) {
+        assert_eq!(
+            interrupt.vector, VECTOR,
+            "self-test interrupts: wrong vector"
+        );
         RECEIVED.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -511,7 +604,7 @@ pub fn spawn_tasks() {
             ochra_frame::arch::interrupts::wait();
         }
         TASKS_DONE.fetch_add(1, core::sync::atomic::Ordering::Release);
-        crate::sched::exit_current()
+        end_background_task()
     }
     fn task_a() -> ! {
         steps("A")
@@ -519,8 +612,8 @@ pub fn spawn_tasks() {
     fn task_b() -> ! {
         steps("B")
     }
-    crate::sched::spawn("A", task_a);
-    crate::sched::spawn("B", task_b);
+    start_in_background("A", task_a);
+    start_in_background("B", task_b);
     spawn_user_program("hello");
     storage::spawn_readers();
     locks::spawn_tasks();
@@ -639,9 +732,13 @@ static AP_DOUBLE_FAULT: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 static AP_DOUBLE_FAULT_GO: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Looks at the command line for tests that must be armed before the APs start.
+/// Looks at the command line for tests that must be armed before the APs start, and for which
+/// test programs to run.
 #[cfg(feature = "selftest")]
-pub fn prepare(command_line: &str) {
+pub fn prepare(command_line: &'static str) {
+    *CHOSEN_PROGRAMS.lock() = command_line
+        .split_whitespace()
+        .find_map(|argument| argument.strip_prefix("programs="));
     if command_line
         .split_whitespace()
         .any(|argument| argument == "test=apdoublefault")
@@ -651,7 +748,7 @@ pub fn prepare(command_line: &str) {
 }
 
 #[cfg(not(feature = "selftest"))]
-pub fn prepare(_command_line: &str) {}
+pub fn prepare(_command_line: &'static str) {}
 
 /// Called by every AP when it reaches the kernel, with interrupts on.
 pub fn on_ap(index: u32) {

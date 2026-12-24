@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -239,10 +240,43 @@ static void system_files(void) {
     }
 }
 
+// The contents are made by the first read, not when the file is opened, and again by every
+// read from the start.
+static void when_read(void) {
+    char name[32] = "";
+    prctl(PR_SET_NAME, "opened");
+    int fd = open("/proc/self/comm", O_RDONLY);
+    prctl(PR_SET_NAME, "read");
+    read(fd, name, sizeof name - 1);
+    printf("the name then: %s", name);
+    prctl(PR_SET_NAME, "again");
+    printf("nothing after the end: %zd\n", read(fd, name, sizeof name - 1));
+    printf("lseek: %ld\n", (long)lseek(fd, 0, SEEK_SET));
+    memset(name, 0, sizeof name);
+    read(fd, name, sizeof name - 1);
+    printf("from the start: %s", name);
+    report("from the end", lseek(fd, 0, SEEK_END));
+    close(fd);
+
+    // A process that is gone before anybody reads.
+    pid_t child = fork();
+    if (child == 0) {
+        pause();
+        _exit(0);
+    }
+    snprintf(text, sizeof text, "/proc/%d/stat", child);
+    fd = open(text, O_RDONLY);
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    report("of a process that is gone", read(fd, name, 1));
+    close(fd);
+}
+
 int main(void) {
     self_files();
     descriptors();
     children();
     system_files();
+    when_read();
     return 0;
 }

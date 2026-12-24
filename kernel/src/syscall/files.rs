@@ -1,182 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! File descriptor syscalls: reading, writing, seeking, `fstat`, directory listings,
-//! closing, duplicating, pipes.
-
-use alloc::vec::Vec;
+//! File descriptor syscalls: seeking, directory listings, closing, duplicating, pipes, and
+//! what else is done to an open file. Reading and writing are in `transfer.rs`.
 
 use log::debug;
 
+use super::transfer::{MAX_TRANSFER, with_signal};
 use super::{SyscallResult, current, read_user, write_user};
-use crate::errno::{EBADF, EFAULT, EINVAL, ENOTTY, EPIPE, Errno};
-use crate::file::{self, Descriptor, MAX_DESCRIPTORS, OpenFile, flags};
-use crate::pressure;
-use crate::signal::{self, Info, SIGPIPE};
+use crate::errno::{EBADF, EINVAL, EISDIR, ENODEV, ENOTTY, EOPNOTSUPP, ESPIPE, Errno};
+use crate::file::{Descriptor, OpenFile, flags};
+use crate::limits::{self, Resource};
+use crate::{pipe, pressure};
 
-/// Most bytes copied through the kernel at once. A larger `read` or `write` goes on in more
-/// pieces of this size, so the caller gets all of it, as on Linux (`MAX_RW_COUNT` is 2 GiB).
-const MAX_TRANSFER: usize = 64 * 1024;
-/// Linux's `MAX_RW_COUNT`: one `read` or `write` moves at most this (2 GiB less a page).
-const MAX_RW_COUNT: u64 = 0x7fff_f000;
-/// Linux's `UIO_MAXIOV`: most pieces in one `readv`/`writev`.
-const MAX_PIECES: u64 = 1024;
-
-fn open_file(fd: u64) -> Result<alloc::sync::Arc<OpenFile>, Errno> {
+/// The open file of descriptor `fd`; `EBADF` for one opened with `O_PATH`.
+pub(super) fn open_file(fd: u64) -> Result<alloc::sync::Arc<OpenFile>, Errno> {
     match current() {
         Ok(process) => process.files.lock().file(fd),
         // The built-in ring 3 self-tests have no process; they write to the console.
         Err(_) if fd == 1 || fd == 2 => Ok(OpenFile::new(crate::tty::console_file(), 0)),
         Err(_) => Err(EBADF),
     }
-}
-
-/// `read(fd, buf, count)`. Read in pieces of `MAX_TRANSFER`; after a full piece the next
-/// one does not block, so a file or disk gives everything asked for, and a pipe or terminal
-/// what it has now (as on Linux, where a read that got some bytes does not wait for more).
-pub fn read(fd: u64, buffer: u64, count: u64) -> SyscallResult {
-    let file = open_file(fd)?;
-    let count = count.min(MAX_RW_COUNT);
-    let mut done: u64 = 0;
-    loop {
-        let piece = ((count - done) as usize).min(MAX_TRANSFER);
-        let mut bytes = pressure::transfer_buffer(piece);
-        let piece = bytes.len();
-        let nonblocking = file.nonblocking() || done > 0;
-        let read = match file.file.read(&mut bytes, nonblocking) {
-            Ok(read) => read,
-            // An error after some bytes went through shows on the next call.
-            Err(_) if done > 0 => return Ok(done),
-            Err(error) => return Err(error),
-        };
-        write_user(buffer + done, &bytes[..read])?;
-        done += read as u64;
-        if read < piece || done == count {
-            return Ok(done);
-        }
-    }
-}
-
-/// A write to a pipe that nobody reads fails with `EPIPE` and also sends `SIGPIPE` to the
-/// writer, which ends it unless it ignores or handles the signal (`man 7 pipe`).
-fn broken_pipe(result: SyscallResult) -> SyscallResult {
-    if result == Err(EPIPE)
-        && let Ok(process) = current()
-    {
-        let info = Info::Sent {
-            code: signal::code::SI_USER,
-            sender: process.id,
-        };
-        signal::send(&process, SIGPIPE, info);
-    }
-    result
-}
-
-/// `write(fd, buf, count)`. Copied in pieces of `MAX_TRANSFER`, but all of it is written
-/// unless the file takes less (a blocking pipe takes everything, as in Linux).
-pub fn write(fd: u64, buffer: u64, count: u64) -> SyscallResult {
-    broken_pipe(write_all(fd, buffer, count))
-}
-
-fn write_all(fd: u64, buffer: u64, count: u64) -> SyscallResult {
-    let file = open_file(fd)?;
-    let count = count.min(MAX_RW_COUNT);
-    let mut done: u64 = 0;
-    loop {
-        let piece = ((count - done) as usize).min(MAX_TRANSFER);
-        let mut bytes = pressure::transfer_buffer(piece);
-        let piece = bytes.len();
-        let result = read_user(&mut bytes, buffer + done)
-            .and_then(|()| file.file.write(&bytes, file.nonblocking()));
-        match result {
-            Ok(written) => {
-                done += written as u64;
-                if written < piece || done == count {
-                    return Ok(done);
-                }
-            }
-            // An error after some bytes went through shows on the next call.
-            Err(_) if done > 0 => return Ok(done),
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// Reads a `struct iovec` array: `(base, length)` pairs.
-fn read_vector(vector: u64, count: u64) -> Result<Vec<(u64, u64)>, Errno> {
-    if count > MAX_PIECES {
-        return Err(EINVAL);
-    }
-    let mut table = pressure::buffer(count as usize * 16)?;
-    read_user(&mut table, vector)?;
-    let pieces: Vec<(u64, u64)> = table
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .map(|entry| {
-            let (base, length) = entry.split_at(8);
-            let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
-            (word(base), word(length))
-        })
-        .collect();
-    if pieces.iter().any(|&(_, length)| length > i64::MAX as u64) {
-        return Err(EINVAL);
-    }
-    Ok(pieces)
-}
-
-/// `readv(fd, iov, iovcnt)`: one read, spread over several buffers.
-pub fn readv(fd: u64, vector: u64, count: u64) -> SyscallResult {
-    let file = open_file(fd)?;
-    let pieces = read_vector(vector, count)?;
-    let total: u64 = pieces.iter().map(|&(_, length)| length).sum();
-    let mut bytes = pressure::transfer_buffer((total as usize).min(MAX_TRANSFER));
-    let read = file.file.read(&mut bytes, file.nonblocking())?;
-    let mut done = 0;
-    for (address, length) in pieces {
-        if done == read {
-            break;
-        }
-        let part = (length as usize).min(read - done);
-        write_user(address, &bytes[done..done + part])?;
-        done += part;
-    }
-    Ok(read as u64)
-}
-
-/// `writev(fd, iov, iovcnt)`: writes several buffers as one.
-pub fn writev(fd: u64, vector: u64, count: u64) -> SyscallResult {
-    broken_pipe(write_vector(fd, vector, count))
-}
-
-fn write_vector(fd: u64, vector: u64, count: u64) -> SyscallResult {
-    let file = open_file(fd)?;
-    let pieces = read_vector(vector, count)?;
-    let mut bytes = Vec::new();
-    for (address, length) in pieces {
-        let length = (length as usize).min(MAX_TRANSFER - bytes.len());
-        let start = bytes.len();
-        if let Err(error) = pressure::reserve_room(&mut bytes, length) {
-            // What was gathered so far is written; the caller goes on with the rest.
-            if start == 0 {
-                return Err(error);
-            }
-            break;
-        }
-        bytes.resize(start + length, 0);
-        if read_user(&mut bytes[start..], address).is_err() {
-            // What was gathered before the bad buffer is still written, as in Linux.
-            bytes.truncate(start);
-            if bytes.is_empty() {
-                return Err(EFAULT);
-            }
-            break;
-        }
-        if bytes.len() == MAX_TRANSFER {
-            break;
-        }
-    }
-    let written = file.file.write(&bytes, file.nonblocking())?;
-    Ok(written as u64)
 }
 
 /// `lseek(fd, offset, whence)`.
@@ -186,72 +29,53 @@ pub fn lseek(fd: u64, offset: u64, whence: u64) -> SyscallResult {
     file.file.seek(offset as i64, whence)
 }
 
-/// `pread64(fd, buf, count, offset)`, in pieces of `MAX_TRANSFER` until a short one.
-pub fn pread64(fd: u64, buffer: u64, count: u64, offset: u64) -> SyscallResult {
-    if (offset as i64) < 0 {
-        return Err(EINVAL);
-    }
-    let file = open_file(fd)?;
-    let count = count.min(MAX_RW_COUNT);
-    let mut done: u64 = 0;
-    loop {
-        let piece = ((count - done) as usize).min(MAX_TRANSFER);
-        let mut bytes = pressure::transfer_buffer(piece);
-        let piece = bytes.len();
-        let read = match file.file.read_at(&mut bytes, offset + done) {
-            Ok(read) => read,
-            Err(_) if done > 0 => return Ok(done),
-            Err(error) => return Err(error),
-        };
-        write_user(buffer + done, &bytes[..read])?;
-        done += read as u64;
-        if read < piece || done == count {
-            return Ok(done);
-        }
-    }
-}
-
-/// `pwrite64(fd, buf, count, offset)`, in pieces of `MAX_TRANSFER` until a short one.
-pub fn pwrite64(fd: u64, buffer: u64, count: u64, offset: u64) -> SyscallResult {
-    if (offset as i64) < 0 {
-        return Err(EINVAL);
-    }
-    let file = open_file(fd)?;
-    let count = count.min(MAX_RW_COUNT);
-    let mut done: u64 = 0;
-    loop {
-        let piece = ((count - done) as usize).min(MAX_TRANSFER);
-        let mut bytes = pressure::transfer_buffer(piece);
-        let piece = bytes.len();
-        let result = read_user(&mut bytes, buffer + done)
-            .and_then(|()| file.file.write_at(&bytes, offset + done));
-        match result {
-            Ok(written) => {
-                done += written as u64;
-                if written < piece || done == count {
-                    return Ok(done);
-                }
-            }
-            Err(_) if done > 0 => return Ok(done),
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// `fstat(fd, statbuf)`.
-pub fn fstat(fd: u64, buffer: u64) -> SyscallResult {
-    let file = open_file(fd)?;
-    write_user(buffer, &file.file.stat().to_stat())?;
-    Ok(0)
-}
-
 /// `ftruncate(fd, length)`: the file must be open for writing.
 pub fn ftruncate(fd: u64, length: u64) -> SyscallResult {
     if (length as i64) < 0 {
         return Err(EINVAL);
     }
     let file = open_file(fd)?;
-    file.file.truncate(length)?;
+    with_signal(file.file.truncate(length).map(|()| 0))
+}
+
+/// `fallocate(fd, mode, offset, len)`: sets room aside for a part of a file, which grows if it
+/// ends before. The other modes (not to grow, to make holes…) are not there yet.
+pub fn fallocate(fd: u64, mode: u64, offset: u64, length: u64) -> SyscallResult {
+    let file = open_file(fd)?;
+    if (offset as i64) < 0 || length as i64 <= 0 {
+        return Err(EINVAL);
+    }
+    if mode != 0 {
+        return Err(EOPNOTSUPP);
+    }
+    if file.file.access_mode() == flags::O_RDONLY {
+        return Err(EBADF);
+    }
+    let metadata = file.file.stat();
+    if file.file.pipe().is_some() {
+        return Err(ESPIPE);
+    }
+    if metadata.is_directory() {
+        return Err(EISDIR);
+    }
+    if !metadata.is_regular() {
+        return Err(ENODEV);
+    }
+    with_signal(file.file.allocate(offset, length).map(|()| 0))
+}
+
+/// `fadvise64(fd, offset, len, advice)`: how the program is going to read the file. The
+/// advice is checked and not used.
+pub fn fadvise64(fd: u64, _offset: u64, length: u64, advice: u64) -> SyscallResult {
+    /// The largest of the `POSIX_FADV_…` numbers.
+    const POSIX_FADV_NOREUSE: u64 = 5;
+    let file = open_file(fd)?;
+    if file.file.pipe().is_some() {
+        return Err(ESPIPE);
+    }
+    if (length as i64) < 0 || advice > POSIX_FADV_NOREUSE {
+        return Err(EINVAL);
+    }
     Ok(0)
 }
 
@@ -301,6 +125,28 @@ pub fn close(fd: u64) -> SyscallResult {
     Ok(0)
 }
 
+/// `close_range(first, last, flags)`: closes every descriptor from `first` to `last`, or with
+/// `CLOSE_RANGE_CLOEXEC` marks them close-on-exec.
+pub fn close_range(first: u64, last: u64, range_flags: u64) -> SyscallResult {
+    /// Stop sharing the table with other threads first. It is never shared yet.
+    const CLOSE_RANGE_UNSHARE: u64 = 2;
+    const CLOSE_RANGE_CLOEXEC: u64 = 4;
+    // The numbers are `unsigned int`s.
+    let (first, last) = (u64::from(first as u32), u64::from(last as u32));
+    if range_flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || first > last {
+        return Err(EINVAL);
+    }
+    let process = current()?;
+    if range_flags & CLOSE_RANGE_CLOEXEC != 0 {
+        process.files.lock().close_range_on_exec(first..=last);
+        return Ok(0);
+    }
+    let closed = process.files.lock().take_range(first..=last);
+    // Outside the table's lock, as in `close`.
+    drop(closed);
+    Ok(0)
+}
+
 /// `ioctl(fd, request, argp)`: the requests about any descriptor here, the rest by the
 /// file (terminals answer most).
 pub fn ioctl(fd: u64, request: u64, argument: u64) -> SyscallResult {
@@ -312,6 +158,8 @@ pub fn ioctl(fd: u64, request: u64, argument: u64) -> SyscallResult {
     /// Clear or set close-on-exec.
     const FIONCLEX: u64 = 0x5450;
     const FIOCLEX: u64 = 0x5451;
+    /// Make the file a copy of another that shares its blocks (`cp --reflink`).
+    const FICLONE: u64 = 0x4004_9409;
     match request {
         FIOCLEX | FIONCLEX => {
             let process = current()?;
@@ -323,8 +171,16 @@ pub fn ioctl(fd: u64, request: u64, argument: u64) -> SyscallResult {
             let mut bytes = [0; 4];
             read_user(&mut bytes, argument)?;
             let on = i32::from_le_bytes(bytes) != 0;
-            file.set_status_flags(if on { flags::O_NONBLOCK } else { 0 });
+            file.set_nonblocking(on);
             Ok(0)
+        }
+        FICLONE => {
+            // Sharing blocks between files: no filesystem here can.
+            let (target, source) = (open_file(fd)?, open_file(argument)?);
+            let regular = [target, source]
+                .iter()
+                .all(|file| file.file.stat().is_regular());
+            Err(if regular { EOPNOTSUPP } else { EINVAL })
         }
         _ => {
             let file = open_file(fd)?;
@@ -347,7 +203,7 @@ pub fn pipe2(descriptors: u64, pipe_flags: u64) -> SyscallResult {
     let status = pipe_flags as u32;
     let close_on_exec = status & flags::O_CLOEXEC != 0;
     pressure::check()?;
-    let (reader, writer) = file::pipe();
+    let (reader, writer) = pipe::pipe();
     let process = current()?;
     let (read_fd, write_fd) = {
         let mut table = process.files.lock();
@@ -391,7 +247,7 @@ pub fn pipe2(descriptors: u64, pipe_flags: u64) -> SyscallResult {
 fn duplicate(fd: u64, minimum: usize, close_on_exec: bool) -> SyscallResult {
     let process = current()?;
     let mut table = process.files.lock();
-    let file = table.file(fd)?;
+    let file = table.file_or_place(fd)?;
     table.insert(
         Descriptor {
             file,
@@ -424,7 +280,7 @@ pub fn dup3(old: u64, new: u64, dup_flags: u64) -> SyscallResult {
     let process = current()?;
     let replaced = {
         let mut table = process.files.lock();
-        let file = table.file(old)?;
+        let file = table.file_or_place(old)?;
         let descriptor = Descriptor {
             file,
             close_on_exec: dup_flags != 0,
@@ -436,7 +292,8 @@ pub fn dup3(old: u64, new: u64, dup_flags: u64) -> SyscallResult {
     Ok(new)
 }
 
-/// `fcntl(fd, cmd, arg)`: duplicating, the close-on-exec flag and the status flags.
+/// `fcntl(fd, cmd, arg)`: duplicating, the close-on-exec flag, the status flags and the size
+/// of a pipe.
 pub fn fcntl(fd: u64, command: u64, argument: u64) -> SyscallResult {
     const F_DUPFD: u64 = 0;
     const F_GETFD: u64 = 1;
@@ -444,6 +301,8 @@ pub fn fcntl(fd: u64, command: u64, argument: u64) -> SyscallResult {
     const F_GETFL: u64 = 3;
     const F_SETFL: u64 = 4;
     const F_DUPFD_CLOEXEC: u64 = 1030;
+    const F_SETPIPE_SZ: u64 = 1031;
+    const F_GETPIPE_SZ: u64 = 1032;
     /// The only descriptor flag: close on exec.
     const FD_CLOEXEC: u64 = 1;
     let process = current()?;
@@ -451,7 +310,7 @@ pub fn fcntl(fd: u64, command: u64, argument: u64) -> SyscallResult {
         F_DUPFD | F_DUPFD_CLOEXEC => {
             let minimum = usize::try_from(argument)
                 .ok()
-                .filter(|&minimum| minimum < MAX_DESCRIPTORS)
+                .filter(|&minimum| (minimum as u64) < limits::own(Resource::Descriptors))
                 .ok_or(EINVAL)?;
             drop(process);
             duplicate(fd, minimum, command == F_DUPFD_CLOEXEC)
@@ -466,7 +325,7 @@ pub fn fcntl(fd: u64, command: u64, argument: u64) -> SyscallResult {
             Ok(0)
         }
         F_GETFL => {
-            let file = process.files.lock().file(fd)?;
+            let file = process.files.lock().file_or_place(fd)?;
             Ok(u64::from(file.status_flags()))
         }
         F_SETFL => {
@@ -474,8 +333,19 @@ pub fn fcntl(fd: u64, command: u64, argument: u64) -> SyscallResult {
             file.set_status_flags(argument as u32);
             Ok(0)
         }
+        F_GETPIPE_SZ | F_SETPIPE_SZ => {
+            let file = process.files.lock().file(fd)?;
+            let pipe = file.file.pipe().ok_or(EBADF)?;
+            if command == F_GETPIPE_SZ {
+                return Ok(pipe.capacity() as u64);
+            }
+            let is_root = process.credentials.lock().is_root();
+            // An `unsigned int`.
+            let capacity = pipe.set_capacity(argument as u32 as usize, is_root)?;
+            Ok(capacity as u64)
+        }
         _ => {
-            process.files.lock().get(fd)?;
+            process.files.lock().file(fd)?;
             debug!("fcntl command {command} is not implemented");
             Err(EINVAL)
         }

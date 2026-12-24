@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Syscalls that take paths: opening, `stat`, `access`, the current directory, links, and
+//! Syscalls that take paths: opening, `access`, the current directory, links, and
 //! changing metadata (`chmod`, `chown`, `utimensat`, `truncate`). Directory entries are made
 //! and removed in `names.rs`.
 //!
@@ -13,8 +13,8 @@ use alloc::sync::Arc;
 
 use super::{SyscallResult, current, read_string, read_user, write_user};
 use crate::errno::{
-    EBADF, EEXIST, EFAULT, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, EPERM, ERANGE,
-    Errno,
+    EBADF, EEXIST, EFAULT, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, EOPNOTSUPP, EPERM,
+    ERANGE, Errno,
 };
 use crate::file::{self, Descriptor, File, OpenFile, flags};
 use crate::pressure;
@@ -28,6 +28,7 @@ pub const AT_FDCWD: i32 = -100;
 /// `…at` flags.
 pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 pub const AT_SYMLINK_FOLLOW: u64 = 0x400;
+pub const AT_NO_AUTOMOUNT: u64 = 0x800;
 pub const AT_EMPTY_PATH: u64 = 0x1000;
 
 /// Reads a path argument. Names in the VFS are UTF-8 strings for now, so a path that is not
@@ -45,6 +46,10 @@ pub fn credentials() -> Result<Credentials, Errno> {
 /// The directory a relative path starts from: the current one, or the directory `dirfd`.
 /// An absolute path ignores `dirfd` entirely (even a bad one), as in Linux.
 pub fn base_directory(dirfd: i32, path: &str) -> Result<Path, Errno> {
+    if path.is_empty() {
+        // Before the descriptor is looked at.
+        return Err(ENOENT);
+    }
     if path.starts_with('/') {
         return Ok(vfs::root());
     }
@@ -53,7 +58,7 @@ pub fn base_directory(dirfd: i32, path: &str) -> Result<Path, Errno> {
         return Ok(process.cwd.lock().clone());
     }
     let fd = u64::try_from(dirfd).map_err(|_| EBADF)?;
-    let file = process.files.lock().file(fd)?;
+    let file = process.files.lock().file_or_place(fd)?;
     file.file.directory().ok_or(ENOTDIR)
 }
 
@@ -87,7 +92,9 @@ fn lookup_or_descriptor(
         if dirfd == AT_FDCWD {
             return Ok(current()?.cwd.lock().clone());
         }
-        return descriptor_path(u64::try_from(dirfd).map_err(|_| EBADF)?);
+        let fd = u64::try_from(dirfd).map_err(|_| EBADF)?;
+        let file = current()?.files.lock().file_or_place(fd)?;
+        return Ok(vfs::place_of(file.file.as_ref()));
     }
     lookup(dirfd, path, follow)
 }
@@ -102,23 +109,22 @@ pub fn creat(path: u64, mode: u64) -> SyscallResult {
     openat(
         AT_FDCWD,
         path,
-        u64::from(O_CREAT | flags::O_WRONLY | O_TRUNC),
+        u64::from(flags::O_CREAT | flags::O_WRONLY | flags::O_TRUNC),
         mode,
     )
 }
 
-const ACCESS_MODE: u32 = 3;
-const O_CREAT: u32 = 0o100;
-const O_EXCL: u32 = 0o200;
-const O_TRUNC: u32 = 0o1000;
-const O_DIRECTORY: u32 = 0o200_000;
-const O_NOFOLLOW: u32 = 0o400_000;
-
 /// `openat(dirfd, pathname, flags, mode)`.
 pub fn openat(dirfd: i32, path: u64, open_flags: u64, permissions: u64) -> SyscallResult {
-    let open_flags = open_flags as u32;
+    use flags::*;
+    // Every 64-bit program can open large files (Linux's `force_o_largefile`).
+    let mut open_flags = open_flags as u32 | O_LARGEFILE;
+    if open_flags & O_PATH != 0 {
+        // The other flags mean nothing for a file that is not really opened.
+        open_flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    }
     let access_mode = open_flags & ACCESS_MODE;
-    if access_mode == ACCESS_MODE {
+    if access_mode == ACCESS_MODE || open_flags & O_CREAT != 0 && open_flags & O_DIRECTORY != 0 {
         return Err(EINVAL);
     }
     pressure::check()?;
@@ -134,21 +140,33 @@ pub fn openat(dirfd: i32, path: u64, open_flags: u64, permissions: u64) -> Sysca
         (lookup(dirfd, &path, follow)?, false)
     };
     let metadata = found.metadata();
+    let insert = |file| {
+        let close_on_exec = open_flags & O_CLOEXEC != 0;
+        let descriptor = Descriptor {
+            file,
+            close_on_exec,
+        };
+        process.files.lock().insert(descriptor, 0)
+    };
+    if open_flags & O_DIRECTORY != 0 && !metadata.is_directory() {
+        return Err(ENOTDIR);
+    }
+    if open_flags & O_PATH != 0 {
+        // Naming a file takes no permission, except to search the directories on the way.
+        return insert(OpenFile::place(found, open_flags));
+    }
     if metadata.is_symlink() {
         // `O_NOFOLLOW` and the last component is a link.
         return Err(ELOOP);
     }
-    if open_flags & O_DIRECTORY != 0 && !metadata.is_directory() {
-        return Err(ENOTDIR);
-    }
-    let writes = access_mode != flags::O_RDONLY;
+    let writes = access_mode != O_RDONLY;
     if metadata.is_directory() && (writes || open_flags & O_TRUNC != 0) {
         return Err(EISDIR);
     }
     // Whoever creates a file may open it as asked, whatever its permission bits.
     if !created {
         let mut wanted = Access::NONE;
-        if access_mode != flags::O_WRONLY {
+        if access_mode != O_WRONLY {
             wanted = wanted.union(Access::READ);
         }
         if writes || open_flags & O_TRUNC != 0 {
@@ -174,18 +192,15 @@ pub fn openat(dirfd: i32, path: u64, open_flags: u64, permissions: u64) -> Sysca
                 if metadata.is_regular() && open_flags & O_TRUNC != 0 && metadata.size != 0 {
                     vfs::truncate(&found, 0)?;
                 }
-                let append = open_flags & flags::O_APPEND != 0;
+                let append = open_flags & O_APPEND != 0;
                 Arc::new(VfsFile::new(found, access_mode, append)?)
             }
-            // FIFOs and sockets cannot be made yet.
+            mode::FIFO => crate::pipe::open_fifo(found, access_mode, open_flags & O_NONBLOCK != 0)?,
+            // A socket is reached with `connect`, not `open`.
             _ => return Err(crate::errno::ENXIO),
         }
     };
-    let descriptor = Descriptor {
-        file: OpenFile::new(file, open_flags),
-        close_on_exec: open_flags & flags::O_CLOEXEC != 0,
-    };
-    process.files.lock().insert(descriptor, 0)
+    insert(OpenFile::new(file, open_flags))
 }
 
 /// `O_CREAT`: the file at `path`, created if it is not there. Returns it and whether it was
@@ -205,8 +220,10 @@ fn open_or_create(
     // Twice: someone else may create the name between our look and our create.
     for _ in 0..2 {
         match directory.walk(&parent.name, Walk::NoFollow, credentials) {
-            Ok(_) if open_flags & O_EXCL != 0 => return Err(EEXIST),
-            Ok(existing) if existing.metadata().is_symlink() && open_flags & O_NOFOLLOW == 0 => {
+            Ok(_) if open_flags & flags::O_EXCL != 0 => return Err(EEXIST),
+            Ok(existing)
+                if existing.metadata().is_symlink() && open_flags & flags::O_NOFOLLOW == 0 =>
+            {
                 // An existing link is followed (a dangling one is not created through).
                 return Ok((
                     directory.walk(&parent.name, Walk::Follow, credentials)?,
@@ -219,36 +236,11 @@ fn open_or_create(
         }
         match directory.create(&parent.name, NewNode::Regular, permissions, credentials) {
             Ok(created) => return Ok((created, true)),
-            Err(EEXIST) if open_flags & O_EXCL == 0 => continue,
+            Err(EEXIST) if open_flags & flags::O_EXCL == 0 => continue,
             Err(error) => return Err(error),
         }
     }
     Err(EEXIST)
-}
-
-/// `stat(pathname, statbuf)`.
-pub fn stat(path: u64, buffer: u64) -> SyscallResult {
-    newfstatat(AT_FDCWD, path, buffer, 0)
-}
-
-/// `lstat(pathname, statbuf)`: a link itself, not what it points to.
-pub fn lstat(path: u64, buffer: u64) -> SyscallResult {
-    newfstatat(AT_FDCWD, path, buffer, AT_SYMLINK_NOFOLLOW)
-}
-
-/// `newfstatat(dirfd, pathname, statbuf, flags)`; with `AT_EMPTY_PATH` and an empty path,
-/// `dirfd` itself (as `fstat`).
-pub fn newfstatat(dirfd: i32, path: u64, buffer: u64, at_flags: u64) -> SyscallResult {
-    if at_flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
-        return Err(EINVAL);
-    }
-    let path = read_path(path)?;
-    if path.is_empty() && at_flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD {
-        return super::files::fstat(u64::try_from(dirfd).map_err(|_| EBADF)?, buffer);
-    }
-    let found = lookup_or_descriptor(dirfd, &path, at_flags, at_flags & AT_SYMLINK_NOFOLLOW == 0)?;
-    write_user(buffer, &found.metadata().to_stat())?;
-    Ok(0)
 }
 
 /// `access(pathname, mode)`.
@@ -294,15 +286,37 @@ pub fn getcwd(buffer: u64, size: u64) -> SyscallResult {
     Ok(path.len() as u64)
 }
 
-/// Makes `path` the current directory: a directory the caller may search.
-fn change_directory(path: Path) -> SyscallResult {
+/// `Ok` for a directory the caller may search.
+fn check_searchable(path: &Path) -> Result<(), Errno> {
     let metadata = path.metadata();
     if !metadata.is_directory() {
         return Err(ENOTDIR);
     }
+    may_access(&metadata, &credentials()?, Access::EXECUTE)
+}
+
+/// Makes `path` the current directory.
+fn change_directory(path: Path) -> SyscallResult {
+    check_searchable(&path)?;
     let process = current()?;
-    may_access(&metadata, &process.credentials.lock(), Access::EXECUTE)?;
-    *process.cwd.lock() = path;
+    let old = core::mem::replace(&mut *process.cwd.lock(), path);
+    drop(old);
+    Ok(0)
+}
+
+/// `chroot(path)`: `path` becomes the caller's `/`, and its children's; only for root. The
+/// current directory stays where it is, even outside the new root (`man 2 chroot`): it is no
+/// jail for a program that is still root.
+pub fn chroot(path: u64) -> SyscallResult {
+    let path = read_path(path)?;
+    let found = lookup(AT_FDCWD, &path, true)?;
+    check_searchable(&found)?;
+    let process = current()?;
+    if !credentials()?.is_root() {
+        return Err(EPERM);
+    }
+    let old = core::mem::replace(&mut *process.root.lock(), found);
+    drop(old);
     Ok(0)
 }
 
@@ -314,7 +328,7 @@ pub fn chdir(path: u64) -> SyscallResult {
 
 /// `fchdir(fd)`.
 pub fn fchdir(fd: u64) -> SyscallResult {
-    let file = current()?.files.lock().file(fd)?;
+    let file = current()?.files.lock().file_or_place(fd)?;
     change_directory(file.file.directory().ok_or(ENOTDIR)?)
 }
 
@@ -330,9 +344,10 @@ pub fn readlinkat(dirfd: i32, path: u64, buffer: u64, size: u64) -> SyscallResul
         return Err(EINVAL);
     }
     let path = read_path(path)?;
-    let found = lookup(dirfd, &path, false)?;
+    // An empty path means the link that `dirfd` was opened at (with `O_PATH`).
+    let found = lookup_or_descriptor(dirfd, &path, AT_EMPTY_PATH, false)?;
     if !found.metadata().is_symlink() {
-        return Err(EINVAL);
+        return Err(if path.is_empty() { ENOENT } else { EINVAL });
     }
     let target = found.inode().readlink()?;
     let count = target.len().min(size as usize);
@@ -356,7 +371,7 @@ fn change_mode(path: &Path, permissions: u64) -> SyscallResult {
 
 /// `chmod(pathname, mode)`.
 pub fn chmod(path: u64, permissions: u64) -> SyscallResult {
-    fchmodat(AT_FDCWD, path, permissions)
+    fchmodat2(AT_FDCWD, path, permissions, 0)
 }
 
 /// `fchmod(fd, mode)`.
@@ -364,11 +379,18 @@ pub fn fchmod(fd: u64, permissions: u64) -> SyscallResult {
     change_mode(&descriptor_path(fd)?, permissions)
 }
 
-/// `fchmodat(dirfd, pathname, mode)`: the kernel's form has no flags (the C library handles
-/// `AT_SYMLINK_NOFOLLOW` itself).
-pub fn fchmodat(dirfd: i32, path: u64, permissions: u64) -> SyscallResult {
+/// `fchmodat2(dirfd, pathname, mode, flags)` (and `fchmodat`, without flags).
+pub fn fchmodat2(dirfd: i32, path: u64, permissions: u64, at_flags: u64) -> SyscallResult {
+    if at_flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(EINVAL);
+    }
     let path = read_path(path)?;
-    change_mode(&lookup(dirfd, &path, true)?, permissions)
+    let found = lookup_or_descriptor(dirfd, &path, at_flags, at_flags & AT_SYMLINK_NOFOLLOW == 0)?;
+    if found.metadata().is_symlink() {
+        // Links have no permissions of their own.
+        return Err(EOPNOTSUPP);
+    }
+    change_mode(&found, permissions)
 }
 
 /// Changes the owner and group of the file at `path`; -1 keeps one. Only root may give a

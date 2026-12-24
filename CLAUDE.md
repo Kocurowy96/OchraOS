@@ -66,6 +66,10 @@ cargo xtask run --root  # boot without the initramfs, from the test disk's ext4 
 cargo xtask record   # record the boot from ext4: art/boot.cast (asciinema), art/boot.gif (agg)
 cargo xtask test     # boot in QEMU headless and check the serial log
 cargo xtask test onecpu --repeat 20  # only the named cases, each N times (flaky hunts)
+cargo xtask test usertests --programs futex,fork  # only the named programs of userspace/tests/
+cargo xtask test-arch  # Arch Linux's bash and coreutils, in OchraOS and on the host (bwrap)
+cargo xtask test-arch text ld  # only the named scripts of userspace/arch/cases/
+cargo xtask arch-list  # choose the Arch packages anew, with PGP check (needs pacman)
 OCHRA_ACCEL=tcg cargo xtask test boot  # without KVM (slow), as on a machine that has none
 cargo xtask check-unsafe  # fail if `unsafe` appears in code outside frame/
 cargo xtask fuzz --time 600  # fuzz the ext4 and EROFS crates (pinned nightly + cargo-fuzz 0.13.2)
@@ -142,5 +146,6 @@ the machine needed a reboot. On the owner's machine:
 - `docs/erofs.md` — EROFS: the format in short, LZ4, what is refused, tests
 - `docs/memory.md` — pages on demand, copy-on-write, running out of memory; OOM killer,
   `ochra-oomd`, ideas from macOS (plan)
+- `docs/processes.md` — starting programs, futexes, signals, timers, CPU time, limits
 - `docs/decisions.md` — log of design decisions
 - `CONTRIBUTING.md` — DCO, AI-assisted contributions, code style

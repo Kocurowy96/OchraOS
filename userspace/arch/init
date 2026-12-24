@@ -1,0 +1,24 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# The first program of the boot from the Arch disk (`init=/tests/init`, `cargo xtask test-arch`):
+# runs the script that `arch.case=` on the kernel's command line names, then waits forever, as
+# init must not end.
+
+echo "arch: bash $BASH_VERSION runs as process $$"
+read -r -a words < /proc/cmdline
+# What Linux leaves to user space (udev and systemd elsewhere): the machine's name, and the
+# names of the open files that bash uses for `<(command)`.
+echo ochraos > /proc/sys/kernel/hostname
+ln -s /proc/self/fd /dev/fd
+for name in 0:stdin 1:stdout 2:stderr; do
+    ln -s "/proc/self/fd/${name%:*}" "/dev/${name#*:}"
+done
+for word in "${words[@]}"; do
+    case $word in arch.case=*) /tests/run /results "${word#*=}" ;; esac
+done
+sync
+echo "arch: tests done"
+while true; do
+    read -r _
+done

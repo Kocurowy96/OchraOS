@@ -353,6 +353,59 @@ pub fn copy_to_user(destination: u64, source: &[u8]) -> Result<(), BadAddress> {
     Ok(())
 }
 
+/// Reads the 32-bit number at user address `address` in one go: a program that changes it with
+/// an atomic instruction at the same time is seen either before or after, never halfway.
+/// `address` must be a multiple of 4. Never waits, so it may be used while interrupts are off.
+pub fn load_from_user(address: u64) -> Result<u32, BadAddress> {
+    check_range(address, size_of::<u32>())?;
+    if !address.is_multiple_of(size_of::<u32>() as u64) {
+        return Err(BadAddress);
+    }
+    let smap = SMAP_ENABLED.load(Ordering::Relaxed);
+    // As in `copy`: no interrupt while SMAP is open.
+    let were_enabled = interrupts::disable();
+    if smap {
+        // SAFETY: `stac` exists because SMAP is on; `clac` follows below on every path.
+        unsafe { asm!("stac", options(nomem, nostack)) };
+    }
+    let value: u32;
+    let failed: u32;
+    // SAFETY: the address is in the user half (checked above), so a fault at label 2 is a page
+    // fault that continues at label 3 (fixup table).
+    unsafe {
+        asm!(
+            "2:",
+            "mov {value:e}, dword ptr [{address}]",
+            "xor {failed:e}, {failed:e}",
+            "jmp 4f",
+            "3:",
+            "mov {failed:e}, 1",
+            "4:",
+            ".pushsection .ochra_fixup, \"a\"",
+            ".balign 4",
+            ".long 2b - .",
+            ".long 3b - .",
+            ".popsection",
+            value = inout(reg) 0u32 => value,
+            failed = lateout(reg) failed,
+            address = in(reg) address,
+            options(nostack, readonly),
+        );
+    }
+    if smap {
+        // SAFETY: as for `stac`.
+        unsafe { asm!("clac", options(nomem, nostack)) };
+    }
+    if were_enabled {
+        interrupts::enable();
+    }
+    if failed == 0 {
+        Ok(value)
+    } else {
+        Err(BadAddress)
+    }
+}
+
 fn check_range(address: u64, length: usize) -> Result<(), BadAddress> {
     match address.checked_add(length as u64) {
         Some(end) if end <= USER_END => Ok(()),

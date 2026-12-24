@@ -81,14 +81,15 @@ fn kvm_works() -> Result<bool> {
     Ok(qemu.wait()?.success())
 }
 
-/// The QEMU command line shared by `run` and `test`.
-pub fn command(image: &Path, disks: &Disks) -> Result<Command> {
+/// The machine every boot gets, without disks: `memory` as QEMU's `-m` takes it. `image` is
+/// the boot image; the copy of the UEFI variables goes next to it.
+pub fn machine(image: &Path, memory: &str) -> Result<Command> {
     let (code, vars) = find_ovmf()?;
     let vars_copy = image.with_file_name("ovmf-vars.fd");
     std::fs::copy(&vars, &vars_copy)?;
 
     let mut qemu = Command::new("qemu-system-x86_64");
-    qemu.args(["-machine", "q35", "-m", "256M"])
+    qemu.args(["-machine", "q35", "-m", memory])
         // `max`: every CPU feature the accelerator can offer (we will want SMEP/SMAP later).
         // `+invtsc`: a TSC with a constant rate, as on real CPUs for many years; `max` leaves
         // it out under KVM (it stops live migration), and the monotonic clock would then
@@ -104,6 +105,12 @@ pub fn command(image: &Path, disks: &Disks) -> Result<Command> {
         .arg(pflash(&vars_copy, false))
         // A triple fault resets the machine; stop instead of looping through boot forever.
         .arg("-no-reboot");
+    Ok(qemu)
+}
+
+/// The QEMU command line shared by `run` and `test`: the machine with all test disks.
+pub fn command(image: &Path, disks: &Disks) -> Result<Command> {
+    let mut qemu = machine(image, "256M")?;
     // The test disks as two NVMe controllers. The first is QEMU's own (vendor 1b36) and
     // gets the fresh, writable copy for this boot. The second says it is Intel's
     // (`use-intel-id`), so the kernel must treat it as a real disk and never write to it

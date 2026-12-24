@@ -4,6 +4,15 @@ Short record of what was decided and why. Newest first.
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| 2026-12-24 | A file in `/proc` makes its contents when it is read from the start, no longer when it is opened | a shell opens `< /proc/self/cmdline` before the program starts; Linux's `seq_file` does the same |
+| 2026-12-24 | User and system time are divided by what the timer tick interrupts; only their sum is exact | reading the clock twice in every syscall would make all of them slower; Linux's usual configuration does it this way too |
+| 2026-12-24 | Timers are as precise as the tick (10 ms), and a kernel task sends their signals | nothing needs more yet; the interrupt handler stays short and needs no lock on processes |
+| 2026-12-24 | Every resource limit can be set and read, but only the number of descriptors (at most 65536) and the size of files are enforced | memory and processes are limited for the whole system (`docs/memory.md`); a limit that is silently ignored is written down in `docs/processes.md` |
+| 2026-12-24 | `nice`, scheduling policies and CPU affinity can be asked for; `nice` is stored, but the scheduler does not use it | coreutils and python only want consistent answers; priorities belong to a scheduler of their own |
+| 2026-12-24 | Extended attributes: `EOPNOTSUPP`, not `ENOSYS` | that is what Linux says for a filesystem without them, and programs (`ls`, `cp -a`) go on quietly |
+| 2026-12-24 | The leak check of the user tests repeats a round when it used more memory than the one before, four times at most | lists in the kernel grow once, when more tasks than ever wait for the same thing; a leak grows every time (a leak put in on purpose is found) |
+| 2026-12-24 | The Arch tests (`cargo xtask test-arch`) run one script per virtual machine, and compare text only where Linux gives the same text every time | a script that hangs does not hide the others; a race that bash loses on Linux too is no difference |
+| 2026-12-24 | A CI job of its own for the Arch tests, with 20 minutes; packages in the cache, only the printed results as an artifact | the owner's rule: the fast tests stay fast, and no image with Arch's packages is published |
 | 2026-12-24 | A round of visits to everyone who maps a file (truncating, writing back) skips the children of those it has visited: `fork` hands the number of the parent's last round on. Evicting visits only those that were there when it began | going through the list by number alone, a round never ended while programs forked faster than it went on; Linux holds a lock against `fork` for the whole round, but ours would be taken in the opposite order to the memory lock |
 | 2026-12-24 | Mapped clean pages are evicted only down to 1/32 of the memory | without a floor, a program that takes all the memory pushes out everyone's code before it is stopped, and all of them only read it again (thrashing) |
 | 2026-12-24 | `read` without any free memory goes through one frame of the kernel's reserve, one reader at a time, and does not keep the page | programs on a disk must still start and run when someone else has taken all the memory |

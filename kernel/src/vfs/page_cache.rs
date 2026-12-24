@@ -188,6 +188,8 @@ pub struct PageCache {
     pub(super) id: u64,
     backing: Backing,
     pub(super) pages: Mutex<BTreeMap<u64, Arc<Page>>>,
+    /// How many `pages` there are, for a file in memory (one on a disk loses some in `evict`).
+    held: AtomicU64,
     /// Held across a write and its size change, so appends and truncates do not interleave;
     /// and while a page becomes dirty, so none does during [`write_back`](Self::write_back).
     writes: Mutex<()>,
@@ -204,6 +206,7 @@ impl PageCache {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             backing,
             pages: Mutex::new(BTreeMap::new()),
+            held: AtomicU64::new(0),
             writes: Mutex::new(()),
             users: IrqMutex::new(Users::default()),
             writers: AtomicI32::new(0),
@@ -221,6 +224,22 @@ impl PageCache {
     /// Serialises the writers of the file (`write`, `truncate`) with their size updates.
     pub fn lock_writes(&self) -> MutexGuard<'_, ()> {
         self.writes.lock()
+    }
+
+    /// How many pages a file in memory has. Without the lock: whoever holds it may ask an inode
+    /// for its metadata, which this is part of.
+    pub fn held(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    /// The first page from `index` on that is cached, or (`missing`) that is not.
+    pub fn find(&self, index: u64, missing: bool) -> Option<u64> {
+        let pages = self.pages.lock();
+        let mut cached = pages.range(index..).map(|(&index, _)| index);
+        if missing {
+            return (index..).find(|&index| cached.next() != Some(index));
+        }
+        cached.next()
     }
 
     /// Page `index` if it is cached and nobody is busy with the cache. Never waits.
@@ -265,6 +284,7 @@ impl PageCache {
             .map_err(PageError::Failed)?;
         let page = Page::new(frame.into(), self.backing);
         pages.insert(index, page.clone());
+        self.held.store(pages.len() as u64, Ordering::Relaxed);
         Ok(page)
     }
 
@@ -327,6 +347,14 @@ impl PageCache {
         inode.read_page(index, &mut frame)?;
         SharedFrame::from(frame).read_bytes(within, buffer);
         Ok(())
+    }
+
+    /// Makes sure that page `index` is cached: a hole of a file in memory becomes zeros that
+    /// take room.
+    pub fn bring(&self, inode: &dyn Inode, index: u64) -> Result<(), Errno> {
+        self.page(inode, index, Purpose::Copy)
+            .map(drop)
+            .map_err(|error| self.errno(error))
     }
 
     /// Copies `data` into the file at `offset`; returns how many bytes went in (fewer only
@@ -428,6 +456,7 @@ impl PageCache {
             let mut pages = self.pages.lock();
             let mut removed = pages.split_off(&range.start);
             pages.append(&mut removed.split_off(&range.end));
+            self.held.store(pages.len() as u64, Ordering::Relaxed);
             for page in removed.values() {
                 // Before the programs' page tables are gone through: a fault that is under way
                 // sees this, or its page is found there.

@@ -182,8 +182,9 @@ and what is still missing:
 - **Synthetic filesystems** (`kernel/src/fs/synthetic.rs`): procfs, sysfs and devpts store
   nothing. A directory is a `Listing` that makes its entries when listed or looked up (with
   stable cookies: fixed entries in order, then e.g. `1000 + pid` in `/proc`); a file's
-  contents are made when it is opened (as Linux's `seq_file` on the first read), so one
-  open file reads one consistent snapshot; files report size 0 and refuse every change
+  contents are made by a read from its start (as Linux's `seq_file`; until stage 4, P2, when it
+  was opened), and later reads go on in the same text, so a file read once through is one
+  consistent snapshot; files report size 0 and refuse every change
   (`EPERM`). `Inode::open` lets such a filesystem make its own open files; the VFS asks it
   before the usual regular-file and device paths.
 - **No dentry cache for them**: a directory can say its entries must not be cached
@@ -302,9 +303,29 @@ The root disk, as Linux's `prepare_namespace` and `kernel_init` (`init/do_mounts
 - **`File::mapping`** says what `mmap` of an open file gives: a file, zeros (`/dev/zero`), or
   `ENODEV`. `/proc/<pid>/maps` shows the files; `(deleted)` marks one without a name.
 - `pread` and `pwrite` work on `/dev/zero`, `/dev/null`, `/dev/full` and `/dev/urandom`.
-- `O_PATH` does not exist yet (step P2).
 
-## Not in stage 3
+## As built in stage 4, P2
+
+- **`O_PATH`** opens a place instead of a file: the descriptor works for the `…at` calls,
+  `fstat`, `fchdir` and `/proc/self/fd`, everything else gives `EBADF`.
+- **Magic links**: `/proc/<pid>/fd/N`, `exe`, `cwd` and `root` lead to the file itself
+  (`Inode::follow`, Linux's `nd_jump_link`), not to the path that `readlink` shows. So they
+  also work for deleted files and for those without a name (`vfs/unnamed.rs`): bash passes
+  pipes to programs as `/dev/fd/63`.
+- **FIFOs** (`mkfifo`) work on tmpfs and ext4. The node stores nothing; whoever has it open
+  shares one `Pipe`, found by device and inode.
+- **`statx`**, `statfs`, `faccessat2`; `st_blocks` counts what a file really takes, with ext4's
+  tree blocks and without holes.
+- **Copying**: `preadv2`/`pwritev2`, `sendfile`, `copy_file_range`; `fallocate` makes room for a
+  file ahead (mode 0; on tmpfs it takes the memory). Punching holes gives `EOPNOTSUPP`.
+- **`renameat2`** with `RENAME_NOREPLACE`, and `RENAME_EXCHANGE` on tmpfs (`EINVAL` on ext4).
+- **Extended attributes** are not there: the calls say so (`EOPNOTSUPP`, an empty list), as a
+  filesystem without them does on Linux.
+- **`chroot`**: every process has a root directory, as Linux does it; `..` stops there.
+- **`Inode::metadata` may be called with the page cache's lock held**, so it must not take that
+  lock; tmpfs counts its pages in an atomic.
+
+## Not there yet
 
 File locks (`flock`, `fcntl` locks), `inotify`, extended attributes and ACLs, quotas,
-`O_DIRECT`, splice.
+`O_DIRECT`, `splice`, `O_TMPFILE`, holes with `SEEK_HOLE` on ext4.

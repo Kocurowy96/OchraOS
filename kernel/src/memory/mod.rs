@@ -37,11 +37,11 @@ use ochra_frame::mm::FRAME_SIZE;
 use ochra_frame::mm::frames::{self, Reserve};
 use ochra_frame::mm::user::{MapError, USER_END, UserAccess, UserSpace};
 
-use crate::errno::{EACCES, EEXIST, EINVAL, ENOMEM, EOPNOTSUPP, EOVERFLOW, EPERM, Errno};
+use crate::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENOMEM, EOPNOTSUPP, EOVERFLOW, EPERM, Errno};
 use crate::file::OpenFile;
 use crate::pressure;
 use crate::sched::Mutex;
-use crate::vfs::{DenyWrite, Page};
+use crate::vfs::{DenyWrite, Page, PageCache};
 use areas::{Area, Areas, FilePart, Flags, Kind};
 use files::{FilePage, Request, Sharing};
 
@@ -562,8 +562,23 @@ impl Memory {
         }
     }
 
+    /// Which byte of which file is at `address`, if it is in memory shared through a file (also
+    /// shared anonymous memory); `None` for memory of the process's own. `EFAULT` if the program
+    /// cannot read there.
+    pub fn shared_place(&self, address: u64) -> Result<Option<(Arc<PageCache>, u64)>, Errno> {
+        let area = self
+            .areas
+            .find(address)
+            .filter(|area| area.access.readable && !area.flags.guard)
+            .ok_or(EFAULT)?;
+        Ok(area.file.as_ref().filter(|part| part.shared).map(|part| {
+            let offset = part.first * FRAME_SIZE + (address - area.start);
+            (part.file.cache().clone(), offset)
+        }))
+    }
+
     /// Where `mmap` puts `length` bytes: at `address` if `flags` or free space there say so.
-    fn place(&self, address: u64, length: u64, flags: u64) -> Result<u64, Errno> {
+    pub fn place(&self, address: u64, length: u64, flags: u64) -> Result<u64, Errno> {
         if flags & (map::FIXED | map::FIXED_NOREPLACE) != 0 {
             if !address.is_multiple_of(FRAME_SIZE) {
                 return Err(EINVAL);

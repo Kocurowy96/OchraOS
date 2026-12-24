@@ -5,27 +5,35 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::{InodeRef, Metadata, Path, Timestamp, WriteAccess, too_much_dirty};
-use crate::errno::{EBADF, EFBIG, EINVAL, EISDIR, ENODEV, ENOMEM, Errno};
+use crate::errno::{
+    EBADF, EFBIG, EINVAL, EISDIR, ENODEV, ENOMEM, ENOTTY, ENXIO, EOPNOTSUPP, Errno,
+};
 use crate::file::{File, Mapping, flags};
+use crate::limits::{self, Resource};
 use crate::pressure;
 use crate::sched::Mutex;
+use crate::syscall::write_user;
 
 /// The largest file size (Linux's `MAX_LFS_FILESIZE` on 64-bit).
 const MAX_FILE_SIZE: u64 = i64::MAX as u64;
 
 /// `lseek`'s `whence`.
-const SEEK_SET: u32 = 0;
-const SEEK_CUR: u32 = 1;
+pub const SEEK_SET: u32 = 0;
+pub const SEEK_CUR: u32 = 1;
 const SEEK_END: u32 = 2;
+/// The next data, or the next hole, from the offset on.
+const SEEK_DATA: u32 = 3;
+const SEEK_HOLE: u32 = 4;
 
 /// A regular file or a directory, opened. Each `open` makes a new one with its own position;
 /// `dup` and `fork` share it (through the `OpenFile`).
 pub struct VfsFile {
     path: Path,
     access_mode: u32,
-    append: bool,
+    append: AtomicBool,
     /// Keeps the file from being run as a program while it is open for writing.
     _write_access: Option<WriteAccess>,
     /// For a regular file, the byte offset; for a directory, the cookie where a listing
@@ -43,7 +51,7 @@ impl VfsFile {
         Ok(Self {
             path,
             access_mode,
-            append,
+            append: AtomicBool::new(append),
             _write_access: write_access,
             position: Mutex::new(0),
         })
@@ -73,16 +81,16 @@ impl VfsFile {
         Ok(count)
     }
 
-    /// Writes at `offset` (at the end with `O_APPEND`); returns the count and where the
-    /// write ended.
-    fn write_to(&self, data: &[u8], offset: u64) -> Result<(usize, u64), Errno> {
+    /// Writes at `offset`, or if `append`, at the end; returns the count and where the write
+    /// ended.
+    fn write_to(&self, data: &[u8], offset: u64, append: bool) -> Result<(usize, u64), Errno> {
         if !self.writable() {
             return Err(EBADF);
         }
         let inode = self.path.inode();
         let mut attempts = 0;
         let written = loop {
-            match self.write_locked(inode, data, offset) {
+            match self.write_locked(inode, data, offset, append) {
                 // Dirty pages may be what fills the memory. Not for ever: others may take what
                 // is freed here.
                 Err(ENOMEM) if attempts < 10 && pressure::reclaim_dirty() > 0 => attempts += 1,
@@ -103,15 +111,17 @@ impl VfsFile {
         inode: &InodeRef,
         data: &[u8],
         offset: u64,
+        append: bool,
     ) -> Result<(usize, u64), Errno> {
         let cache = inode.page_cache().ok_or(EINVAL)?;
         let _writes = cache.lock_writes();
-        let offset = if self.append {
+        let offset = if append {
             inode.metadata().size
         } else {
             offset
         };
-        let room = MAX_FILE_SIZE.saturating_sub(offset);
+        let largest = MAX_FILE_SIZE.min(limits::own(Resource::FileSize));
+        let room = largest.saturating_sub(offset);
         if room == 0 && !data.is_empty() {
             return Err(EFBIG);
         }
@@ -206,14 +216,31 @@ impl File for VfsFile {
 
     fn write(&self, data: &[u8], _nonblocking: bool) -> Result<usize, Errno> {
         let mut position = self.position.lock();
-        let (count, end) = self.write_to(data, *position)?;
+        let (count, end) = self.write_to(data, *position, self.append())?;
         *position = end;
         Ok(count)
     }
 
     fn write_at(&self, data: &[u8], offset: u64) -> Result<usize, Errno> {
         // With `O_APPEND`, Linux appends even here (`man 2 pwrite`, BUGS).
-        self.write_to(data, offset).map(|(count, _)| count)
+        self.write_to(data, offset, self.append())
+            .map(|(count, _)| count)
+    }
+
+    fn write_placed(
+        &self,
+        data: &[u8],
+        offset: Option<u64>,
+        append: bool,
+        _nonblocking: bool,
+    ) -> Result<usize, Errno> {
+        if let Some(offset) = offset {
+            return self.write_to(data, offset, append).map(|(count, _)| count);
+        }
+        let mut position = self.position.lock();
+        let (count, end) = self.write_to(data, *position, append)?;
+        *position = end;
+        Ok(count)
     }
 
     fn access_mode(&self) -> u32 {
@@ -221,7 +248,23 @@ impl File for VfsFile {
     }
 
     fn append(&self) -> bool {
-        self.append
+        self.append.load(Ordering::Relaxed)
+    }
+
+    fn set_append(&self, append: bool) {
+        self.append.store(append, Ordering::Relaxed);
+    }
+
+    fn ioctl(&self, request: u64, argument: u64) -> Result<u64, Errno> {
+        /// How many bytes there are from the position to the end (`int *argp`).
+        const FIONREAD: u64 = 0x541b;
+        let metadata = self.path.metadata();
+        if request != FIONREAD || !metadata.is_regular() {
+            return Err(ENOTTY);
+        }
+        let left = metadata.size.wrapping_sub(*self.position.lock());
+        write_user(argument, &(left as u32).to_le_bytes())?;
+        Ok(0)
     }
 
     fn stat(&self) -> Metadata {
@@ -240,6 +283,13 @@ impl File for VfsFile {
         let base = match whence {
             SEEK_SET => 0,
             SEEK_CUR => *position,
+            SEEK_DATA | SEEK_HOLE if !directory => {
+                let size = self.path.metadata().size;
+                let from = u64::try_from(offset).ok().filter(|&from| from < size);
+                let inode = self.path.inode();
+                *position = inode.seek_data(from.ok_or(ENXIO)?, size, whence == SEEK_HOLE)?;
+                return Ok(*position);
+            }
             SEEK_END if !directory => self.path.metadata().size,
             _ => return Err(EINVAL),
         };
@@ -318,6 +368,27 @@ impl File for VfsFile {
         truncate(&self.path, size)
     }
 
+    fn allocate(&self, offset: u64, length: u64) -> Result<(), Errno> {
+        let inode = self.path.inode();
+        let cache = inode.page_cache().ok_or(EOPNOTSUPP)?;
+        let _writes = cache.lock_writes();
+        let old_size = inode.metadata().size;
+        let end = offset.checked_add(length).ok_or(EFBIG)?;
+        let largest = MAX_FILE_SIZE.min(limits::own(Resource::FileSize));
+        if end > old_size && end > largest {
+            return Err(EFBIG);
+        }
+        // As a write that starts past the end (see `write_locked`).
+        cache.zero_after(old_size);
+        inode.allocate(offset, length)?;
+        let now = Timestamp::now();
+        inode.set_metadata(&mut |metadata| {
+            metadata.size = old_size.max(end);
+            metadata.modified = now;
+            metadata.changed = now;
+        })
+    }
+
     fn mapping(&self) -> Result<Mapping, Errno> {
         let inode = self.path.inode();
         inode.page_cache().ok_or(ENODEV)?;
@@ -346,6 +417,9 @@ pub fn truncate(path: &Path, size: u64) -> Result<(), Errno> {
     let _access = cache.write_access()?;
     let _writes = cache.lock_writes();
     let old_size = path.metadata().size;
+    if size > old_size && size > limits::own(Resource::FileSize) {
+        return Err(EFBIG);
+    }
     let now = Timestamp::now();
     // The size first: a read that comes between the two then stops at the new end, and so
     // cannot bring a page past it back from the disk after the cache dropped it.

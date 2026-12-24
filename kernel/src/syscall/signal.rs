@@ -11,7 +11,9 @@ use super::{SyscallResult, current, read_user, write_user};
 use crate::errno::{EINVAL, EPERM, ERESTARTNOHAND, ESRCH, Errno};
 use crate::process::{self, Process};
 use crate::sched::WaitQueue;
-use crate::signal::{self, Action, Info, MAX_SIGNAL, SIGCONT, SIGKILL, SIGSTOP, UNBLOCKABLE, code};
+use crate::signal::{
+    self, Action, AlternateStack, Info, MAX_SIGNAL, SIGCONT, SIGKILL, SIGSTOP, UNBLOCKABLE, code,
+};
 
 /// The size of the kernel's signal set: 64 bits. The C library passes it to every call.
 const SET_SIZE: u64 = 8;
@@ -112,6 +114,36 @@ pub fn rt_sigprocmask(how: u64, set: u64, old: u64, set_size: u64) -> SyscallRes
         write_user(old, &previous.to_le_bytes())?;
     }
     // A signal unblocked here is delivered on the way back (`signal::on_return`).
+    Ok(0)
+}
+
+/// `sigaltstack(ss, old_ss)`: the stack for handlers with `SA_ONSTACK`. It cannot change while
+/// one of them runs on it.
+pub fn sigaltstack(context: &UserContext, new: u64, old: u64) -> SyscallResult {
+    let stack_pointer = context.stack_pointer();
+    let new = match new {
+        0 => None,
+        address => {
+            let mut bytes = [0; 24];
+            read_user(&mut bytes, address)?;
+            Some(bytes)
+        }
+    };
+    let process = current()?;
+    let previous = {
+        let mut signals = process.signals.lock();
+        let previous = signals.alternate_stack;
+        if let Some(new) = new {
+            if previous.holds(stack_pointer) {
+                return Err(EPERM);
+            }
+            signals.alternate_stack = AlternateStack::from_bytes(&new)?;
+        }
+        previous
+    };
+    if old != 0 {
+        write_user(old, &previous.to_bytes(stack_pointer))?;
+    }
     Ok(0)
 }
 
@@ -262,10 +294,7 @@ pub fn kill(pid: i32, number: u64) -> SyscallResult {
         pid if pid <= 0 => Reach::Group,
         _ => Reach::One,
     };
-    let info = Info::Sent {
-        code: code::SI_USER,
-        sender: process.id,
-    };
+    let info = signal::from_user(&process);
     send_to(&process, &targets, number, info, reach)
 }
 
@@ -279,6 +308,7 @@ pub fn tkill(tid: i32, number: u64) -> SyscallResult {
     let info = Info::Sent {
         code: code::SI_TKILL,
         sender: process.id,
+        user: process.credentials.lock().user,
     };
     send_to(&process, &targets, number, info, Reach::One)
 }

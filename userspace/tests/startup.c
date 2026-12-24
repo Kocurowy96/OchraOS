@@ -33,6 +33,25 @@ int main(int argc, char **argv, char **envp) {
     check("AT_RANDOM set", getauxval(AT_RANDOM) != 0);
     check("AT_EXECFN set", getauxval(AT_EXECFN) != 0);
 
+    check("AT_EXECFN is the path", access((const char *)getauxval(AT_EXECFN), X_OK) == 0);
+    printf("AT_PLATFORM: %s\n", (const char *)getauxval(AT_PLATFORM));
+    check("AT_MINSIGSTKSZ", getauxval(AT_MINSIGSTKSZ) >= 1000);
+    // Bits every x86-64 CPU has: the FPU, the TSC, FXSAVE, SSE and SSE2.
+    check("AT_HWCAP", (getauxval(AT_HWCAP) & 0x7000011) == 0x7000011);
+    check("AT_UID and the like", getauxval(AT_UID) == getuid() && getauxval(AT_EUID) == geteuid() &&
+                                     getauxval(AT_GID) == getgid() && getauxval(AT_EGID) == getegid());
+    report("AT_CLKTCK", (long)getauxval(AT_CLKTCK));
+    // The same order as on Linux, without what only one of the two has: the vDSO (33) and the
+    // sizes for rseq(2) (27, 28).
+    printf("auxv:");
+    const unsigned long *entry = (const unsigned long *)(envp + environment + 1);
+    for (; entry[0] != AT_NULL; entry += 2) {
+        if (entry[0] != 33 && entry[0] != 27 && entry[0] != 28) {
+            printf(" %lu", entry[0]);
+        }
+    }
+    printf("\n");
+
     check("stack aligned to 16 bytes in main", ((uintptr_t)__builtin_frame_address(0) % 16) == 0);
     counter++;
     report("thread-local counter", counter);

@@ -441,22 +441,7 @@ fn create(path: &Path, disk: u32, root: &Path) -> Result<()> {
     drop(file);
 
     // `--no-reread --no-tell-kernel`: it is a file, not a disk the host kernel knows.
-    let mut sfdisk = Command::new("sfdisk")
-        .args(["--quiet", "--no-reread", "--no-tell-kernel"])
-        .arg(path)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("cannot start sfdisk (util-linux): {error}"))?;
-    sfdisk
-        .stdin
-        .take()
-        .expect("stdin is piped")
-        .write_all(layout(disk).as_bytes())?;
-    let status = sfdisk.wait()?;
-    if !status.success() {
-        return Err(format!("sfdisk failed ({status})").into());
-    }
+    partition(path, &layout(disk))?;
 
     let mut file = OpenOptions::new().write(true).open(path)?;
     let start = PATTERN_START * SECTOR;
@@ -479,6 +464,27 @@ fn create(path: &Path, disk: u32, root: &Path) -> Result<()> {
     }
     file.seek(SeekFrom::Start(ROOT_START * SECTOR))?;
     file.write_all(&filesystem)?;
+    Ok(())
+}
+
+/// Writes the partition table that `script` describes into the disk image `path`.
+pub fn partition(path: &Path, script: &str) -> Result<()> {
+    let mut sfdisk = Command::new("sfdisk")
+        .args(["--quiet", "--no-reread", "--no-tell-kernel"])
+        .arg(path)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("cannot start sfdisk (util-linux): {error}"))?;
+    sfdisk
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(script.as_bytes())?;
+    let status = sfdisk.wait()?;
+    if !status.success() {
+        return Err(format!("sfdisk failed ({status})").into());
+    }
     Ok(())
 }
 

@@ -39,11 +39,14 @@ use ochra_frame::task;
 use ochra_frame::user_mode::{Registers, UserContext, UserFault};
 
 use crate::errno::{
-    EFAULT, EINTR, ERESTART_RESTARTBLOCK, ERESTARTNOHAND, ERESTARTNOINTR, ERESTARTSYS, Errno,
+    EFAULT, EINTR, EINVAL, ENOMEM, ERESTART_RESTARTBLOCK, ERESTARTNOHAND, ERESTARTNOINTR,
+    ERESTARTSYS, Errno,
 };
+use crate::futex;
 use crate::memory::FaultError;
 use crate::process::{self, Exit, Process};
 use crate::syscall::{read_user, write_user};
+use crate::timers;
 
 pub const SIGHUP: u8 = 1;
 pub const SIGINT: u8 = 2;
@@ -56,6 +59,7 @@ pub const SIGFPE: u8 = 8;
 pub const SIGKILL: u8 = 9;
 pub const SIGSEGV: u8 = 11;
 pub const SIGPIPE: u8 = 13;
+pub const SIGALRM: u8 = 14;
 pub const SIGCHLD: u8 = 17;
 pub const SIGCONT: u8 = 18;
 pub const SIGSTOP: u8 = 19;
@@ -65,6 +69,8 @@ pub const SIGTTOU: u8 = 22;
 pub const SIGURG: u8 = 23;
 pub const SIGXCPU: u8 = 24;
 pub const SIGXFSZ: u8 = 25;
+pub const SIGVTALRM: u8 = 26;
+pub const SIGPROF: u8 = 27;
 pub const SIGWINCH: u8 = 28;
 pub const SIGSYS: u8 = 31;
 /// The highest signal number (Linux's `_NSIG`).
@@ -88,6 +94,8 @@ pub mod flags {
     pub const SA_NOCLDSTOP: u64 = 1;
     pub const SA_NOCLDWAIT: u64 = 2;
     pub const SA_RESTORER: u64 = 0x0400_0000;
+    /// The handler runs on the alternate stack (`sigaltstack`), if there is one.
+    pub const SA_ONSTACK: u64 = 0x0800_0000;
     pub const SA_RESTART: u64 = 0x1000_0000;
     pub const SA_NODEFER: u64 = 0x4000_0000;
     pub const SA_RESETHAND: u64 = 0x8000_0000;
@@ -110,6 +118,8 @@ pub enum RestartBlock {
     /// A relative `nanosleep`/`clock_nanosleep`: sleep until `deadline` (monotonic), and
     /// write the time left to `remaining` (if not 0) if interrupted again.
     Sleep { deadline: u64, remaining: u64 },
+    /// A `futex` wait with a time limit: the same again, until the same `deadline`.
+    Futex(futex::Wait),
 }
 
 /// What the default action does with a signal.
@@ -136,10 +146,20 @@ fn default_action(signal: u8) -> Default {
 /// Where a signal came from, for the handler (`siginfo_t`).
 #[derive(Clone, Copy, Debug)]
 pub enum Info {
-    /// Sent by a process (`kill`: `SI_USER`, `tkill`: `SI_TKILL`) or by the kernel.
-    Sent { code: i32, sender: u32 },
-    /// A child exited (`SIGCHLD`).
-    Child { code: i32, child: u32, status: i32 },
+    /// Sent by a process (`kill`: `SI_USER`, `tkill`: `SI_TKILL`) or by the kernel. With the
+    /// sender's real user.
+    Sent { code: i32, sender: u32, user: u32 },
+    /// A child exited (`SIGCHLD`): its real user, and the CPU time it used in ticks.
+    Child {
+        code: i32,
+        child: u32,
+        user: u32,
+        status: i32,
+        user_time: u64,
+        system_time: u64,
+    },
+    /// A POSIX timer (`timer_create`). `overrun` is known when the signal is delivered.
+    Timer { id: i32, overrun: i32, value: u64 },
     /// A CPU exception.
     Fault {
         code: i32,
@@ -152,6 +172,7 @@ pub enum Info {
 /// `si_code` values.
 pub mod code {
     pub const SI_USER: i32 = 0;
+    pub const SI_TIMER: i32 = -2;
     pub const SI_TKILL: i32 = -6;
     pub const SI_KERNEL: i32 = 0x80;
     pub const CLD_EXITED: i32 = 1;
@@ -169,20 +190,31 @@ impl Info {
         let mut bytes = [0; 128];
         bytes[0..4].copy_from_slice(&i32::from(signal).to_le_bytes());
         let code = match self {
-            Self::Sent { code, sender } => {
-                // `si_pid`, then `si_uid` (0, root: there are no users yet).
+            Self::Sent { code, sender, user } => {
                 bytes[16..20].copy_from_slice(&sender.to_le_bytes());
+                bytes[20..24].copy_from_slice(&user.to_le_bytes());
                 code
             }
             Self::Child {
                 code,
                 child,
+                user,
                 status,
+                user_time,
+                system_time,
             } => {
                 bytes[16..20].copy_from_slice(&child.to_le_bytes());
+                bytes[20..24].copy_from_slice(&user.to_le_bytes());
                 bytes[24..28].copy_from_slice(&status.to_le_bytes());
-                // `si_utime` and `si_stime` stay 0: no time accounting yet.
+                bytes[32..40].copy_from_slice(&user_time.to_le_bytes());
+                bytes[40..48].copy_from_slice(&system_time.to_le_bytes());
                 code
+            }
+            Self::Timer { id, overrun, value } => {
+                bytes[16..20].copy_from_slice(&id.to_le_bytes());
+                bytes[20..24].copy_from_slice(&overrun.to_le_bytes());
+                bytes[24..32].copy_from_slice(&value.to_le_bytes());
+                code::SI_TIMER
             }
             Self::Fault { code, address, .. } => {
                 bytes[16..24].copy_from_slice(&address.to_le_bytes());
@@ -191,6 +223,72 @@ impl Info {
         };
         bytes[8..12].copy_from_slice(&code.to_le_bytes());
         bytes
+    }
+}
+
+/// The stack for handlers that ask for it with `SA_ONSTACK` (`sigaltstack`): a program that
+/// overflowed its stack can still handle the `SIGSEGV` there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AlternateStack {
+    pub start: u64,
+    /// 0: there is none.
+    pub size: u64,
+    /// `SS_AUTODISARM`: there is none while a handler runs on it, so the handler may switch
+    /// to other code that sets up its own.
+    pub disarm: bool,
+}
+
+impl AlternateStack {
+    /// `ss_flags` (`include/uapi/linux/signal.h`).
+    pub const SS_ONSTACK: u32 = 1;
+    pub const SS_DISABLE: u32 = 2;
+    pub const SS_AUTODISARM: u32 = 1 << 31;
+
+    /// Whether a program with this stack pointer runs on it now. With `SS_AUTODISARM` it
+    /// never counts as on it.
+    pub fn holds(&self, stack_pointer: u64) -> bool {
+        // The stack grows down: its end belongs to it, its start is full.
+        !self.disarm && stack_pointer > self.start && stack_pointer - self.start <= self.size
+    }
+
+    /// `stack_t`: address, flags, size.
+    pub fn to_bytes(self, stack_pointer: u64) -> [u8; 24] {
+        let mut flags = match self.size {
+            0 => Self::SS_DISABLE,
+            _ if self.holds(stack_pointer) => Self::SS_ONSTACK,
+            _ => 0,
+        };
+        if self.disarm {
+            flags |= Self::SS_AUTODISARM;
+        }
+        let mut bytes = [0; 24];
+        bytes[..8].copy_from_slice(&self.start.to_le_bytes());
+        bytes[8..12].copy_from_slice(&flags.to_le_bytes());
+        bytes[16..].copy_from_slice(&self.size.to_le_bytes());
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; 24]) -> Result<Self, Errno> {
+        /// The least Linux takes on a CPU without AVX-512 (`MINSIGSTKSZ`).
+        const SMALLEST: u64 = 2048;
+        let word = |at: usize| u64::from_le_bytes(bytes[at..][..8].try_into().expect("8 bytes"));
+        let flags = word(8) as u32;
+        let disarm = flags & Self::SS_AUTODISARM != 0;
+        match flags & !Self::SS_AUTODISARM {
+            Self::SS_DISABLE => Ok(Self {
+                start: 0,
+                size: 0,
+                disarm,
+            }),
+            // `SS_ONSTACK` was always accepted here, and means nothing.
+            0 | Self::SS_ONSTACK if word(16) < SMALLEST => Err(ENOMEM),
+            0 | Self::SS_ONSTACK => Ok(Self {
+                start: word(0),
+                size: word(16),
+                disarm,
+            }),
+            _ => Err(EINVAL),
+        }
     }
 }
 
@@ -213,6 +311,7 @@ pub struct Signals {
     /// The mask to restore after a handler started by `rt_sigsuspend` (which runs with a
     /// temporary mask).
     pub saved_mask: Option<u64>,
+    pub alternate_stack: AlternateStack,
 }
 
 impl Signals {
@@ -225,6 +324,7 @@ impl Signals {
             restart: None,
             restart_block: None,
             saved_mask: None,
+            alternate_stack: AlternateStack::default(),
         }
     }
 
@@ -233,13 +333,16 @@ impl Signals {
         Self {
             actions: self.actions.clone(),
             blocked: self.blocked,
+            alternate_stack: self.alternate_stack,
             ..Self::new()
         }
     }
 
     /// `execve`: handlers belong to the old program, so they go back to the default;
-    /// ignored signals stay ignored. The mask and pending signals stay.
+    /// ignored signals stay ignored. The mask and pending signals stay. The alternate stack was
+    /// in the old program's memory.
     pub fn reset_handlers(&mut self) {
+        self.alternate_stack = AlternateStack::default();
         for action in self.actions.iter_mut() {
             let ignored = action.handler == SIG_IGN;
             *action = Action::default();
@@ -325,21 +428,28 @@ impl Signals {
         let signal = deliverable.trailing_zeros() as u8 + 1;
         let info = self.info[usize::from(signal - 1)].take();
         self.pending &= !bit(signal);
-        let info = info.unwrap_or(Info::Sent {
-            code: code::SI_KERNEL,
-            sender: 0,
-        });
+        let info = info.unwrap_or(from_kernel());
         Some((signal, info, self.action(signal)))
     }
+}
+
+/// What became of a signal that was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    Pending,
+    /// One was pending before, which counts for both.
+    AlreadyPending,
+    /// The process ignores it, or has ended.
+    Dropped,
 }
 
 /// Sends `signal` to `process`. A signal it ignores is dropped at once (unless blocked:
 /// the action may change before it is unblocked); a signal already pending is not queued
 /// twice. Init never gets signals it has no handler for, so it cannot be killed by mistake
 /// (as in Linux).
-pub fn send(process: &Process, signal: u8, info: Info) {
+pub fn send(process: &Process, signal: u8, info: Info) -> Sent {
     if process.exit().is_some() {
-        return;
+        return Sent::Dropped;
     }
     // Job control happens when the signal is sent, even if it is blocked or ignored.
     if signal == SIGCONT {
@@ -350,16 +460,21 @@ pub fn send(process: &Process, signal: u8, info: Info) {
     } else if is_stop(signal) {
         process.signals.lock().discard(SIGCONT);
     }
-    let wake = {
+    let (wake, sent) = {
         let mut signals = process.signals.lock();
         let blocked = signals.blocked & bit(signal) != 0;
         let default = signals.action(signal).handler == SIG_DFL;
         let dropped = !blocked && (signals.ignores(signal) || default && process::is_init(process));
-        if !dropped && signals.pending & bit(signal) == 0 {
+        let sent = if dropped {
+            Sent::Dropped
+        } else if signals.pending & bit(signal) != 0 {
+            Sent::AlreadyPending
+        } else {
             signals.pending |= bit(signal);
             signals.info[usize::from(signal - 1)] = Some(info);
-        }
-        !dropped && !blocked
+            Sent::Pending
+        };
+        (!dropped && !blocked, sent)
     };
     // Only now, with `SIGCONT` already pending: the process may run on another CPU at once and
     // must find it there, or it could even exit before its handler ran (Linux does both under
@@ -372,6 +487,7 @@ pub fn send(process: &Process, signal: u8, info: Info) {
     if wake && let Some(task) = process.task() {
         crate::sched::wake(&task);
     }
+    sent
 }
 
 fn is_stop(signal: u8) -> bool {
@@ -392,6 +508,16 @@ pub fn from_kernel() -> Info {
     Info::Sent {
         code: code::SI_KERNEL,
         sender: 0,
+        user: 0,
+    }
+}
+
+/// The information of a signal that `process` causes itself, or sends with `kill`.
+pub fn from_user(process: &Process) -> Info {
+    Info::Sent {
+        code: code::SI_USER,
+        sender: process.id,
+        user: process.credentials.lock().user,
     }
 }
 
@@ -459,9 +585,12 @@ pub fn on_return(context: &mut UserContext) {
     };
     let mut restart = process.signals.lock().restart.take();
     loop {
-        let Some((signal, info, action)) = process.signals.lock().take_next() else {
+        let Some((signal, mut info, action)) = process.signals.lock().take_next() else {
             break;
         };
+        if let Info::Timer { id, overrun, .. } = &mut info {
+            *overrun = timers::delivered(&process, *id);
+        }
         match action.handler {
             SIG_IGN => continue,
             SIG_DFL => match default_action(signal) {
@@ -482,11 +611,12 @@ pub fn on_return(context: &mut UserContext) {
         if let Some(number) = restart.take() {
             finish_syscall(context, number, Some(action.flags));
         }
-        let mask = {
+        let (mask, stack) = {
             let signals = process.signals.lock();
-            signals.saved_mask.unwrap_or(signals.blocked)
+            let mask = signals.saved_mask.unwrap_or(signals.blocked);
+            (mask, signals.alternate_stack)
         };
-        if setup_frame(context, signal, info, &action, mask).is_err() {
+        if setup_frame(context, signal, info, &action, mask, stack).is_err() {
             // No room for the frame (or no restorer): the program cannot go on.
             process::exit(process, Exit::Signal(SIGSEGV));
         }
@@ -494,6 +624,9 @@ pub fn on_return(context: &mut UserContext) {
         signals.saved_mask = None;
         // A handler ran: the interrupted syscall failed with `EINTR`, nothing to go on with.
         signals.restart_block = None;
+        if stack.disarm {
+            signals.alternate_stack = AlternateStack::default();
+        }
         signals.blocked |= action.mask;
         if action.flags & flags::SA_NODEFER == 0 {
             signals.blocked |= bit(signal);
@@ -545,8 +678,8 @@ fn finish_syscall(context: &mut UserContext, number: u64, handler_flags: Option<
 /// `siginfo_t`. The x87/SSE state goes separately, above it.
 mod frame {
     pub const UCONTEXT: u64 = 8;
-    /// In the `ucontext`: `uc_stack.ss_flags`, `uc_mcontext` and `uc_sigmask`.
-    pub const STACK_FLAGS: usize = 16 + 8;
+    /// In the `ucontext`: `uc_stack`, `uc_mcontext` and `uc_sigmask`.
+    pub const STACK: usize = 16;
     pub const MCONTEXT: usize = 40;
     pub const SIGMASK: usize = 296;
     pub const UCONTEXT_SIZE: usize = 304;
@@ -558,13 +691,15 @@ mod frame {
     pub const OLD_MASK: usize = 168;
     pub const FAULT_ADDRESS: usize = 176;
     pub const FPU_STATE: usize = 184;
-    /// `uc_stack.ss_flags`: no alternate signal stack.
-    pub const SS_DISABLE: u32 = 2;
     /// Bytes below the stack pointer the program may use without moving it (the System V
     /// "red zone"); the frame goes below them.
     pub const RED_ZONE: u64 = 128;
     pub const FPU_SIZE: u64 = 512;
 }
+
+/// The least room a handler's stack needs for the frame alone (`AT_MINSIGSTKSZ`), with the
+/// most that the alignment takes.
+pub const SMALLEST_STACK: u64 = (frame::FPU_SIZE + 63 + frame::SIZE + 15 + 8).next_multiple_of(16);
 
 /// The order of the registers in `struct sigcontext`.
 fn register_list(registers: &mut Registers) -> [&mut u64; 18] {
@@ -591,7 +726,8 @@ fn register_list(registers: &mut Registers) -> [&mut u64; 18] {
     ]
 }
 
-/// Writes the signal frame below the program's stack pointer and makes the program continue
+/// Writes the signal frame below the program's stack pointer, or on the alternate stack
+/// `stack` if there is one and the action wants it, and makes the program continue
 /// in the handler: `handler(signal, &info, &ucontext)`, returning to `sa_restorer`.
 fn setup_frame(
     context: &mut UserContext,
@@ -599,6 +735,7 @@ fn setup_frame(
     info: Info,
     action: &Action,
     mask: u64,
+    stack: AlternateStack,
 ) -> Result<(), Errno> {
     // x86-64 programs must give a restorer (the C library always does).
     if action.flags & flags::SA_RESTORER == 0 {
@@ -606,15 +743,26 @@ fn setup_frame(
     }
     let mut registers = context.registers();
     let below = |address: u64, size: u64| address.checked_sub(size).ok_or(EFAULT);
+    // A handler that interrupts another one there goes on below it.
+    let on_alternate = stack.holds(registers.rsp);
+    let switch = action.flags & flags::SA_ONSTACK != 0 && stack.size != 0 && !on_alternate;
+    let top = match switch {
+        true => stack.start.saturating_add(stack.size),
+        false => below(registers.rsp, frame::RED_ZONE)?,
+    };
     // As Linux's `get_sigframe`: the FPU state 64-byte aligned, the frame so that the
     // stack pointer is 16-byte aligned plus 8, as right after a `call`.
-    let fpu_address = below(below(registers.rsp, frame::RED_ZONE)?, frame::FPU_SIZE)? & !63;
+    let fpu_address = below(top, frame::FPU_SIZE)? & !63;
     let frame_address = below(below(fpu_address, frame::SIZE)? & !15, 8)?;
+    if (on_alternate || switch) && frame_address < stack.start {
+        // It is full. What lies below it is not a stack, and must not be overwritten.
+        return Err(EFAULT);
+    }
 
     let mut bytes = [0; frame::SIZE as usize];
     bytes[..8].copy_from_slice(&action.restorer.to_le_bytes());
     let ucontext = &mut bytes[frame::UCONTEXT as usize..frame::INFO as usize];
-    ucontext[frame::STACK_FLAGS..][..4].copy_from_slice(&frame::SS_DISABLE.to_le_bytes());
+    ucontext[frame::STACK..][..24].copy_from_slice(&stack.to_bytes(registers.rsp));
     let mcontext = &mut ucontext[frame::MCONTEXT..frame::SIGMASK];
     for (index, value) in register_list(&mut registers).into_iter().enumerate() {
         mcontext[index * 8..][..8].copy_from_slice(&value.to_le_bytes());
@@ -680,42 +828,52 @@ pub fn sigreturn(process: &Arc<Process>, context: &mut UserContext) -> Result<u6
         task::set_fpu_state(&fpu);
     }
     context.set_registers(&registers);
-    process.signals.lock().blocked = word(frame::SIGMASK) & !UNBLOCKABLE;
+    let stack = ucontext[frame::STACK..][..24].try_into().expect("24 bytes");
+    let mut signals = process.signals.lock();
+    signals.blocked = word(frame::SIGMASK) & !UNBLOCKABLE;
+    // As if with `sigaltstack`, whose errors do not matter here: back on that stack, it cannot
+    // be changed, and need not be.
+    if !signals.alternate_stack.holds(registers.rsp)
+        && let Ok(stack) = AlternateStack::from_bytes(stack)
+    {
+        signals.alternate_stack = stack;
+    }
+    drop(signals);
     Ok(registers.rax)
 }
 
 /// A signal frame the program broke: `SIGSEGV`, as in Linux.
 fn bad_frame(process: &Process) -> Errno {
-    let info = Info::Sent {
-        code: code::SI_KERNEL,
-        sender: 0,
-    };
-    force(process, SIGSEGV, info);
+    force(process, SIGSEGV, from_kernel());
     EFAULT
 }
 
 /// The `SIGCHLD` information for a child that stopped (`signal`) or continued (`None`).
-pub fn child_stopped(child: u32, signal: Option<u8>) -> Info {
+pub fn child_stopped(child: &Process, signal: Option<u8>) -> Info {
     let (code, status) = match signal {
         Some(signal) => (code::CLD_STOPPED, i32::from(signal)),
         None => (code::CLD_CONTINUED, i32::from(SIGCONT)),
     };
-    Info::Child {
-        code,
-        child,
-        status,
-    }
+    child_changed(child, code, status)
 }
 
 /// The `si_code` of a `SIGCHLD` and the status for a child that ended with `exit`.
-pub fn child_info(child: u32, exit: Exit) -> Info {
+pub fn child_info(child: &Process, exit: Exit) -> Info {
     let (code, status) = match exit {
         Exit::Status(status) => (code::CLD_EXITED, i32::from(status)),
         Exit::Signal(signal) => (code::CLD_KILLED, i32::from(signal)),
     };
+    child_changed(child, code, status)
+}
+
+fn child_changed(child: &Process, code: i32, status: i32) -> Info {
+    let time = child.cpu_time();
     Info::Child {
         code,
-        child,
+        child: child.id,
+        user: child.credentials.lock().user,
         status,
+        user_time: crate::time::user_ticks(time.user),
+        system_time: crate::time::user_ticks(time.system),
     }
 }

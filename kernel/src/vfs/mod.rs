@@ -18,21 +18,23 @@ mod inode;
 mod page_cache;
 mod path;
 mod permission;
+mod unnamed;
 
 use alloc::sync::Arc;
 
 pub use evict::{evict, evict_mapped, evictable};
-pub use file::{DeviceNode, VfsFile, touch_accessed, truncate};
-pub use inode::{DirectoryEntry, Inode, Metadata, NewNode, Timestamp};
+pub use file::{DeviceNode, SEEK_CUR, SEEK_SET, VfsFile, touch_accessed, truncate};
+pub use inode::{BLOCK_SIZE, DirectoryEntry, Inode, Metadata, NewNode, Timestamp};
 pub use page_cache::{
     Backing, DenyWrite, Page, PageCache, PageError, Purpose, WriteAccess, stats as cache_stats,
     too_much_dirty,
 };
 pub use path::{
-    NewMount, PATH_MAX, Parent, Path, SuperBlock, Unmount, Walk, mount, mounts, rename,
-    replace_root, root, unmount,
+    MountInfo, NAME_MAX, NewMount, PATH_MAX, Parent, Path, Rename, Space, SuperBlock, Unmount,
+    Walk, mount, mounts, rename, replace_root, root, unmount,
 };
 pub use permission::{Access, Credentials, may_access, may_delete, may_own};
+pub use unnamed::place_of;
 
 use crate::fs::tmpfs;
 
@@ -45,6 +47,7 @@ pub mod mode {
     pub const DIRECTORY: u32 = 0o040_000;
     pub const CHARACTER_DEVICE: u32 = 0o020_000;
     pub const FIFO: u32 = 0o010_000;
+    pub const SOCKET: u32 = 0o140_000;
     pub const SET_UID: u32 = 0o4000;
     pub const SET_GID: u32 = 0o2000;
     /// The sticky bit: in a directory, only owners may delete entries.

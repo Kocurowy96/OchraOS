@@ -46,7 +46,7 @@ case $root in
     done < /proc/mounts
     echo "init: mounted on $targets"
     case $root in
-    *" rw "*)
+    *" rw,"*)
         echo "written by init from the root disk" > /written-at-boot
         sync
         echo "init: wrote $(wc -c < /written-at-boot) bytes to the root disk"

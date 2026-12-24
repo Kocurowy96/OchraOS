@@ -3,32 +3,43 @@
 //! Process syscalls: `fork`, `execve`, `exit`, `wait4`, IDs, and per-thread settings.
 
 use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use log::{debug, info};
 use ochra_frame::user_mode::UserContext;
 use ochra_frame::{random, task};
 
-use super::{SyscallResult, current, read_string, read_u64, write_user};
+use super::usage::rusage;
+use super::{SyscallResult, current, read_string, read_u64, read_user, write_user};
 use crate::errno::{E2BIG, EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOSYS, EPERM, ESRCH, Errno};
 use crate::exec::Strings;
 use crate::memory::STACK_LIMIT;
 use crate::process::{self, Exit, Selector};
+use crate::signal::MAX_SIGNAL;
 
 /// `fork()` (and `vfork()`, which may behave as `fork`: the parent just does not wait).
 pub fn fork(context: &UserContext) -> SyscallResult {
     let process = current()?;
-    process::fork(&process, context).map(u64::from)
+    process::fork(&process, context, None).map(u64::from)
 }
 
-/// `clone(flags, stack, …)`: only the form that is a plain `fork` (no shared memory, no new
-/// stack, `SIGCHLD` at exit). Threads come in stage 4.
-pub fn clone(context: &UserContext, flags: u64, stack: u64) -> SyscallResult {
+/// `clone(flags, stack, parent_tid, child_tid, tls)`: only the forms that are a `fork` (no
+/// shared memory, no new stack, `SIGCHLD` at exit). Threads come in P3.
+///
+/// glibc's `fork` asks for its thread ID in the child's memory (`CLONE_CHILD_SETTID`), and to
+/// have it cleared when the child ends (`CLONE_CHILD_CLEARTID`). The latter is for others who
+/// share the memory; as here nobody can, there is nothing to do (nor does Linux do it then).
+pub fn clone(context: &UserContext, flags: u64, stack: u64, child_tid: u64) -> SyscallResult {
     const SIGCHLD: u64 = 17;
-    if flags != SIGCHLD || stack != 0 {
+    const CHILD_CLEARTID: u64 = 0x20_0000;
+    const CHILD_SETTID: u64 = 0x100_0000;
+    if flags & !(CHILD_CLEARTID | CHILD_SETTID) != SIGCHLD || stack != 0 {
         debug!("clone with flags {flags:#x} is not implemented");
         return Err(ENOSYS);
     }
-    fork(context)
+    let child_tid = (flags & CHILD_SETTID != 0).then_some(child_tid);
+    process::fork(&current()?, context, child_tid).map(u64::from)
 }
 
 /// Longest path `execve` takes, with its NUL (Linux's `PATH_MAX`).
@@ -100,8 +111,6 @@ pub fn wait4(pid: i64, status: u64, options: u64, usage: u64) -> SyscallResult {
     const WNOTHREAD: u64 = 0x2000_0000;
     const WALL: u64 = 0x4000_0000;
     const WCLONE: u64 = 0x8000_0000;
-    /// `struct rusage`: two `timeval`s and 14 `long`s.
-    const RUSAGE_SIZE: usize = 144;
     if options & !(WNOHANG | WUNTRACED | WCONTINUED | WNOTHREAD | WALL | WCLONE) != 0 {
         return Err(EINVAL);
     }
@@ -116,7 +125,8 @@ pub fn wait4(pid: i64, status: u64, options: u64, usage: u64) -> SyscallResult {
         stopped: options & WUNTRACED != 0,
         continued: options & WCONTINUED != 0,
     };
-    let Some((child, word)) = process::wait(&process, selector, also, options & WNOHANG != 0)?
+    let Some((child, word, used)) =
+        process::wait(&process, selector, also, options & WNOHANG != 0)?
     else {
         return Ok(0);
     };
@@ -124,8 +134,7 @@ pub fn wait4(pid: i64, status: u64, options: u64, usage: u64) -> SyscallResult {
         write_user(status, &word.to_le_bytes())?;
     }
     if usage != 0 {
-        // No resource accounting yet: all zero.
-        write_user(usage, &[0; RUSAGE_SIZE])?;
+        write_user(usage, &rusage(&used))?;
     }
     Ok(u64::from(child))
 }
@@ -208,12 +217,6 @@ pub fn getpgrp() -> SyscallResult {
     Ok(u64::from(process::group(&process)))
 }
 
-/// `sched_yield()`: lets the next task run.
-pub fn sched_yield() -> SyscallResult {
-    crate::sched::schedule();
-    Ok(0)
-}
-
 /// `arch_prctl(code, addr)`: the thread pointer, which the C library sets up for
 /// thread-local storage (TLS) and reads through the FS segment.
 pub fn arch_prctl(code: u64, address: u64) -> SyscallResult {
@@ -235,6 +238,74 @@ pub fn arch_prctl(code: u64, address: u64) -> SyscallResult {
             Err(EINVAL)
         }
     }
+}
+
+/// `prctl(option, arg2, …)`: all kinds of settings of the calling process. Those that programs
+/// here use; the others answer `EINVAL`, as an older Linux does for what it does not know.
+pub fn prctl(option: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> SyscallResult {
+    const PR_SET_PDEATHSIG: i32 = 1;
+    const PR_GET_PDEATHSIG: i32 = 2;
+    const PR_GET_DUMPABLE: i32 = 3;
+    const PR_SET_DUMPABLE: i32 = 4;
+    const PR_SET_NAME: i32 = 15;
+    const PR_GET_NAME: i32 = 16;
+    const PR_CAPBSET_READ: i32 = 23;
+    const PR_SET_NO_NEW_PRIVS: i32 = 38;
+    const PR_GET_NO_NEW_PRIVS: i32 = 39;
+    /// `TASK_COMM_LEN`: a name of 15 bytes and its NUL.
+    const NAME_SIZE: usize = 16;
+    /// The last capability of Linux 6.12 (`CAP_CHECKPOINT_RESTORE`).
+    const LAST_CAPABILITY: u64 = 40;
+    let process = current()?;
+    let rest_is_zero = a2 == 0 && a3 == 0 && a4 == 0;
+    match option as i32 {
+        PR_SET_PDEATHSIG => {
+            let signal = u8::try_from(a1).ok().filter(|&signal| signal <= MAX_SIGNAL);
+            let signal = signal.ok_or(EINVAL)?;
+            process.parent_death_signal.store(signal, Ordering::Relaxed);
+        }
+        PR_GET_PDEATHSIG => {
+            let signal = process.parent_death_signal.load(Ordering::Relaxed);
+            write_user(a1, &i32::from(signal).to_le_bytes())?;
+        }
+        PR_GET_DUMPABLE => return Ok(process.dumpable.load(Ordering::Relaxed).into()),
+        PR_SET_DUMPABLE if a1 <= 1 => process.dumpable.store(a1 == 1, Ordering::Relaxed),
+        PR_SET_NAME => {
+            // Byte by byte up to the NUL: the name may be the last thing on its page.
+            let mut name = Vec::new();
+            while name.len() < NAME_SIZE - 1 {
+                let mut byte = [0];
+                read_user(&mut byte, a1.wrapping_add(name.len() as u64))?;
+                if byte == [0] {
+                    break;
+                }
+                name.push(byte[0]);
+            }
+            process.set_command(&String::from_utf8_lossy(&name));
+        }
+        PR_GET_NAME => {
+            let mut bytes = [0; NAME_SIZE];
+            let name = process.command();
+            bytes[..name.len()].copy_from_slice(name.as_bytes());
+            write_user(a1, &bytes)?;
+        }
+        // Whether root's programs can get this capability. There are none here, and root may do
+        // everything. Libraries ask to learn which ones the kernel knows.
+        PR_CAPBSET_READ if a1 <= LAST_CAPABILITY => return Ok(1),
+        PR_CAPBSET_READ => return Err(EINVAL),
+        // It cannot be taken back.
+        PR_SET_NO_NEW_PRIVS if a1 == 1 && rest_is_zero => {
+            process.no_new_privileges.store(true, Ordering::Relaxed);
+        }
+        PR_GET_NO_NEW_PRIVS if a1 == 0 && rest_is_zero => {
+            return Ok(process.no_new_privileges.load(Ordering::Relaxed).into());
+        }
+        option => {
+            debug!("prctl {option:#x} is not implemented");
+            return Err(EINVAL);
+        }
+    }
+    Ok(0)
 }
 
 /// `getrandom(buf, buflen, flags)`: bytes from the kernel's ChaCha20 generator, which is

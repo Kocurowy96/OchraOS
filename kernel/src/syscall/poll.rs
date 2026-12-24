@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use super::{SyscallResult, current, read_user, write_user};
 use crate::errno::{EBADF, EINVAL, ERESTARTNOHAND, Errno};
 use crate::file::{MAX_DESCRIPTORS, OpenFile, events};
+use crate::limits::{self, Resource};
 use crate::pressure;
 use crate::sched::{self, WaitQueue};
 use crate::signal::{self, UNBLOCKABLE};
@@ -131,7 +132,7 @@ const POLLFD_SIZE: usize = 8;
 
 /// The common part of `poll` and `ppoll`.
 fn do_poll(address: u64, count: u64, deadline: Deadline) -> Result<usize, Errno> {
-    if count > MAX_DESCRIPTORS as u64 {
+    if count > limits::own(Resource::Descriptors) {
         return Err(EINVAL);
     }
     let count = count as usize;

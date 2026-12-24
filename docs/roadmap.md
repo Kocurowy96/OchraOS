@@ -168,7 +168,7 @@ Checklist (the decisions behind it are in `docs/decisions.md`, 2026-12-23):
 - [x] P1b: `mmap` of files (private and shared), `msync`, `mremap`, the rest of `madvise`
       except `MADV_FREE`; clean pages of the page cache given back when memory is short,
       before anyone is killed, and written back first if they are dirty
-- [ ] P2: a disk with Arch Linux (packages of a fixed day from the Arch Linux Archive, their
+- [x] P2: a disk with Arch Linux (packages of a fixed day from the Arch Linux Archive, their
       PGP signatures verified when the list is made, their SHA-256 at every build); `ld.so`,
       bash and coreutils, compared with the same programs on the host in a bwrap container;
       `statx`, `statfs`, `prlimit64`, `sigaltstack`, `preadv2`/`pwritev2`, a correct

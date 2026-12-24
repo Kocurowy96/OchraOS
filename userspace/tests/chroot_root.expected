@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# What chroot_root.c prints on Linux, as root (it must also exit with 0). Lines that
+# start with # at the top are not part of it. CI checks this against the host under sudo.
+chroot to a file: -1 errno 20
+chroot to nothing: -1 errno 2
+chroot by a user: -1 errno 1
+a user and a file: -1 errno 20
+chroot: 0
+/ is the new one: yes
+outside: none
+still the old directory: yes
+the way out is open: 0
+chdir: 0
+inside: /inside
+a link starts at the new root: yes
+/.. is /: yes
+/tmp is not there: -1 errno 2
+a child has the same root: yes
+and one deeper: 0
+deeper: /
+which is its own: yes
+ours is the old one: yes
+rmdir: 0

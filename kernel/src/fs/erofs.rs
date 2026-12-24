@@ -33,7 +33,8 @@ use crate::errno::{
 use crate::file;
 use crate::sched::Mutex;
 use crate::vfs::{
-    Backing, DirectoryEntry, Inode, InodeRef, Metadata, PageCache, SuperBlock, Timestamp, mode,
+    Backing, DirectoryEntry, Inode, InodeRef, Metadata, PageCache, Space, SuperBlock, Timestamp,
+    mode,
 };
 
 /// The most entries `read_directory` hands out per call (as ext4's).
@@ -240,6 +241,19 @@ impl SuperBlock for Volume {
     fn sync(&self) -> Result<(), Errno> {
         Ok(())
     }
+
+    /// Always full, as a filesystem that is never written.
+    fn space(&self) -> Space {
+        let superblock = self.filesystem.superblock();
+        Space {
+            magic: 0xe0f5_e1e2,
+            // At most a page (checked when it was mounted).
+            block_size: superblock.block_size.get() as u32,
+            blocks: u64::from(superblock.blocks),
+            files: superblock.inodes,
+            ..Space::default()
+        }
+    }
 }
 
 /// One inode of a mounted volume.
@@ -295,10 +309,12 @@ impl Inode for ErofsInode {
             group: self.disk.gid,
             links: self.disk.links,
             size: self.disk.size,
+            blocks: self.disk.sectors,
             rdev: self.disk.device,
             accessed: time,
             modified: time,
             changed: time,
+            created: None,
         }
     }
 

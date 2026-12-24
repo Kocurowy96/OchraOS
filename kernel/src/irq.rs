@@ -14,7 +14,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use ochra_frame::arch::interrupts;
+use ochra_frame::arch::interrupts::{self, Interrupt};
 use ochra_frame::sync::IrqMutex;
 
 /// The vectors handed out (the higher the vector, the higher its priority in the APIC; the
@@ -53,8 +53,8 @@ pub fn allocate(name: String, handler: Handler) -> Option<u8> {
 }
 
 /// Called by `ochra_frame` for every vector handed out here.
-fn dispatch(vector: u8) {
-    let Some(index) = vector.checked_sub(FIRST) else {
+fn dispatch(interrupt: Interrupt) {
+    let Some(index) = interrupt.vector.checked_sub(FIRST) else {
         return;
     };
     // The handler runs without the lock, so it may itself hand out vectors or log.

@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# For the scripts in cases/ (`. /tests/helpers`): what sed and grep would do, which are not
+# among the packages.
+
+# replace <regular expression> <text>: copies its input, with the first match in every line
+# replaced.
+replace() {
+    local line
+    while IFS= read -r line; do
+        if [[ $line =~ $1 ]]; then
+            line=${line/"${BASH_REMATCH[0]}"/"$2"}
+        fi
+        echo "$line"
+    done
+}
+
+# matching <regular expression>: copies the lines of its input that match.
+matching() {
+    local line
+    while IFS= read -r line; do
+        if [[ $line =~ $1 ]]; then
+            echo "$line"
+        fi
+    done
+}
+
+# excluding <regular expression>: copies the lines of its input that do not match.
+excluding() {
+    local line
+    while IFS= read -r line; do
+        if ! [[ $line =~ $1 ]]; then
+            echo "$line"
+        fi
+    done
+}

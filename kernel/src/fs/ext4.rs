@@ -48,8 +48,8 @@ use crate::errno::{
 use crate::file;
 use crate::sched::{Mutex, MutexGuard};
 use crate::vfs::{
-    Backing, DirectoryEntry, Inode, InodeRef, Metadata, NewNode, PageCache, SuperBlock, Timestamp,
-    mode,
+    Backing, DirectoryEntry, Inode, InodeRef, Metadata, NewNode, PageCache, Space, SuperBlock,
+    Timestamp, mode,
 };
 
 /// The most entries `read_directory` hands out per call, however large the caller's buffer:
@@ -427,6 +427,20 @@ impl SuperBlock for Volume {
     fn sync(&self) -> Result<(), Errno> {
         Volume::sync(self)
     }
+
+    fn space(&self) -> Space {
+        let now = self.lock().statfs();
+        Space {
+            magic: now.filesystem_type,
+            block_size: now.block_size,
+            blocks: now.blocks,
+            free_blocks: now.free_blocks,
+            available_blocks: now.available_blocks,
+            files: now.files,
+            free_files: now.free_files,
+            id: now.fsid,
+        }
+    }
 }
 
 /// The errno Linux gives for `problem`; corruption is logged, as Linux logs it.
@@ -593,10 +607,12 @@ impl Inode for Ext4Inode {
             group: disk.gid,
             links: u32::from(disk.links),
             size: disk.size,
+            blocks: disk.sectors,
             rdev: disk.device,
             accessed: timestamp(disk.accessed),
             modified: timestamp(disk.modified),
             changed: timestamp(disk.changed),
+            created: disk.created.map(timestamp),
         }
     }
 
@@ -661,6 +677,8 @@ impl Inode for Ext4Inode {
             NewNode::Symlink(target) => (FileType::Symlink, target, 0),
             NewNode::CharacterDevice(device) => (FileType::CharacterDevice, String::new(), device),
             NewNode::BlockDevice(device) => (FileType::BlockDevice, String::new(), device),
+            NewNode::Fifo => (FileType::Fifo, String::new(), 0),
+            NewNode::Socket => (FileType::Socket, String::new(), 0),
         };
         let new = NewInode {
             file_type,
@@ -792,6 +810,14 @@ impl Inode for Ext4Inode {
         drop(filesystem);
         self.mark_dirty();
         Ok(covered)
+    }
+
+    /// The same blocks that a write would get.
+    fn allocate(&self, offset: u64, length: u64) -> Result<(), Errno> {
+        if self.reserve(offset, length)? < length {
+            return Err(ENOSPC);
+        }
+        Ok(())
     }
 
     fn read_page(&self, index: u64, frame: &mut Frame) -> Result<(), Errno> {

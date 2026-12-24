@@ -692,7 +692,7 @@ pub fn spawn_readers() {
             check_interrupts();
             READERS_CHECKED.store(true, Ordering::Release);
         }
-        crate::sched::exit_current()
+        super::end_background_task()
     }
     fn reader_1() -> ! {
         reader(1)
@@ -703,9 +703,9 @@ pub fn spawn_readers() {
     fn reader_3() -> ! {
         reader(3)
     }
-    crate::sched::spawn("reader 1", reader_1);
-    crate::sched::spawn("reader 2", reader_2);
-    crate::sched::spawn("reader 3", reader_3);
+    super::start_in_background("reader 1", reader_1);
+    super::start_in_background("reader 2", reader_2);
+    super::start_in_background("reader 3", reader_3);
 }
 
 /// The readers ran as tasks, so their commands completed by MSI-X or MSI interrupt, not by

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# What hostname_root.c prints on Linux, as root (it must also exit with 0). Lines that
+# start with # at the top are not part of it. CI checks this against the host under sudo.
+sethostname: 0
+setdomainname: 0
+both: "first", "example.org", 6 bytes, the same
+shorter: 0
+no rest of the old one: "ab", "example.org", 3 bytes, the same
+64 bytes: 0
+the longest: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "example.org", 65 bytes, the same
+65 bytes: -1 errno 22
+less than none: -1 errno 22
+a bad address: -1 errno 14
+written: 7
+one line of it: "second", "example.org", 7 bytes, the same
+by a user: -1 errno 1
+open: -1 errno 13
+still: "second", "example.org", 7 bytes, the same

@@ -9,35 +9,38 @@
 //! (`kstkesp`, `kstkeip` and `wchan` in `stat` are always 0, docs/security.md).
 //!
 //! Differences from Linux: `cmdline` and `environ` are copies taken at `execve`, not read
-//! from the process's memory; the `fd` and `exe` links are ordinary symbolic links to a
-//! path (Linux's open the file itself), so `pipe:[…]` cannot be opened through them; and
-//! there is no CPU time accounting yet, so every time is 0.
+//! from the process's memory; and `mounts` and `mountinfo` name the mounts as the reader
+//! sees them, not the process they are asked about.
+//!
+//! The links in `fd`, `exe`, `cwd` and `root` lead to the file itself, not to the name they
+//! show: it may have been removed since, or never had one (a pipe). See
+//! [`Inode::follow`](crate::vfs::Inode::follow).
 
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt::Write;
+use core::sync::atomic::Ordering;
 
 use ochra_frame::arch::cpu;
 use ochra_frame::mm::{FRAME_SIZE, frames};
 use ochra_frame::sync::IrqMutex;
 
-use super::synthetic::{self, Attributes, Contents, Entry, Listing, Maker, Target};
+use super::synthetic::{self, Attributes, Contents, Entry, Listing, Maker, MayOpen};
 use crate::block;
-use crate::errno::{EACCES, ENOENT, Errno};
+use crate::errno::{EACCES, EINVAL, ENOENT, Errno};
 use crate::exec::Strings;
-use crate::file::{PIPE_DEVICE, flags, major_minor};
+use crate::file::{File, OpenFile, flags, major_minor};
+use crate::hostname;
 use crate::memory::MappedFile;
 use crate::pressure;
 use crate::process::{self, Process};
-use crate::syscall::{ABI_TARGET_RELEASE, VERSION};
-use crate::time::{self, NANOSECONDS_PER_SECOND};
-use crate::vfs::{self, InodeRef, anonymous_device, mode, mounts};
-
-/// Clock ticks per second in the times `/proc` shows (`USER_HZ`, `sysconf(_SC_CLK_TCK)`).
-const USER_HZ: u64 = 100;
+use crate::sched;
+use crate::syscall::{ABI_TARGET_RELEASE, SYSTEM_NAME, VERSION};
+use crate::time::{self, NANOSECONDS_PER_SECOND, user_ticks};
+use crate::vfs::{self, InodeRef, Path, anonymous_device, mounts};
 
 /// The device number of procfs, made once.
 fn device() -> u64 {
@@ -84,8 +87,16 @@ const SYSTEM: &[(&str, Maker)] = &[
     ("cpuinfo", || system_file(3, cpuinfo)),
     ("filesystems", || system_file(4, filesystems)),
     ("meminfo", || system_file(5, meminfo)),
-    ("mounts", || system_file(6, mounts_file)),
+    ("mounts", || {
+        synthetic::symlink(
+            attributes(6, 0o777, (0, 0)),
+            Box::new(|| Ok("self/mounts".to_string())),
+        )
+    }),
     ("partitions", || system_file(9, partitions)),
+    ("sys", || {
+        synthetic::directory(attributes(11, 0o555, (0, 0)), Box::new(SETTINGS))
+    }),
     ("uptime", || system_file(7, uptime)),
     ("version", || system_file(8, version)),
 ];
@@ -131,6 +142,9 @@ fn may_inspect(target: &Process) -> Result<(), Errno> {
     if caller.is_root() {
         return Ok(());
     }
+    if !target.dumpable.load(Ordering::Relaxed) {
+        return Err(EACCES);
+    }
     let target = target.credentials.lock().clone();
     let user = caller.effective_user;
     let group = caller.effective_group;
@@ -147,9 +161,29 @@ fn may_inspect(target: &Process) -> Result<(), Errno> {
     }
 }
 
-/// The process `id`, while it exists.
-fn process(id: u32) -> Result<Arc<Process>, Errno> {
-    process::find(id).ok_or(ENOENT)
+/// The process that a file here tells of. Not only its number, as Linux's `struct pid`: if
+/// numbers are ever given out twice, whoever still has a file of the old process open must not
+/// see into the new one.
+#[derive(Clone)]
+struct Subject {
+    id: u32,
+    process: Weak<Process>,
+}
+
+impl Subject {
+    fn new(process: &Arc<Process>) -> Self {
+        Self {
+            id: process.id,
+            process: Arc::downgrade(process),
+        }
+    }
+
+    /// The process, while it exists: until its parent has waited for it.
+    fn find(&self) -> Result<Arc<Process>, Errno> {
+        process::find(self.id)
+            .filter(|process| core::ptr::eq(Arc::as_ptr(process), self.process.as_ptr()))
+            .ok_or(ENOENT)
+    }
 }
 
 fn owner(process: &Process) -> (u32, u32) {
@@ -175,7 +209,9 @@ enum ProcessKind {
         inspect: bool,
         make: fn(&Process) -> Result<Vec<u8>, Errno>,
     },
-    Link(fn(&Process) -> Result<String, Errno>),
+    Link(fn(&Process) -> Result<Path, Errno>),
+    /// The process's name, which it may change itself.
+    Command,
     Descriptors,
 }
 
@@ -192,7 +228,7 @@ const PROCESS_FILES: &[ProcessFile] = &[
     ProcessFile {
         name: "cwd",
         number: 2,
-        kind: ProcessKind::Link(|process| process.cwd.lock().absolute_name()),
+        kind: ProcessKind::Link(|process| Ok(process.cwd.lock().clone())),
     },
     ProcessFile {
         name: "environ",
@@ -206,10 +242,7 @@ const PROCESS_FILES: &[ProcessFile] = &[
     ProcessFile {
         name: "exe",
         number: 4,
-        kind: ProcessKind::Link(|process| {
-            let executable = process.executable.lock().clone();
-            Ok(executable.ok_or(ENOENT)?.shown_name())
-        }),
+        kind: ProcessKind::Link(|process| process.executable.lock().clone().ok_or(ENOENT)),
     },
     ProcessFile {
         name: "fd",
@@ -243,6 +276,34 @@ const PROCESS_FILES: &[ProcessFile] = &[
             make: status,
         },
     },
+    ProcessFile {
+        name: "comm",
+        number: 9,
+        kind: ProcessKind::Command,
+    },
+    ProcessFile {
+        name: "mountinfo",
+        number: 10,
+        kind: ProcessKind::File {
+            permissions: 0o444,
+            inspect: false,
+            make: |_| Ok(mount_information()),
+        },
+    },
+    ProcessFile {
+        name: "mounts",
+        number: 11,
+        kind: ProcessKind::File {
+            permissions: 0o444,
+            inspect: false,
+            make: |_| Ok(mount_table()),
+        },
+    },
+    ProcessFile {
+        name: "root",
+        number: 12,
+        kind: ProcessKind::Link(|process| Ok(process.root.lock().clone())),
+    },
 ];
 
 /// The bytes of `strings`, or nothing once the process has exited (a zombie's `cmdline` is
@@ -259,76 +320,84 @@ fn strings(process: &Process, strings: &IrqMutex<Arc<Strings>>) -> Result<Vec<u8
 }
 
 /// `/proc/<pid>`.
-fn process_directory(process: &Process) -> InodeRef {
-    let id = process.id;
-    let inode = u64::from(id) << 16;
+fn process_directory(process: &Arc<Process>) -> InodeRef {
+    let inode = u64::from(process.id) << 16;
     synthetic::directory(
         attributes(inode, 0o555, owner(process)),
-        Box::new(ProcessDirectory(id)),
+        Box::new(ProcessDirectory(Subject::new(process))),
     )
 }
 
-struct ProcessDirectory(u32);
+struct ProcessDirectory(Subject);
 
 impl ProcessDirectory {
     fn make(&self, file: &ProcessFile) -> Result<InodeRef, Errno> {
-        let id = self.0;
-        let target = process(id)?;
-        let inode = u64::from(id) << 16 | file.number;
+        let subject = self.0.clone();
+        let target = subject.find()?;
+        let inode = u64::from(subject.id) << 16 | file.number;
         let owner = owner(&target);
+        let may_open = |inspect: bool| -> MayOpen {
+            let subject = self.0.clone();
+            Box::new(move || match inspect {
+                true => may_inspect(&*subject.find()?),
+                false => Ok(()),
+            })
+        };
         Ok(match file.kind {
             ProcessKind::File {
                 permissions,
                 inspect,
                 make,
-            } => synthetic::file(
+            } => synthetic::guarded_file(
                 attributes(inode, permissions, owner),
-                Box::new(move || {
-                    let target = process(id)?;
-                    if inspect {
-                        may_inspect(&target)?;
-                    }
-                    make(&target).map(String::into_bytes)
-                }),
+                Box::new(move || make(&*subject.find()?).map(String::into_bytes)),
+                may_open(inspect),
             ),
             ProcessKind::Bytes {
                 permissions,
                 inspect,
                 make,
-            } => synthetic::file(
+            } => synthetic::guarded_file(
                 attributes(inode, permissions, owner),
-                Box::new(move || {
-                    let target = process(id)?;
-                    if inspect {
-                        may_inspect(&target)?;
+                Box::new(move || make(&*subject.find()?)),
+                may_open(inspect),
+            ),
+            ProcessKind::Link(place) => synthetic::link_to_place(
+                attributes(inode, 0o777, owner),
+                {
+                    let subject = subject.clone();
+                    Box::new(move || Ok(inspected(&subject, place)?.shown_name()))
+                },
+                Box::new(move || inspected(&subject, place)),
+            ),
+            ProcessKind::Command => synthetic::writable_file(
+                attributes(inode, 0o644, owner),
+                Box::new(move || Ok((subject.find()?.command() + "\n").into_bytes())),
+                Arc::new(move |name| match process::current() {
+                    Some(current) if current.id == target.id => {
+                        current.set_command(&String::from_utf8_lossy(name));
+                        Ok(())
                     }
-                    make(&target)
+                    _ => Err(EINVAL),
                 }),
             ),
-            ProcessKind::Link(make) => {
-                synthetic::symlink(attributes(inode, 0o777, owner), inspected_link(id, make))
-            }
-            ProcessKind::Descriptors => {
-                synthetic::directory(attributes(inode, 0o500, owner), Box::new(Descriptors(id)))
-            }
+            ProcessKind::Descriptors => synthetic::directory(
+                attributes(inode, 0o500, owner),
+                Box::new(Descriptors(subject)),
+            ),
         })
     }
 }
 
-/// A link to something private of process `id`: read only by those who may inspect it,
-/// and gone once the process has exited (as Linux's `exe` and `cwd` of a zombie).
-fn inspected_link(
-    id: u32,
-    make: impl Fn(&Process) -> Result<String, Errno> + Send + Sync + 'static,
-) -> Target {
-    Box::new(move || {
-        let target = process(id)?;
-        may_inspect(&target)?;
-        if target.exit().is_some() {
-            return Err(ENOENT);
-        }
-        make(&target)
-    })
+/// Something private of a process: only for those who may inspect it, and gone once the
+/// process has exited (as Linux's `exe` and `cwd` of a zombie).
+fn inspected<T>(subject: &Subject, get: impl Fn(&Process) -> Result<T, Errno>) -> Result<T, Errno> {
+    let target = subject.find()?;
+    may_inspect(&target)?;
+    if target.exit().is_some() {
+        return Err(ENOENT);
+    }
+    get(&target)
 }
 
 impl Listing for ProcessDirectory {
@@ -354,74 +423,78 @@ impl Listing for ProcessDirectory {
     }
 }
 
-/// `/proc/<pid>/fd`: a link per open descriptor, to where its file is.
-struct Descriptors(u32);
+/// `/proc/<pid>/fd`: a link per open descriptor, to its file.
+struct Descriptors(Subject);
 
 impl Descriptors {
-    /// The open descriptors as (number, link permissions, target).
-    fn list(&self) -> Result<Vec<(u64, u32, String)>, Errno> {
-        let target = process(self.0)?;
-        may_inspect(&target)?;
-        let files = target.files.lock();
-        Ok(files
-            .descriptors()
-            .map(|(fd, descriptor)| {
-                let file = &descriptor.file.file;
-                // Linux: read and write permission as the file was opened, both with x.
-                let permissions = match file.access_mode() {
-                    flags::O_RDONLY => 0o500,
-                    flags::O_WRONLY => 0o300,
-                    _ => 0o700,
-                };
-                (fd, permissions, describe(file.as_ref()))
+    /// The link for descriptor `fd` of `target`, which is open as `file`.
+    fn link(&self, target: &Process, fd: u64, file: &OpenFile) -> InodeRef {
+        // Linux: read and write permission as the file was opened, both with x; and none for
+        // one opened with `O_PATH`.
+        let permissions = match file.file.access_mode() {
+            _ if file.is_place() => 0o100,
+            flags::O_RDONLY => 0o500,
+            flags::O_WRONLY => 0o300,
+            _ => 0o700,
+        };
+        let subject = self.0.clone();
+        let inode = u64::from(subject.id) << 16 | 0x1000 | fd;
+        // Looked up again when it is followed: the descriptor may be closed by then.
+        let open = move || {
+            inspected(&subject, |process| {
+                let file = process.files.lock().file_or_place(fd);
+                file.map_err(|_| ENOENT)
             })
-            .collect())
-    }
-
-    fn link(&self, fd: u64, permissions: u32, target: String) -> InodeRef {
-        let owner = process(self.0)
-            .map(|process| owner(&process))
-            .unwrap_or((0, 0));
-        let inode = u64::from(self.0) << 16 | 0x1000 | fd;
-        synthetic::symlink(
-            attributes(inode, permissions, owner),
-            inspected_link(self.0, move |_| Ok(target.clone())),
+        };
+        synthetic::link_to_place(
+            attributes(inode, permissions, owner(target)),
+            {
+                let open = open.clone();
+                Box::new(move || Ok(describe(open()?.file.as_ref())))
+            },
+            Box::new(move || Ok(vfs::place_of(open()?.file.as_ref()))),
         )
     }
 }
 
 impl Listing for Descriptors {
     fn entries(&self) -> Result<Vec<Entry>, Errno> {
-        Ok(self
-            .list()?
+        let target = self.0.find()?;
+        may_inspect(&target)?;
+        // Not made under the lock, which would keep interrupts off for long.
+        let files: Vec<(u64, Arc<OpenFile>)> = target
+            .files
+            .lock()
+            .descriptors()
+            .map(|(fd, descriptor)| (fd, descriptor.file.clone()))
+            .collect();
+        Ok(files
             .into_iter()
-            .map(|(fd, permissions, target)| Entry {
+            .map(|(fd, file)| Entry {
                 cookie: fd + 3,
                 name: fd.to_string(),
-                inode: self.link(fd, permissions, target),
+                inode: self.link(&target, fd, &file),
             })
             .collect())
     }
 
     fn lookup(&self, name: &str) -> Result<InodeRef, Errno> {
-        let wanted: u64 = name.parse().map_err(|_| ENOENT)?;
-        let (fd, permissions, target) = self
-            .list()?
-            .into_iter()
-            .find(|&(fd, _, _)| fd == wanted)
-            .ok_or(ENOENT)?;
-        Ok(self.link(fd, permissions, target))
+        let fd: u64 = name.parse().map_err(|_| ENOENT)?;
+        let target = self.0.find()?;
+        may_inspect(&target)?;
+        let file = target.files.lock().file_or_place(fd);
+        Ok(self.link(&target, fd, &*file.map_err(|_| ENOENT)?))
     }
 }
 
 /// What a descriptor's link shows: the file's path, `pipe:[inode]` for a pipe, or the
 /// terminal's node for a terminal opened without a path (init's console).
-fn describe(file: &dyn crate::file::File) -> String {
-    if let Some(name) = file.path().and_then(|path| path.absolute_name().ok()) {
-        return name;
+fn describe(file: &dyn File) -> String {
+    if let Some(path) = file.path() {
+        return path.shown_name();
     }
     let metadata = file.stat();
-    if metadata.file_type() == mode::FIFO && metadata.device == PIPE_DEVICE {
+    if file.pipe().is_some() {
         return format!("pipe:[{}]", metadata.inode);
     }
     match major_minor(metadata.rdev) {
@@ -447,18 +520,6 @@ fn state(process: &Process) -> (char, &'static str) {
     }
 }
 
-/// The name in `stat` and `status`: the program's file name, at most 15 bytes (Linux's
-/// `TASK_COMM_LEN`).
-fn command(process: &Process) -> String {
-    let name = process.name();
-    let base = name.rsplit('/').next().unwrap_or(&name);
-    let mut end = base.len().min(15);
-    while !base.is_char_boundary(end) {
-        end -= 1;
-    }
-    base[..end].to_string()
-}
-
 /// The memory of a process, in bytes: how much address space is mapped, and how much of it
 /// has pages now (shared ones count for everyone who has them, as in Linux).
 fn memory_size(process: &Process) -> (u64, u64) {
@@ -481,14 +542,14 @@ fn stat(process: &Process) -> Result<String, Errno> {
         .as_ref()
         .and_then(|tty| tty.foreground())
         .map_or(-1, i64::from);
-    let start = process.started / (NANOSECONDS_PER_SECOND / USER_HZ);
+    let start = user_ticks(process.started);
     let (size, resident) = memory_size(process);
     let [pending, blocked, ignored, caught] = process.signals.lock().masks();
     let exit_code = process.exit().map_or(0, |exit| exit.wait_status());
     let mut line = format!(
         "{} ({}) {} {} {} {} {} {}",
         process.id,
-        command(process),
+        process.command(),
         state,
         process.parent(),
         process.group(),
@@ -496,9 +557,21 @@ fn stat(process: &Process) -> Result<String, Errno> {
         tty_nr,
         foreground,
     );
-    // flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime, cstime; priority,
-    // nice, num_threads, itrealvalue.
-    line.push_str(" 0 0 0 0 0 0 0 0 0 20 0 1 0");
+    // flags, minflt, cminflt, majflt, cmajflt
+    let (own, children) = (process.usage(), process.children_usage());
+    let _ = write!(line, " 0 {} {} 0 0", own.faults, children.faults);
+    // utime, stime, cutime, cstime
+    for time in [
+        own.time.user,
+        own.time.system,
+        children.time.user,
+        children.time.system,
+    ] {
+        let _ = write!(line, " {}", user_ticks(time));
+    }
+    // priority, nice, num_threads, itrealvalue
+    let nice = process.nice.load(Ordering::Relaxed);
+    let _ = write!(line, " {} {nice} 1 0", 20 + nice);
     let _ = write!(line, " {start} {size} {}", resident / FRAME_SIZE);
     // rsslim (unlimited), startcode, endcode, startstack, kstkesp, kstkeip: no addresses.
     line.push_str(" 18446744073709551615 0 0 0 0 0");
@@ -516,8 +589,8 @@ fn status(process: &Process) -> Result<String, Errno> {
     let (letter, state) = state(process);
     let credentials = process.credentials.lock().clone();
     let mut text = String::new();
-    let _ = writeln!(text, "Name:\t{}", command(process));
-    let umask = process.umask.load(core::sync::atomic::Ordering::Relaxed);
+    let _ = writeln!(text, "Name:\t{}", process.command());
+    let umask = process.umask.load(Ordering::Relaxed);
     let _ = writeln!(text, "Umask:\t{umask:04o}");
     let _ = writeln!(text, "State:\t{letter} ({state})");
     let _ = writeln!(text, "Tgid:\t{}", process.id);
@@ -664,19 +737,14 @@ fn filesystems() -> Result<String, Errno> {
 fn meminfo() -> Result<String, Errno> {
     let stats = frames::stats();
     let files = vfs::cache_stats();
-    let (buffers, evictable_buffers) = block::cached();
+    let (buffers, _) = block::cached();
     let kilobytes = |frames: u64| frames * FRAME_SIZE / 1024;
     let mut text = String::new();
     for (name, value) in [
         ("MemTotal:", kilobytes(stats.total)),
         ("MemFree:", kilobytes(stats.free)),
         // What programs can still get.
-        (
-            "MemAvailable:",
-            kilobytes(
-                (stats.free + vfs::evictable() + evictable_buffers).saturating_sub(stats.reserve),
-            ),
-        ),
+        ("MemAvailable:", kilobytes(pressure::available())),
         ("Buffers:", kilobytes(buffers)),
         ("Cached:", kilobytes(files.on_disk + files.in_memory)),
         ("SwapCached:", 0),
@@ -690,19 +758,54 @@ fn meminfo() -> Result<String, Errno> {
     Ok(text)
 }
 
-/// `/proc/mounts`: one line per mount, as `fstab` writes them (of the options only `ro` or
-/// `rw` yet).
-fn mounts_file() -> Result<String, Errno> {
-    Ok(mounts()
-        .into_iter()
-        .map(|mount| {
-            let access = if mount.read_only { "ro" } else { "rw" };
-            format!(
-                "{} {} {} {access} 0 0\n",
-                mount.source, mount.at, mount.kind
-            )
-        })
-        .collect())
+/// `ro` or `rw`.
+fn access(mount: &vfs::MountInfo) -> &'static str {
+    if mount.read_only { "ro" } else { "rw" }
+}
+
+/// `text` with the characters that would end a field, or start an escape, as octal numbers.
+fn escaped(text: &str) -> String {
+    let mut escaped = String::new();
+    for character in text.chars() {
+        match character {
+            ' ' | '\t' | '\n' | '\\' => {
+                let _ = write!(escaped, "\\{:03o}", character as u32);
+            }
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+/// `/proc/<pid>/mounts`: one line per mount, as `fstab` writes them.
+fn mount_table() -> String {
+    let line = |mount: vfs::MountInfo| {
+        format!(
+            "{} {} {} {},relatime 0 0\n",
+            escaped(&mount.source),
+            escaped(&mount.at),
+            mount.kind,
+            access(&mount)
+        )
+    };
+    mounts().into_iter().map(line).collect()
+}
+
+/// `/proc/<pid>/mountinfo`: the same with the mounts' and devices' numbers.
+fn mount_information() -> String {
+    let line = |mount: vfs::MountInfo| {
+        let (major, minor) = major_minor(mount.device);
+        format!(
+            "{} {} {major}:{minor} / {} {access},relatime - {} {} {access}\n",
+            mount.id,
+            mount.parent,
+            escaped(&mount.at),
+            mount.kind,
+            escaped(&mount.source),
+            access = access(&mount)
+        )
+    };
+    mounts().into_iter().map(line).collect()
 }
 
 /// The kernel's command line, for `/proc/cmdline`.
@@ -718,14 +821,47 @@ fn command_line() -> Result<String, Errno> {
     Ok(format!("{}\n", *COMMAND_LINE.lock()))
 }
 
-/// `/proc/uptime`: seconds since boot, and seconds the CPUs were idle (not counted yet).
+/// `/proc/uptime`: seconds since boot, and seconds the CPUs were idle, all together.
 fn uptime() -> Result<String, Errno> {
-    let hundredths = time::monotonic() / (NANOSECONDS_PER_SECOND / 100);
-    Ok(format!(
-        "{}.{:02} 0.00\n",
-        hundredths / 100,
-        hundredths % 100
-    ))
+    let [up, idle] = [time::monotonic(), sched::idle_time()].map(|time| {
+        let hundredths = time / (NANOSECONDS_PER_SECOND / 100);
+        format!("{}.{:02}", hundredths / 100, hundredths % 100)
+    });
+    Ok(format!("{up} {idle}\n"))
+}
+
+/// `/proc/sys`: settings of the kernel, as files (`sysctl`).
+const SETTINGS: &[(&str, Maker)] = &[("kernel", || {
+    synthetic::directory(attributes(20, 0o555, (0, 0)), Box::new(KERNEL_SETTINGS))
+})];
+
+const KERNEL_SETTINGS: &[(&str, Maker)] = &[
+    ("domainname", || name_file(21, &hostname::DOMAIN)),
+    ("hostname", || name_file(22, &hostname::HOST)),
+    ("osrelease", || {
+        system_file(23, || Ok(format!("{ABI_TARGET_RELEASE}\n")))
+    }),
+    ("ostype", || {
+        system_file(24, || Ok(format!("{SYSTEM_NAME}\n")))
+    }),
+    ("version", || system_file(25, || Ok(format!("{VERSION}\n")))),
+];
+
+/// A name of the machine: root can write a new one.
+fn name_file(inode: u64, name: &'static hostname::Name) -> InodeRef {
+    synthetic::writable_file(
+        attributes(inode, 0o644, (0, 0)),
+        Box::new(|| {
+            let mut line = name.get();
+            line.push(b'\n');
+            Ok(line)
+        }),
+        Arc::new(|text| {
+            // One line, as `echo` writes it.
+            name.set(text.split(|&byte| byte == b'\n').next().unwrap_or(text));
+            Ok(())
+        }),
+    )
 }
 
 /// `/proc/partitions`: the disks and their partitions.

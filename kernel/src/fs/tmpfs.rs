@@ -17,9 +17,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use ochra_frame::sync::IrqMutex;
 
-use crate::errno::{EEXIST, EINVAL, ENOENT, ENOTDIR, ENOTEMPTY, EXDEV, Errno};
+use crate::errno::{
+    EEXIST, EINVAL, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, ENXIO, EOPNOTSUPP, EXDEV, Errno,
+};
 use crate::vfs::{
-    Backing, DirectoryEntry, Inode, InodeRef, Metadata, NewNode, PageCache, Timestamp,
+    BLOCK_SIZE, Backing, DirectoryEntry, Inode, InodeRef, Metadata, NewNode, PageCache, Timestamp,
     anonymous_device, mode,
 };
 
@@ -83,7 +85,7 @@ enum Contents {
     Regular(Arc<PageCache>),
     Directory(IrqMutex<Directory>),
     Symlink(String),
-    /// A device node: everything is in the metadata (`rdev`).
+    /// A device node, FIFO or socket: everything is in the metadata (type and `rdev`).
     Device,
 }
 
@@ -135,6 +137,7 @@ impl TmpInode {
             NewNode::CharacterDevice(rdev) | NewNode::BlockDevice(rdev) => {
                 (Contents::Device, 1, 0, rdev)
             }
+            NewNode::Fifo | NewNode::Socket => (Contents::Device, 1, 0, 0),
         };
         Arc::new(Self {
             filesystem: filesystem.clone(),
@@ -146,10 +149,13 @@ impl TmpInode {
                 group: owner.1,
                 links,
                 size,
+                // Counted when asked for.
+                blocks: 0,
                 rdev,
                 accessed: now,
                 modified: now,
                 changed: now,
+                created: Some(now),
             }),
             contents,
         })
@@ -189,13 +195,25 @@ fn mode_of(node: &NewNode, permissions: u32) -> u32 {
         NewNode::Symlink(_) => mode::SYMLINK,
         NewNode::CharacterDevice(_) => mode::CHARACTER_DEVICE,
         NewNode::BlockDevice(_) => mode::BLOCK_DEVICE,
+        NewNode::Fifo => mode::FIFO,
+        NewNode::Socket => mode::SOCKET,
     };
     kind | (permissions & mode::CHANGEABLE)
 }
 
 impl Inode for TmpInode {
     fn metadata(&self) -> Metadata {
-        *self.metadata.lock()
+        /// Linux keeps a link's target in the inode up to this length, and else in a page.
+        const SHORT_TARGET: usize = 128;
+        let pages = match &self.contents {
+            Contents::Regular(cache) => cache.held(),
+            Contents::Symlink(target) => u64::from(target.len() >= SHORT_TARGET),
+            _ => 0,
+        };
+        Metadata {
+            blocks: pages * u64::from(BLOCK_SIZE / 512),
+            ..*self.metadata.lock()
+        }
     }
 
     fn set_metadata(&self, change: &mut dyn FnMut(&mut Metadata)) -> Result<(), Errno> {
@@ -286,6 +304,51 @@ impl Inode for TmpInode {
             metadata.size -= DIRENT_SIZE;
             metadata.links -= 1;
         });
+        Ok(())
+    }
+
+    fn allocate(&self, offset: u64, length: u64) -> Result<(), Errno> {
+        let Contents::Regular(cache) = &self.contents else {
+            return Err(EOPNOTSUPP);
+        };
+        let page = u64::from(BLOCK_SIZE);
+        let wanted = offset / page..(offset + length).div_ceil(page);
+        // First whether there is so much memory at all, or a large number would use it all up.
+        if (wanted.end - wanted.start).saturating_sub(cache.held()) > crate::pressure::available() {
+            return Err(ENOSPC);
+        }
+        for index in wanted {
+            cache.bring(self, index)?;
+        }
+        Ok(())
+    }
+
+    /// The pages that are there are the data.
+    fn seek_data(&self, offset: u64, size: u64, hole: bool) -> Result<u64, Errno> {
+        let Contents::Regular(cache) = &self.contents else {
+            return Err(EINVAL);
+        };
+        let page = u64::from(BLOCK_SIZE);
+        match cache.find(offset / page, hole) {
+            Some(index) if index * page < size => Ok(offset.max(index * page)),
+            _ if hole => Ok(size),
+            _ => Err(ENXIO),
+        }
+    }
+
+    fn exchange(&self, old: &str, new_parent: &InodeRef, new: &str) -> Result<(), Errno> {
+        let new_directory = self.same_filesystem(new_parent)?;
+        let (source, target) = (self.lookup(old)?, new_directory.lookup(new)?);
+        for (directory, name, inode) in [(self, old, &target), (new_directory, new, &source)] {
+            let mut entries = directory.directory()?.lock();
+            entries.remove(name);
+            entries.insert(name, inode.clone());
+        }
+        // Each directory has a link in its parent's `..`.
+        let count = |inode: &InodeRef| u32::from(inode.metadata().is_directory());
+        let (came, went) = (count(&target), count(&source));
+        self.change(|metadata| metadata.links = metadata.links + came - went);
+        new_directory.change(|metadata| metadata.links = metadata.links + went - came);
         Ok(())
     }
 

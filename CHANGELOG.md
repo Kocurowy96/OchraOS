@@ -22,6 +22,13 @@ Stage 4, full userspace (in progress).
 - Programs can map files into memory (`mmap`), privately or shared with other programs, make
   such mappings longer, shorter or move them (`mremap`), write them to the disk (`msync`), and
   use the hints of `madvise`, all but `MADV_FREE`.
+- Programs of Linux distributions that use shared libraries run: bash and coreutils of Arch
+  Linux give the same results as on Linux.
+- `statx`, `statfs`, `fallocate`, `copy_file_range`, `sendfile`, named pipes (`mkfifo`),
+  `chroot`, `O_PATH`, and paths like `/dev/fd/63` and `/proc/self/fd/0`.
+- Timers (`alarm`, `setitimer`, `timer_create`), resource limits (`ulimit`), CPU time of
+  programs (`time`, `getrusage`), signal handlers on a stack of their own (`sigaltstack`).
+- The machine's name can be set (`hostname`).
 - `debug` on the kernel's command line shows its detailed messages, as on Linux.
 
 ### Changed
@@ -38,6 +45,8 @@ Stage 4, full userspace (in progress).
 
 ### Fixed
 
+- `du` and `ls -s` showed numbers made from the length of files, not the room they take.
+- After a program changed its user, that user could read its private files in `/proc`.
 - `pread` and `pwrite` on `/dev/zero`, `/dev/null`, `/dev/full` and `/dev/urandom` failed.
 - Keys typed on the serial console got no answer while a lot of output was coming.
 

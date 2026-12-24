@@ -17,6 +17,7 @@
 //! as the saved ID, so `seteuid(0)` works again.
 
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use super::{SyscallResult, current, read_user, write_user};
 use crate::errno::{EINVAL, EPERM};
@@ -89,7 +90,15 @@ fn change_ids(
     let process = current()?;
     let mut credentials = process.credentials.lock();
     let ids = change(Ids::of(&credentials, kind), credentials.is_root())?;
+    let effective = Ids::of(&credentials, kind).effective;
     ids.store(&mut credentials, kind);
+    drop(credentials);
+    if ids.effective != effective {
+        // Its memory may hold what only the former user should see. And the parent it wanted
+        // to hear of may be of another user now. (Linux's `commit_creds`.)
+        process.dumpable.store(false, Ordering::Relaxed);
+        process.parent_death_signal.store(0, Ordering::Relaxed);
+    }
     Ok(0)
 }
 

@@ -12,7 +12,7 @@ use super::paths::{
 };
 use super::{SyscallResult, current};
 use crate::errno::{EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM};
-use crate::vfs::{self, NewNode, Parent, Walk, mode};
+use crate::vfs::{self, NewNode, Parent, Rename, Walk, mode};
 
 /// The umask of the calling process.
 fn umask() -> Result<u32, crate::errno::Errno> {
@@ -99,8 +99,7 @@ pub fn rename(old: u64, new: u64) -> SyscallResult {
 }
 
 /// `renameat2(olddirfd, oldpath, newdirfd, newpath, flags)` (and `renameat`, without
-/// flags). `RENAME_NOREPLACE` is supported; exchanging two names (`RENAME_EXCHANGE`) and
-/// whiteouts are not.
+/// flags). `RENAME_WHITEOUT` is not supported (it is for overlay filesystems).
 pub fn renameat2(
     old_dirfd: i32,
     old: u64,
@@ -109,15 +108,21 @@ pub fn renameat2(
     rename_flags: u64,
 ) -> SyscallResult {
     const RENAME_NOREPLACE: u64 = 1;
-    if rename_flags & !RENAME_NOREPLACE != 0 {
-        return Err(EINVAL);
-    }
+    const RENAME_EXCHANGE: u64 = 2;
+    let how = match rename_flags {
+        0 => Rename::Replace,
+        RENAME_NOREPLACE => Rename::Keep,
+        RENAME_EXCHANGE => Rename::Exchange,
+        _ => return Err(EINVAL),
+    };
     let old = read_path(old)?;
     let new = read_path(new)?;
     let source = lookup_parent(old_dirfd, &old)?;
     let target = lookup_parent(new_dirfd, &new)?;
     check_trailing_slash(&source)?;
-    if target.trailing_slash {
+    if how == Rename::Exchange {
+        check_trailing_slash(&target)?;
+    } else if target.trailing_slash {
         // The target may not exist yet: then the source decides.
         let moved = source
             .directory
@@ -131,7 +136,7 @@ pub fn renameat2(
         &source.name,
         &target.directory,
         &target.name,
-        rename_flags & RENAME_NOREPLACE != 0,
+        how,
         &credentials()?,
     )?;
     Ok(0)
@@ -156,8 +161,8 @@ pub fn linkat(old_dirfd: i32, old: u64, new_dirfd: i32, new: u64, at_flags: u64)
             return Err(ENOENT);
         }
         let fd = u64::try_from(old_dirfd).map_err(|_| crate::errno::EBADF)?;
-        let file = current()?.files.lock().file(fd)?;
-        file.file.path().ok_or(EINVAL)?
+        let file = current()?.files.lock().file_or_place(fd)?;
+        vfs::place_of(file.file.as_ref())
     } else {
         lookup(old_dirfd, &old, at_flags & AT_SYMLINK_FOLLOW != 0)?
     };
@@ -210,8 +215,8 @@ pub fn mknod(path: u64, file_mode: u64, device: u64) -> SyscallResult {
     mknodat(AT_FDCWD, path, file_mode, device)
 }
 
-/// `mknodat(dirfd, pathname, mode, dev)`: a regular file (type 0 too) or, for root, a
-/// character or block device node. FIFOs and sockets cannot be made yet.
+/// `mknodat(dirfd, pathname, mode, dev)`: a regular file (type 0 too), a FIFO, a socket's name
+/// or, for root, a character or block device node.
 pub fn mknodat(dirfd: i32, path: u64, file_mode: u64, device: u64) -> SyscallResult {
     let file_mode = file_mode as u32;
     let path = read_path(path)?;
@@ -222,8 +227,10 @@ pub fn mknodat(dirfd: i32, path: u64, file_mode: u64, device: u64) -> SyscallRes
         mode::CHARACTER_DEVICE if credentials.is_root() => NewNode::CharacterDevice(device),
         mode::BLOCK_DEVICE if credentials.is_root() => NewNode::BlockDevice(device),
         mode::CHARACTER_DEVICE | mode::BLOCK_DEVICE => return Err(EPERM),
-        mode::DIRECTORY | mode::SYMLINK => return Err(EINVAL),
-        _ => return Err(crate::errno::EOPNOTSUPP),
+        mode::FIFO => NewNode::Fifo,
+        mode::SOCKET => NewNode::Socket,
+        mode::DIRECTORY => return Err(EPERM),
+        _ => return Err(EINVAL),
     };
     let permissions = file_mode & mode::CHANGEABLE & !umask()?;
     parent

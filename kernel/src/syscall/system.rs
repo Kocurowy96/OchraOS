@@ -2,10 +2,13 @@
 
 //! Syscalls about the system as a whole: its name and the clocks.
 
-use super::{SyscallResult, read_user, write_user};
+use super::{SyscallResult, current, read_user, write_user};
 use crate::errno::{
-    EFAULT, EINTR, EINVAL, ERESTART_RESTARTBLOCK, ERESTARTNOHAND, ERESTARTSYS, Errno,
+    EFAULT, EINTR, EINVAL, EOPNOTSUPP, EPERM, ERESTART_RESTARTBLOCK, ERESTARTNOHAND, ERESTARTSYS,
+    Errno,
 };
+use crate::hostname;
+use crate::process;
 use crate::signal::RestartBlock;
 use crate::time::{self, NANOSECONDS_PER_SECOND};
 
@@ -15,56 +18,137 @@ use crate::time::{self, NANOSECONDS_PER_SECOND};
 /// ours by the suffix.
 pub const ABI_TARGET_RELEASE: &str = "6.12.0-ochra";
 
+/// What programs expect the system to be called.
+pub const SYSTEM_NAME: &str = "Linux";
+
 /// The kernel's own name and version (`uname -v`, `/proc/version`).
 pub const VERSION: &str = concat!("OchraOS ", env!("CARGO_PKG_VERSION"));
 
 /// `uname(buf)`: `struct utsname`, six NUL-terminated fields of 65 bytes. The system name is
 /// "Linux", as programs expect of a Linux ABI; the version field says what really runs.
-/// The host and domain names are "(none)", as in Linux until something sets them.
 pub fn uname(buffer: u64) -> SyscallResult {
-    const FIELD: usize = 65;
+    const FIELD: usize = hostname::LONGEST + 1;
     let fields = [
-        "Linux",
-        "(none)",
-        ABI_TARGET_RELEASE,
-        VERSION,
-        "x86_64",
-        "(none)",
+        SYSTEM_NAME.as_bytes(),
+        &hostname::HOST.get(),
+        ABI_TARGET_RELEASE.as_bytes(),
+        VERSION.as_bytes(),
+        b"x86_64",
+        &hostname::DOMAIN.get(),
     ];
     let mut bytes = [0; FIELD * 6];
     for (index, field) in fields.iter().enumerate() {
-        // Every field is far shorter than 64 bytes, so a NUL always follows it.
-        bytes[index * FIELD..][..field.len()].copy_from_slice(field.as_bytes());
+        // Every field is shorter than 65 bytes, so a NUL always follows it.
+        bytes[index * FIELD..][..field.len()].copy_from_slice(field);
     }
     write_user(buffer, &bytes)?;
     Ok(0)
 }
 
-/// Clock IDs (`include/uapi/linux/time.h`).
-mod clock {
-    pub const REALTIME: u64 = 0;
-    pub const MONOTONIC: u64 = 1;
-    pub const MONOTONIC_RAW: u64 = 4;
-    pub const REALTIME_COARSE: u64 = 5;
-    pub const MONOTONIC_COARSE: u64 = 6;
-    pub const BOOTTIME: u64 = 7;
+/// `sethostname(name, len)` and `setdomainname`: only root may.
+pub fn set_name(name: &hostname::Name, address: u64, length: u64) -> SyscallResult {
+    if !current()?.credentials.lock().is_root() {
+        return Err(EPERM);
+    }
+    // An `int`: a negative one is refused like one that is too large.
+    let length = usize::try_from(length as i32).map_err(|_| EINVAL)?;
+    if length > hostname::LONGEST {
+        return Err(EINVAL);
+    }
+    let mut bytes = [0; hostname::LONGEST];
+    read_user(&mut bytes[..length], address)?;
+    name.set(&bytes[..length]);
+    Ok(0)
 }
 
-/// The time of `clock` in nanoseconds. The CPU-time clocks are not there yet: there is no
-/// time accounting per process.
-fn read_clock(id: u64) -> Result<u64, Errno> {
-    match id {
-        clock::REALTIME | clock::REALTIME_COARSE => Ok(time::realtime()),
-        // Nothing suspends the machine yet, so boot time is monotonic time.
-        clock::MONOTONIC | clock::MONOTONIC_RAW | clock::MONOTONIC_COARSE | clock::BOOTTIME => {
-            Ok(time::monotonic())
+/// Clock IDs (`include/uapi/linux/time.h`).
+mod clock {
+    pub const REALTIME: i32 = 0;
+    pub const MONOTONIC: i32 = 1;
+    pub const PROCESS_CPUTIME: i32 = 2;
+    pub const THREAD_CPUTIME: i32 = 3;
+    pub const MONOTONIC_RAW: i32 = 4;
+    pub const REALTIME_COARSE: i32 = 5;
+    pub const MONOTONIC_COARSE: i32 = 6;
+    pub const BOOTTIME: i32 = 7;
+}
+
+/// The clocks, grouped by what the syscalls treat alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClockId {
+    /// The wall clock.
+    Real,
+    /// Time since boot. Nothing suspends the machine yet, so `CLOCK_BOOTTIME` is the same.
+    Monotonic,
+    /// Clocks that can only be read: `CLOCK_MONOTONIC_RAW`, and the cheap ones.
+    Raw,
+    Coarse,
+    /// The CPU time of a process, or only the part in user mode.
+    Process {
+        id: u32,
+        user_only: bool,
+    },
+}
+
+pub(super) fn clock_id(id: u64) -> Result<ClockId, Errno> {
+    // A `clockid_t` is an `int`.
+    let id = id as i32;
+    Ok(match id {
+        clock::REALTIME => ClockId::Real,
+        clock::MONOTONIC | clock::BOOTTIME => ClockId::Monotonic,
+        clock::MONOTONIC_RAW => ClockId::Raw,
+        clock::REALTIME_COARSE | clock::MONOTONIC_COARSE => ClockId::Coarse,
+        // The one thread there is has the time of the process.
+        clock::PROCESS_CPUTIME | clock::THREAD_CPUTIME => ClockId::Process {
+            id: current()?.id,
+            user_only: false,
+        },
+        // A process's clock, from `clock_getcpuclockid`: the ID, inverted, then a bit for
+        // "this is a thread", and two for the kind of clock.
+        _ if id < 0 => {
+            let process = match !(id >> 3) {
+                0 => current()?.id,
+                process => u32::try_from(process).map_err(|_| EINVAL)?,
+            };
+            if process::find(process).is_none() {
+                return Err(EINVAL);
+            }
+            match id & 3 {
+                // CPUCLOCK_PROF and CPUCLOCK_SCHED: all of it, one counted in ticks
+                0 | 2 => ClockId::Process {
+                    id: process,
+                    user_only: false,
+                },
+                // CPUCLOCK_VIRT
+                1 => ClockId::Process {
+                    id: process,
+                    user_only: true,
+                },
+                // A clock device, by descriptor.
+                _ => return Err(EINVAL),
+            }
         }
-        _ => Err(EINVAL),
+        _ => return Err(EINVAL),
+    })
+}
+
+/// The time of clock `id` in nanoseconds.
+fn read_clock(id: u64) -> Result<u64, Errno> {
+    if id as i32 == clock::REALTIME_COARSE {
+        return Ok(time::realtime());
     }
+    Ok(match clock_id(id)? {
+        ClockId::Real => time::realtime(),
+        ClockId::Monotonic | ClockId::Raw | ClockId::Coarse => time::monotonic(),
+        ClockId::Process { id, user_only } => {
+            let time = process::find(id).ok_or(EINVAL)?.cpu_time();
+            if user_only { time.user } else { time.total() }
+        }
+    })
 }
 
 /// A `struct timespec` (seconds, nanoseconds).
-fn timespec(nanoseconds: u64) -> [u8; 16] {
+pub(super) fn timespec(nanoseconds: u64) -> [u8; 16] {
     let mut bytes = [0; 16];
     bytes[..8].copy_from_slice(&(nanoseconds / NANOSECONDS_PER_SECOND).to_le_bytes());
     bytes[8..].copy_from_slice(&(nanoseconds % NANOSECONDS_PER_SECOND).to_le_bytes());
@@ -73,7 +157,7 @@ fn timespec(nanoseconds: u64) -> [u8; 16] {
 
 /// Reads a `struct timespec` as nanoseconds; `EINVAL` for a negative time or nanoseconds out
 /// of range.
-fn read_timespec(address: u64) -> Result<u64, Errno> {
+pub(super) fn read_timespec(address: u64) -> Result<u64, Errno> {
     let mut bytes = [0; 16];
     read_user(&mut bytes, address)?;
     let seconds = i64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
@@ -96,9 +180,8 @@ pub fn clock_gettime(id: u64, address: u64) -> SyscallResult {
 /// `clock_getres(clockid, res)`: 1 ns with the TSC, one tick otherwise; a tick for the
 /// coarse clocks, as Linux.
 pub fn clock_getres(id: u64, address: u64) -> SyscallResult {
-    read_clock(id)?;
     let tick = NANOSECONDS_PER_SECOND / u64::from(time::HZ);
-    let coarse = matches!(id, clock::REALTIME_COARSE | clock::MONOTONIC_COARSE);
+    let coarse = clock_id(id)? == ClockId::Coarse;
     let resolution = if time::precise() && !coarse { 1 } else { tick };
     if address != 0 {
         write_user(address, &timespec(resolution))?;
@@ -132,7 +215,7 @@ pub fn time(address: u64) -> SyscallResult {
 
 /// `nanosleep(req, rem)`: `clock_nanosleep` on the monotonic clock, relative.
 pub fn nanosleep(request: u64, remaining: u64) -> SyscallResult {
-    clock_nanosleep(clock::MONOTONIC, 0, request, remaining)
+    clock_nanosleep(clock::MONOTONIC as u64, 0, request, remaining)
 }
 
 /// `clock_nanosleep(clockid, flags, request, remain)`. A signal ends the sleep with `EINTR`
@@ -141,6 +224,12 @@ pub fn nanosleep(request: u64, remaining: u64) -> SyscallResult {
 /// handler or ends the process, since ignored signals are dropped when sent.)
 pub fn clock_nanosleep(id: u64, flags: u64, request: u64, remaining: u64) -> SyscallResult {
     const TIMER_ABSTIME: u64 = 1;
+    match clock_id(id)? {
+        ClockId::Real | ClockId::Monotonic => {}
+        ClockId::Raw | ClockId::Coarse => return Err(EOPNOTSUPP),
+        // Until a process has run for so long: not there yet.
+        ClockId::Process { .. } => return Err(EINVAL),
+    }
     let start = read_clock(id)?;
     let duration = read_timespec(request)?;
     let absolute = flags & TIMER_ABSTIME != 0;
@@ -193,6 +282,7 @@ pub fn restart_syscall() -> SyscallResult {
             deadline,
             remaining,
         }) => sleep_relative(deadline, remaining),
+        Some(RestartBlock::Futex(wait)) => super::futex::run(wait),
         None => Err(EINTR),
     }
 }

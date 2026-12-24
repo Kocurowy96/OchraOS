@@ -17,9 +17,17 @@ use super::exceptions::{self, ExceptionFrame};
 /// First vector used for interrupts; 0–31 are CPU exceptions.
 pub const FIRST_VECTOR: u8 = 32;
 
+/// An interrupt that arrived.
+#[derive(Clone, Copy, Debug)]
+pub struct Interrupt {
+    pub vector: u8,
+    /// It interrupted a program in user mode, not the kernel.
+    pub user_mode: bool,
+}
+
 /// A handler for one interrupt vector. It runs with interrupts off. The end-of-interrupt
 /// signal has already been sent, so the handler may switch tasks (the timer handler does).
-pub type Handler = fn(vector: u8);
+pub type Handler = fn(Interrupt);
 
 /// Registered handlers, as `fn` pointers stored as integers (0 = none). Atomics, so a handler
 /// can be registered while interrupts are on.
@@ -50,7 +58,10 @@ pub(crate) fn dispatch(frame: &ExceptionFrame) {
         // SAFETY: the only non-zero values ever stored are `Handler` function pointers
         // (`set_handler`), and a `fn` pointer round-trips through `usize` unchanged.
         let handler: Handler = unsafe { core::mem::transmute::<usize, Handler>(handler) };
-        handler(vector);
+        handler(Interrupt {
+            vector,
+            user_mode: frame.came_from_user_mode(),
+        });
     } else {
         log::warn!("interrupt on vector {vector} without a handler");
     }

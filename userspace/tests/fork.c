@@ -6,6 +6,8 @@
 
 #define _GNU_SOURCE
 #include <sched.h>
+#include <signal.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -83,6 +85,23 @@ int main(void) {
     printf("orphan test\n");
     int ready[2];
     pipe(ready);
+    // clone(2) as glibc's fork calls it: the child finds its ID in its own copy of the memory.
+    static pid_t own_id;
+    unsigned long flags = CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD;
+    child = (pid_t)syscall(SYS_clone, flags, NULL, NULL, &own_id, NULL);
+    if (child == 0) {
+        _exit(own_id == getpid() ? 21 : 22);
+    }
+    waitpid(child, &status, 0);
+    report("CLONE_CHILD_SETTID: the child", WEXITSTATUS(status));
+    report("CLONE_CHILD_SETTID: the parent's copy", own_id);
+    child = (pid_t)syscall(SYS_clone, flags, NULL, NULL, 8, NULL);
+    if (child == 0) {
+        _exit(23);
+    }
+    waitpid(child, &status, 0);
+    report("CLONE_CHILD_SETTID at a bad address", WEXITSTATUS(status));
+
     pid_t middle = fork();
     if (middle == 0) {
         if (fork() == 0) {

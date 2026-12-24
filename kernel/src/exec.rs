@@ -7,11 +7,15 @@
 //!    scripts");
 //! 1. read the ELF headers and map the segments (at a random address if the program is
 //!    position independent — ASLR);
+//!    A dynamically linked program names its interpreter (`PT_INTERP`), the dynamic linker
+//!    `ld.so`, which is mapped next to it;
 //! 2. build the initial stack: the argument and environment strings, then, from the stack
 //!    pointer up: `argc`, the `argv` pointers, `NULL`, the `envp` pointers, `NULL`, and the
 //!    auxiliary vector ("auxv": pairs of type and value that tell the C library about the
 //!    program and the system, `man 3 getauxval`);
-//! 3. run it from the ELF entry point with that stack pointer.
+//! 3. run it from the ELF entry point with that stack pointer. With an interpreter, that one
+//!    starts instead: it finds the program through the auxiliary vector (`AT_PHDR`,
+//!    `AT_ENTRY`), loads the libraries, and jumps to the program itself.
 //!
 //! Nothing is copied from the file: the segments are private mappings of it, so a page comes
 //! from the page cache when the program touches it, and all processes that run the program share
@@ -25,13 +29,14 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use ochra_frame::arch::cpu;
 use ochra_frame::mm::FRAME_SIZE;
 use ochra_frame::mm::frames::Reserve;
 use ochra_frame::mm::user::{USER_END, UserAccess, UserSpace};
 use ochra_frame::random;
 
 use crate::elf::{self, Elf, Kind};
-use crate::errno::{E2BIG, EACCES, EINVAL, EIO, ELOOP, ENOEXEC, ENOMEM, Errno};
+use crate::errno::{E2BIG, EACCES, EINVAL, EIO, ELIBBAD, ELOOP, ENOEXEC, ENOMEM, Errno};
 use crate::file::{OpenFile, flags};
 use crate::memory::{
     AddressSpace, FaultError, MappedFile, Memory, STACK_LIMIT, Touch, page_down, page_up,
@@ -112,7 +117,7 @@ pub fn load_program(
         let length = file.read(0, &mut start)?;
         let start = &start[..length];
         let Some((interpreter, argument)) = script_interpreter(start, file.size)? else {
-            return load_elf(&file, start, path, arguments, environment);
+            return load_elf(cwd, credentials, &file, start, path, arguments, environment);
         };
         // The interpreter gets: its own name, the optional argument from the `#!` line,
         // the script's path, then the original arguments after the first.
@@ -213,19 +218,35 @@ fn script_interpreter(start: &[u8], size: u64) -> Result<Option<(&str, Option<&s
 /// Loads the ELF program `file`, which starts with the bytes `start`; `path` is what
 /// `execve` was given (for `AT_EXECFN`).
 fn load_elf(
+    cwd: &vfs::Path,
+    credentials: &Credentials,
     file: &ProgramFile,
     start: &[u8],
     path: &str,
     arguments: Strings,
     environment: Strings,
 ) -> Result<Image, Errno> {
-    let header = elf::parse_header(start)?;
-    let mut table = alloc::vec![0; header.table_size];
-    file.read_exact(header.table_offset, &mut table)?;
-    let elf = elf::parse(&header, &table, file.size)?;
+    let elf = read_headers(file, start)?;
+    let interpreter = match elf.interpreter {
+        Some((offset, length)) => {
+            let mut name = alloc::vec![0; length];
+            file.read_exact(offset, &mut name)?;
+            Some(open_interpreter(cwd, credentials, &name)?)
+        }
+        None => None,
+    };
     let layout = Layout::random();
     let space = AddressSpace::new(layout.mmap_base)?;
     let loaded = load(&space, &elf, file, layout.pie_base)?;
+    // Where `mmap` would put it: at the top, with the libraries it loads below it.
+    let interpreter = match &interpreter {
+        Some((file, elf)) => {
+            let span = elf.span()?;
+            let base = space.memory.lock().place(0, span.end - span.start, 0)?;
+            Some(load(&space, elf, file, base)?)
+        }
+        None => None,
+    };
     let mut memory = space.memory.lock();
     memory.set_program(file.deny_write.clone());
     memory.set_brk_start(loaded.end + layout.brk_gap);
@@ -237,16 +258,51 @@ fn load_elf(
         &arguments,
         &environment,
         &loaded,
+        interpreter
+            .as_ref()
+            .map_or(0, |interpreter| interpreter.bias),
+        credentials,
     )?;
     drop(memory);
     Ok(Image {
         space,
-        entry: loaded.entry,
+        entry: interpreter.as_ref().unwrap_or(&loaded).entry,
         stack_pointer,
         executable: Some(file.path.clone()),
         arguments: Arc::new(arguments),
         environment: Arc::new(environment),
     })
+}
+
+/// Reads the headers of the ELF file `file`, which starts with the bytes `start`.
+fn read_headers(file: &ProgramFile, start: &[u8]) -> Result<Elf, Errno> {
+    let header = elf::parse_header(start)?;
+    let mut table = alloc::vec![0; header.table_size];
+    file.read_exact(header.table_offset, &mut table)?;
+    elf::parse(&header, &table, file.size)
+}
+
+/// Opens the interpreter with the path `name` (as in the program's file, with its NUL). Like
+/// any program, it must be executable; one that is not a proper ELF file gives `ELIBBAD`.
+/// What the interpreter itself names as its interpreter does not count.
+fn open_interpreter(
+    cwd: &vfs::Path,
+    credentials: &Credentials,
+    name: &[u8],
+) -> Result<(ProgramFile, Elf), Errno> {
+    let name = name.strip_suffix(b"\0").ok_or(ENOEXEC)?;
+    // Linux handles it as a C string, which ends at the first NUL.
+    let name = name.split(|&byte| byte == 0).next().unwrap_or(name);
+    let name = core::str::from_utf8(name).map_err(|_| ENOEXEC)?;
+    let file = ProgramFile::open(cwd, credentials, name)?;
+    let mut start = [0; elf::HEADER_SIZE];
+    // A file shorter than an ELF header: `EIO`, as in Linux.
+    if file.read(0, &mut start)? < start.len() {
+        return Err(EIO);
+    }
+    let elf = read_headers(&file, &start)
+        .map_err(|error| if error == ENOEXEC { ELIBBAD } else { error })?;
+    Ok((file, elf))
 }
 
 /// Where things go in a new address space; random within the ranges Linux uses on x86-64,
@@ -286,6 +342,8 @@ impl Layout {
 /// What the loader found out, for the stack and the task.
 struct Loaded {
     entry: u64,
+    /// How far the file's addresses were moved (what `AT_BASE` says about the interpreter).
+    bias: u64,
     /// Where the program headers are in memory (0 if no segment loads them).
     header_address: u64,
     header_count: u16,
@@ -293,16 +351,17 @@ struct Loaded {
     end: u64,
 }
 
-/// Maps the ELF segments, with their permissions.
+/// Maps the ELF segments, with their permissions; those of a position-independent file from
+/// `base` on.
 fn load(
     space: &Arc<AddressSpace>,
     elf: &Elf,
     file: &ProgramFile,
-    pie_base: u64,
+    base: u64,
 ) -> Result<Loaded, Errno> {
     let bias = match elf.kind {
         Kind::Fixed => 0,
-        Kind::PositionIndependent => pie_base - page_down(elf.segments[0].address),
+        Kind::PositionIndependent => base.checked_sub(elf.span()?.start).ok_or(ENOEXEC)?,
     };
     let mapped = file.mapped()?;
     // Addresses that cannot be mapped are the file's fault.
@@ -345,8 +404,12 @@ fn load(
         program_end = end;
     }
     Ok(Loaded {
-        entry: elf.entry + bias,
-        header_address: elf.header_address.map_or(0, |address| address + bias),
+        // A wrong address is the program's problem: it faults at once.
+        entry: elf.entry.wrapping_add(bias),
+        bias,
+        header_address: elf
+            .header_address
+            .map_or(0, |address| address.wrapping_add(bias)),
         header_count: elf.header_count,
         end: program_end,
     })
@@ -385,17 +448,22 @@ mod auxv {
     pub const EUID: u64 = 12;
     pub const GID: u64 = 13;
     pub const EGID: u64 = 14;
+    pub const PLATFORM: u64 = 15;
+    pub const HWCAP: u64 = 16;
     pub const CLKTCK: u64 = 17;
     pub const SECURE: u64 = 23;
     pub const RANDOM: u64 = 25;
+    pub const HWCAP2: u64 = 26;
     pub const EXECFN: u64 = 31;
+    pub const MINSIGSTKSZ: u64 = 51;
 }
 
 /// Writes the initial stack below `top` and returns the stack pointer for the program.
 ///
 /// From the top down: eight zero bytes, the program's path, the environment strings, the
-/// arguments, 16 random bytes (`AT_RANDOM`), a random gap, and the table of pointers that
+/// arguments, 16 random bytes (`AT_RANDOM`), the name of the platform, a random gap, and the table of pointers that
 /// the stack pointer points to.
+#[allow(clippy::too_many_arguments)] // Each of them is one more thing the stack tells.
 fn build_stack(
     space: &UserSpace,
     memory: &mut Memory,
@@ -404,6 +472,8 @@ fn build_stack(
     arguments: &Strings,
     environment: &Strings,
     loaded: &Loaded,
+    interpreter_base: u64,
+    credentials: &Credentials,
 ) -> Result<u64, Errno> {
     let strings = path.len() + 1 + environment.bytes().len() + arguments.bytes().len();
     let pointers = (arguments.count() + environment.count()) * size_of::<u64>();
@@ -417,35 +487,47 @@ fn build_stack(
     let mut random_bytes = [0; 16];
     random::fill(&mut random_bytes);
     let random_address = arguments_start - random_bytes.len() as u64;
+    // The kind of CPU, for `$PLATFORM` in library paths.
+    const PLATFORM: &[u8] = b"x86_64\0";
+    let platform = random_address - PLATFORM.len() as u64;
 
+    // In the order Linux has them, which programs do not need, but people compare.
     let auxiliary = [
+        (auxv::MINSIGSTKSZ, crate::signal::SMALLEST_STACK),
+        // What the CPU can do: the bits of CPUID leaf 1, EDX. The C library asks CPUID itself.
+        (auxv::HWCAP, u64::from(cpu::features())),
+        (auxv::PAGESZ, FRAME_SIZE),
+        (auxv::CLKTCK, crate::time::USER_HZ),
         (auxv::PHDR, loaded.header_address),
         (auxv::PHENT, u64::from(elf::PROGRAM_HEADER_SIZE)),
         (auxv::PHNUM, u64::from(loaded.header_count)),
-        (auxv::PAGESZ, FRAME_SIZE),
-        // No interpreter, so no base address of one.
-        (auxv::BASE, 0),
+        // The interpreter's address; 0 without one.
+        (auxv::BASE, interpreter_base),
         (auxv::FLAGS, 0),
         (auxv::ENTRY, loaded.entry),
-        (auxv::UID, 0),
-        (auxv::EUID, 0),
-        (auxv::GID, 0),
-        (auxv::EGID, 0),
-        (auxv::CLKTCK, u64::from(crate::time::HZ)),
+        (auxv::UID, u64::from(credentials.user)),
+        (auxv::EUID, u64::from(credentials.effective_user)),
+        (auxv::GID, u64::from(credentials.group)),
+        (auxv::EGID, u64::from(credentials.effective_group)),
         (auxv::SECURE, 0),
         (auxv::RANDOM, random_address),
+        // What the kernel lets programs do, such as setting the FS base themselves
+        // (`wrfsbase`): nothing yet.
+        (auxv::HWCAP2, 0),
         (auxv::EXECFN, execfn),
+        (auxv::PLATFORM, platform),
         (auxv::NULL, 0),
     ];
     // `argc`, both lists of pointers with their NULLs, and the auxiliary vector.
     let words = 1 + arguments.count() + 1 + environment.count() + 1 + 2 * auxiliary.len();
     // A random shift of up to 8 KiB (Linux's `arch_align_stack`); the stack pointer must be
     // 16-byte aligned at the entry point.
-    let table_end = random_address - random::u64() % 8192;
+    let table_end = platform - random::u64() % 8192;
     let stack_pointer = (table_end - words as u64 * 8) & !15;
 
     memory.map_stack(top, stack_pointer)?;
     memory.fill(space, random_address, &random_bytes)?;
+    memory.fill(space, platform, PLATFORM)?;
     memory.fill(space, arguments_start, arguments.bytes())?;
     memory.fill(space, environment_start, environment.bytes())?;
     // The byte after the path stays zero: its NUL.

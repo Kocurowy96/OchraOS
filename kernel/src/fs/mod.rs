@@ -14,7 +14,7 @@ use alloc::sync::Arc;
 
 use crate::block::Node;
 use crate::errno::{ENODEV, Errno};
-use crate::vfs::{InodeRef, SuperBlock};
+use crate::vfs::{BLOCK_SIZE, InodeRef, Space, SuperBlock};
 
 /// A filesystem on a block device, ready for the VFS to attach.
 pub struct Mounted {
@@ -41,6 +41,31 @@ pub fn mount_device(
         "erofs" => erofs::mount(node, name, read_only),
         _ => Err(ENODEV),
     }
+}
+
+/// What `statfs` reports about a filesystem of type `kind` that lives in memory.
+pub fn memory_space(kind: &str) -> Space {
+    let magic = match kind {
+        "tmpfs" => 0x0102_1994,
+        "proc" => 0x9fa0,
+        "sysfs" => 0x6265_6572,
+        "devpts" => 0x1cd1,
+        "pipefs" => 0x5049_5045,
+        _ => 0,
+    };
+    let mut space = Space {
+        magic,
+        block_size: BLOCK_SIZE,
+        ..Space::default()
+    };
+    if kind == "tmpfs" {
+        // Linux gives every tmpfs a limit, by default half of the memory. Ours have none yet:
+        // each may take what there is.
+        space.blocks = ochra_frame::mm::frames::stats().total;
+        space.free_blocks = crate::pressure::available();
+        space.available_blocks = space.free_blocks;
+    }
+    space
 }
 
 /// How often the `writeback` task writes changes to the disks.

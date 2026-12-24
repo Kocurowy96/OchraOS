@@ -164,6 +164,7 @@ fn store(space: &AddressSpace, address: u64, value: u8) {
 pub fn check() {
     step_by_step();
     changes_during_a_fault();
+    ready_all_along();
     forks_meanwhile();
     let (rounds, tasks, evicted) = race();
     log::info!(
@@ -313,6 +314,43 @@ fn changes_during_a_fault() {
             .expect("self-test mapped files: munmap");
     });
     assert_eq!(result, Err(FaultError::NotMapped));
+}
+
+/// A fault on a page that is ready changes nothing, and the program just tries again. Threads
+/// on two CPUs can touch a page at the same time; and Intel's Xeon 6 sometimes does not see a
+/// page that was mapped a moment ago when it fetches an instruction (journal, 2026-12-24).
+fn ready_all_along() {
+    const READ_EXECUTE: u64 = 5;
+    const ANONYMOUS: u64 = 0x20;
+    const AT: u64 = 0x1000_0000;
+    let file = TestFile::new(1);
+    let space = AddressSpace::new(0).expect("out of memory");
+    let open = file.open();
+    let mappings = [
+        (READ_EXECUTE, PRIVATE, Some(&open), Touch::Execute),
+        (READ_EXECUTE, PRIVATE | ANONYMOUS, None, Touch::Execute),
+        (READ_WRITE, PRIVATE, Some(&open), Touch::Write),
+        (READ_WRITE, PRIVATE | ANONYMOUS, None, Touch::Write),
+        (READ_WRITE, SHARED, Some(&open), Touch::Write),
+    ];
+    for (number, (protection, sharing, file, touch)) in (0..).zip(mappings) {
+        let address = AT + number * 0x10_0000;
+        space
+            .mmap(address, FRAME_SIZE, protection, sharing | FIXED, file, 0)
+            .expect("self-test mapped files: mmap");
+        let entry = |touch| {
+            let result = space.fault(address, touch, Reserve::Keep);
+            assert_eq!(result, Ok(()), "self-test mapped files: mapping {number}");
+            space.tables.translate(address).expect("just mapped")
+        };
+        let first = entry(touch);
+        for again in [touch, touch, Touch::Read] {
+            assert!(
+                entry(again) == first,
+                "self-test mapped files: a second fault changed mapping {number}"
+            );
+        }
+    }
 }
 
 /// Goes through the users of a file while they fork all the time: it has to end, and must not

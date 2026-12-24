@@ -67,7 +67,7 @@ pub fn handle_fault(address: u64, touch: Touch) -> bool {
 }
 
 pub fn spawn_tasks() {
-    sched::spawn("copy-on-write", race);
+    super::start_in_background("copy-on-write", race);
 }
 
 fn race() -> ! {
@@ -102,7 +102,7 @@ fn race() -> ! {
     log::info!("self-test copy-on-write: ok ({rounds} rounds against {tasks} tasks)");
     mapped::check();
     CHECKED.store(true, Ordering::Release);
-    sched::exit_current()
+    super::end_background_task()
 }
 
 /// Starts the tasks in a new address space, in which `map` maps the two pages they write to,

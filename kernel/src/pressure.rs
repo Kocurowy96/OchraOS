@@ -27,6 +27,7 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use log::warn;
 use ochra_frame::arch::interrupts;
@@ -91,6 +92,14 @@ fn room(frames: u64) -> Result<(), Errno> {
 pub fn frame_for_copy() -> Option<Frame> {
     room(1).ok()?;
     frames::allocate_from(reserve_for(process::current().as_deref()))
+}
+
+/// How many frames programs can still get: the free ones, and those of cached pages that can
+/// be read again, less the reserve.
+pub fn available() -> u64 {
+    let stats = frames::stats();
+    let (_, buffers) = block::cached();
+    (stats.free + vfs::evictable() + buffers).saturating_sub(stats.reserve)
 }
 
 /// Whether only the reserve is left: caches should not grow now.
@@ -187,6 +196,9 @@ pub fn handle_fault(process: &Process, address: u64, touch: Touch) -> Result<(),
         let reserve = reserve_for(Some(process));
         let result = space.fault(address, touch, reserve);
         if result != Err(FaultError::NoMemory) {
+            if result.is_ok() {
+                process.faults.fetch_add(1, Ordering::Relaxed);
+            }
             return result;
         }
         if reclaim() > 0 || reclaim_dirty() > 0 {
