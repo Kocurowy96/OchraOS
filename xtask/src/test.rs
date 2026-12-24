@@ -267,6 +267,8 @@ const CASES: &[Case] = &[
             "stopped 3 other CPUs",
             "write to a non-present page, in kernel mode",
             "address  0x00000000deadbeef",
+            // Nothing is mapped in the lower half, so the walk ends at its first entry.
+            "pml4e 0x0\n",
             "system halted",
         ],
         anywhere: &[],
@@ -333,6 +335,7 @@ const CASES: &[Case] = &[
             "CPU EXCEPTION: Page fault (#PF, vector 14)",
             "instruction fetch from a page without the needed permission, in kernel mode",
             "address  0x0000000010000000",
+            "  pte 0x",
             "system halted",
         ],
         anywhere: &[],
@@ -1018,15 +1021,21 @@ pub fn run(selection: &Selection) -> Result<()> {
         }
     }
 
-    step("test stack: kernel stacks keep a quarter free in all boots");
-    match check_stacks(&logs) {
-        Ok(note) => {
-            eprintln!("    ok (at most {note})");
-            passed += 1;
-        }
-        Err(problem) => {
-            eprintln!("    FAILED: {problem}");
-            failed.push(String::from("stack"));
+    // The boots that only crash the kernel end before any task does, and measure nothing.
+    if logs
+        .iter()
+        .any(|(case, log)| *case == "boot" || stack_use(log).is_some())
+    {
+        step("test stack: kernel stacks keep a quarter free in all boots");
+        match check_stacks(&logs) {
+            Ok(note) => {
+                eprintln!("    ok (at most {note})");
+                passed += 1;
+            }
+            Err(problem) => {
+                eprintln!("    FAILED: {problem}");
+                failed.push(String::from("stack"));
+            }
         }
     }
 
@@ -1352,6 +1361,9 @@ fn check_stacks(logs: &[(&str, String)]) -> std::result::Result<String, String> 
         .map(|(size, (used, case))| format!("{used} of {size} bytes in {case}"))
         .collect();
     let list = list.join(", ");
+    if deepest.is_empty() {
+        return Err(String::from("no log says how much of a stack was used"));
+    }
     if deepest.iter().any(|(size, (used, _))| *used > size / 4 * 3) {
         Err(format!("less than a quarter left: {list}"))
     } else {

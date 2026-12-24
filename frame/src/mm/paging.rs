@@ -261,6 +261,36 @@ unsafe fn set_entry(entry: *mut u64, value: u64, virt: u64) {
     unsafe { entry.write(value) };
 }
 
+/// Shows what the current page tables say about an address, for the report of a fatal page
+/// fault: CR3 and the entry at each level, down to the first one that is not present. The
+/// error code says what the CPU saw; this says what is in memory. (Linux's `dump_pagetable`.)
+///
+/// It takes no lock, because the fault may have come while it was held, and does not follow
+/// an entry that points outside of RAM, because the tables themselves may be broken.
+pub(crate) struct Walk(pub u64);
+
+impl core::fmt::Display for Walk {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let cr3 = read_cr3();
+        write!(f, "cr3 {cr3:#x}")?;
+        let mut table = PhysAddr(cr3 & ADDRESS_MASK);
+        for (level, name) in [(4, "pml4e"), (3, "pdpte"), (2, "pde"), (1, "pte")] {
+            if !frames::is_in_ram(table) {
+                return write!(f, "  ({name}: the table is outside of RAM)");
+            }
+            // SAFETY: the entry is inside a frame of RAM, reached through the direct map.
+            // Another CPU may be changing it, so it is read once, as a whole.
+            let entry = unsafe { entry_pointer(table, self.0, level).read_volatile() };
+            write!(f, "  {name} {entry:#x}")?;
+            if entry & PRESENT == 0 || (level > 1 && entry & HUGE != 0) {
+                break;
+            }
+            table = PhysAddr(entry & ADDRESS_MASK);
+        }
+        Ok(())
+    }
+}
+
 /// Allocates and zeroes a frame for a page table.
 pub(super) fn new_table() -> PhysAddr {
     let mut frame = frames::allocate_from(Reserve::All).expect("out of memory for page tables");

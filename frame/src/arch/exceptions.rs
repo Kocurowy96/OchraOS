@@ -30,6 +30,7 @@ use log::info;
 
 use crate::arch::{halt_forever, interrupts};
 use crate::color::{BOLD, RED, RESET};
+use crate::mm::paging;
 use crate::{SHOW_ADDRESSES, serial};
 
 /// RFLAGS bit 18, AC: alignment check in ring 3, and SMAP switched off in ring 0.
@@ -383,7 +384,9 @@ fn report(frame: &ExceptionFrame) {
         PAGE_FAULT => {
             let _ = writeln!(out, "  {}", PageFaultCause(frame.error_code));
             if SHOW_ADDRESSES {
-                let _ = writeln!(out, "  address  {:#018x}", read_cr2());
+                let address = read_cr2();
+                let _ = writeln!(out, "  address  {address:#018x}");
+                let _ = writeln!(out, "  {}", paging::Walk(address));
             }
         }
         DOUBLE_FAULT => {

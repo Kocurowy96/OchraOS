@@ -319,6 +319,14 @@ pub(super) fn is_unique(address: PhysAddr) -> bool {
     references(address).load(Ordering::Acquire) == 1
 }
 
+/// Whether `address` lies below the end of the RAM managed here (so the direct map reaches
+/// it). `false` before [`init`].
+pub(super) fn is_in_ram(address: PhysAddr) -> bool {
+    REFERENCES
+        .get()
+        .is_some_and(|references| address.0 / FRAME_SIZE < references.len() as u64)
+}
+
 fn references(address: PhysAddr) -> &'static AtomicU32 {
     let references = REFERENCES
         .get()
