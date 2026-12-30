@@ -1174,6 +1174,10 @@ fn host_is_root() -> Result<bool> {
     Ok(effective == "0")
 }
 
+/// How long a test program may take on the host. All are done in a few seconds, even on a slow
+/// one; without a limit, one that hangs there would keep CI busy for hours and say nothing.
+const HOST_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Runs `program` on the host (as root through `sudo -n` if `sudo`).
 fn run_on_host(program: &userspace::Program, sudo: bool) -> Result<Outcome> {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -1188,19 +1192,49 @@ fn run_on_host(program: &userspace::Program, sudo: bool) -> Result<Outcome> {
         command.arg0(&program.path).env_clear();
         command
     };
-    let output = command
+    let mut child = command
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .output()?;
-    let ending = match (output.status.code(), output.status.signal()) {
+        .spawn()?;
+    // Read on a thread of its own, so that this one can wait with a time limit.
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0; 4096];
+        while let Ok(count @ 1..) = stdout.read(&mut buffer) {
+            if sender.send(buffer[..count].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + HOST_TIMEOUT;
+    let mut output = Vec::new();
+    loop {
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(bytes) => output.extend(bytes),
+            // The program and all it started have ended, or at least closed their output.
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // With `sudo` this may fail, and what the program started goes on either way:
+                // the error is what matters.
+                let _ = child.kill();
+                return Err(format!(
+                    "{} hangs on the host, after it wrote {:?}",
+                    program.path,
+                    String::from_utf8_lossy(&output)
+                )
+                .into());
+            }
+        }
+    }
+    let status = child.wait()?;
+    let ending = match (status.code(), status.signal()) {
         (Some(code), _) => format!("exit {code}"),
         (None, Some(signal)) => format!("signal {signal}"),
         (None, None) => return Err(format!("{}: no exit status", program.path).into()),
     };
-    Ok(Outcome {
-        ending,
-        output: output.stdout,
-    })
+    Ok(Outcome { ending, output })
 }
 
 /// Finds `user test <name>: <ending>, output <hex>` in the log.

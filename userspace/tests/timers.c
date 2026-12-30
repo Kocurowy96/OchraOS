@@ -11,6 +11,7 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include "common.h"
@@ -19,12 +20,15 @@
 
 static volatile int count;
 static volatile siginfo_t last;
+static volatile int only_once;
 
 static void on_signal(int number, siginfo_t *info, void *context) {
-    (void)number;
-    (void)context;
     count++;
     last = *info;
+    if (only_once) {
+        // What was blocked before comes back from here when the handler returns.
+        sigaddset(&((ucontext_t *)context)->uc_sigmask, number);
+    }
 }
 
 static void handle(int number) {
@@ -182,7 +186,10 @@ static void posix(void) {
     timer = (struct itimerspec){{0, 20 * MS}, {0, 20 * MS}};
     syscall(SYS_timer_settime, id, 0, &timer, NULL);
     usleep(150000);
+    // On a busy machine the next one may be due before this program goes on.
+    only_once = 1;
     sigprocmask(SIG_UNBLOCK, &set, NULL);
+    only_once = 0;
     int first = count, overrun = last.si_overrun;
     long reported = syscall(SYS_timer_getoverrun, id);
     report("one signal", first);
@@ -190,6 +197,7 @@ static void posix(void) {
     check("timer_getoverrun", reported == overrun);
     timer = (struct itimerspec){{0, 0}, {0, 0}};
     syscall(SYS_timer_settime, id, 0, &timer, NULL);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
 
     // At a time of the clock, here in the past and soon.
     count = 0;

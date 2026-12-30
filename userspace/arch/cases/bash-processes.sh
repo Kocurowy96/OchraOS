@@ -22,9 +22,8 @@ coproc { while read -r line; do echo "got $line"; done; }
 echo hello >&"${COPROC[1]}"; read -r answer <&"${COPROC[0]}"; echo "$answer"
 eval "exec ${COPROC[1]}>&-"; wait
 sleep 0.05 & wait $!; echo "waited $?"
-(exit 7) & (exit 7) & wait -n; echo "wait -n $?"; wait
-# (Whether bash has forgotten the second one now depends on who was faster.)
-jobs > /dev/null
+# In a bash of its own: this one may tell of the coprocess instead, if it was slow to end.
+bash -c '(exit 7) & (exit 7) & wait -n; echo "wait -n $?"; wait'
 sleep 100 & kill $!; wait $! 2> /dev/null; echo "killed $?"
 sleep 100 & kill -KILL $!; wait $! 2> /dev/null; echo "killed $?"
 trap 'echo "caught USR1"' USR1; kill -USR1 $$; echo after
