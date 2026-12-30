@@ -500,11 +500,15 @@ static void open_files(const char *directory) {
     struct dirent *entry;
     while (entries && (entry = readdir(entries)) && file_count < 100) {
         snprintf(path, sizeof path, DISK "%s/%.40s", directory, entry->d_name);
+        // Opened first and then looked at: a name could mean another file a moment later.
+        int file = open(path, O_RDONLY | O_NOFOLLOW);
         struct stat status;
-        if (lstat(path, &status) == 0 && S_ISREG(status.st_mode)) {
+        if (file >= 0 && fstat(file, &status) == 0 && S_ISREG(status.st_mode)) {
             strcpy(files[file_count].name, path + strlen(DISK));
             files[file_count].in_memory = open(files[file_count].name, O_RDONLY);
-            files[file_count++].on_disk = open(path, O_RDONLY);
+            files[file_count++].on_disk = file;
+        } else if (file >= 0) {
+            close(file);
         }
     }
     if (entries) {
