@@ -26,9 +26,9 @@ use super::{Driver, Tty, request};
 use crate::errno::{EAGAIN, EINVAL, EIO, ENOSPC, ENOTTY, Errno};
 use crate::file::{File, device, events, flags};
 use crate::fs::synthetic::{self, Attributes, Entry, Listing};
-use crate::process;
 use crate::sched::WaitQueue;
 use crate::syscall::{read_user, write_user};
+use crate::thread;
 use crate::vfs::{InodeRef, Metadata, anonymous_device, mode};
 
 /// The major number of slaves (`UNIX98_PTY_SLAVE_MAJOR`).
@@ -135,7 +135,7 @@ fn find(index: u32) -> Option<Arc<Pty>> {
 
 /// Opens `/dev/ptmx`: a new pair, the lowest free number.
 pub fn open_master() -> Result<Arc<dyn File>, Errno> {
-    let owner = process::current().map_or(0, |process| process.credentials.lock().effective_user);
+    let owner = thread::credentials().effective_user;
     let mut ptys = PTYS.lock();
     ptys.retain(|_, pty| pty.strong_count() > 0);
     let index = (0..MAX)

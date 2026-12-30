@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::files::open_file;
-use super::{SyscallResult, current, read_u64, read_user, write_user};
+use super::{SyscallResult, current, current_thread, read_u64, read_user, write_user};
 use crate::errno::{EBADF, EFBIG, EINVAL, EISDIR, EOPNOTSUPP, EPIPE, EXDEV, Errno};
 use crate::file::{OpenFile, flags};
 use crate::limits::{self, Resource};
@@ -198,8 +198,9 @@ pub(super) fn with_signal(result: SyscallResult) -> SyscallResult {
         Err(EFBIG) if limits::own(Resource::FileSize) != limits::INFINITY => SIGXFSZ,
         _ => return result,
     };
-    if let Ok(process) = current() {
-        signal::send(&process, signal, signal::from_user(&process));
+    if let (Ok(process), Ok(thread)) = (current(), current_thread()) {
+        let info = signal::from_user(&process);
+        signal::send_to_thread(&process, &thread, signal, info);
     }
     result
 }

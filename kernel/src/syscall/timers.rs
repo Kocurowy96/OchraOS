@@ -108,6 +108,11 @@ pub fn timer_create(clock: u64, event: u64, id: u64) -> SyscallResult {
             true => Clock::User,
             false => Clock::Cpu,
         },
+        // The main thread is the only one so far.
+        ClockId::Thread { user_only, .. } => match user_only {
+            true => Clock::User,
+            false => Clock::Cpu,
+        },
         // Of another process: allowed on Linux, but nobody needs it so far.
         ClockId::Process { .. } => return Err(EINVAL),
     };

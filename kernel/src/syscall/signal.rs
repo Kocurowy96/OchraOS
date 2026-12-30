@@ -7,13 +7,14 @@ use alloc::sync::Arc;
 
 use ochra_frame::user_mode::UserContext;
 
-use super::{SyscallResult, current, read_user, write_user};
+use super::{SyscallResult, current, current_thread, read_user, write_user};
 use crate::errno::{EINVAL, EPERM, ERESTARTNOHAND, ESRCH, Errno};
 use crate::process::{self, Process};
 use crate::sched::WaitQueue;
 use crate::signal::{
     self, Action, AlternateStack, Info, MAX_SIGNAL, SIGCONT, SIGKILL, SIGSTOP, UNBLOCKABLE, code,
 };
+use crate::vfs::Credentials;
 
 /// The size of the kernel's signal set: 64 bits. The C library passes it to every call.
 const SET_SIZE: u64 = 8;
@@ -56,13 +57,9 @@ pub fn rt_sigaction(number: u64, new: u64, old: u64, set_size: u64) -> SyscallRe
         })
     };
     let process = current()?;
-    let previous = {
-        let mut signals = process.signals.lock();
-        let previous = signals.action(signal);
-        if let Some(action) = new_action {
-            signals.set_action(signal, action);
-        }
-        previous
+    let previous = match new_action {
+        Some(action) => signal::set_action(&process, signal, action),
+        None => process.signals.lock().action(signal),
     };
     if old != 0 {
         let mut bytes = [0; 32];
@@ -96,9 +93,9 @@ pub fn rt_sigprocmask(how: u64, set: u64, old: u64, set_size: u64) -> SyscallRes
         }
         Some(read_word(set)?)
     };
-    let process = current()?;
+    let thread = current_thread()?;
     let previous = {
-        let mut signals = process.signals.lock();
+        let mut signals = thread.signals.lock();
         let previous = signals.blocked;
         if let Some(new) = new {
             let blocked = match how {
@@ -129,9 +126,9 @@ pub fn sigaltstack(context: &UserContext, new: u64, old: u64) -> SyscallResult {
             Some(bytes)
         }
     };
-    let process = current()?;
+    let thread = current_thread()?;
     let previous = {
-        let mut signals = process.signals.lock();
+        let mut signals = thread.signals.lock();
         let previous = signals.alternate_stack;
         if let Some(new) = new {
             if previous.holds(stack_pointer) {
@@ -152,7 +149,7 @@ pub fn rt_sigpending(set: u64, set_size: u64) -> SyscallResult {
     if set_size > SET_SIZE {
         return Err(EINVAL);
     }
-    let pending = current()?.signals.lock().pending_blocked();
+    let pending = signal::pending_blocked(&*current()?, &*current_thread()?);
     write_user(set, &pending.to_le_bytes()[..set_size as usize])?;
     Ok(0)
 }
@@ -180,20 +177,14 @@ pub fn rt_sigsuspend(mask: u64, set_size: u64) -> SyscallResult {
         return Err(EINVAL);
     }
     let mask = read_word(mask)?;
-    let process = current()?;
-    {
-        let mut signals = process.signals.lock();
-        signals.saved_mask = Some(signals.blocked);
-        signals.blocked = mask & !UNBLOCKABLE;
-    }
+    current_thread()?.signals.lock().set_temporary_mask(mask);
     wait_for_signal();
     Err(ERESTARTNOHAND)
 }
 
 /// `rt_sigreturn()`: see `signal::sigreturn`.
 pub fn rt_sigreturn(context: &mut UserContext) -> SyscallResult {
-    let process = current()?;
-    signal::sigreturn(&process, context)
+    signal::sigreturn(&*current()?, &*current_thread()?, context)
 }
 
 /// Sends `number` (0: only check that the targets exist) to `targets`.
@@ -223,10 +214,11 @@ fn send_to(
     if targets.is_empty() {
         return Err(ESRCH);
     }
+    let own = current_thread()?.credentials.lock().clone();
     let mut reached = false;
     let mut refused = None;
     for target in targets {
-        match may_signal(sender, target, signal) {
+        match may_signal(sender, &own, target, &target.credentials(), signal) {
             Ok(()) => {
                 if let Some(signal) = signal {
                     signal::send(target, signal, info);
@@ -246,28 +238,22 @@ fn send_to(
 /// Whether `sender` may send `signal` to `target` (Linux's `check_kill_permission`): to
 /// itself; with the privilege (`CAP_KILL`: root); when its real or effective user ID is the
 /// target's real or saved one; and `SIGCONT` within one session, so a shell can continue the
-/// jobs it started even if they changed user.
-fn may_signal(sender: &Process, target: &Process, signal: Option<u8>) -> Result<(), Errno> {
+/// jobs it started even if they changed user. The IDs are those of the two threads concerned.
+fn may_signal(
+    sender: &Process,
+    own: &Credentials,
+    target: &Process,
+    theirs: &Credentials,
+    signal: Option<u8>,
+) -> Result<(), Errno> {
     if sender.id == target.id {
         return Ok(());
     }
-    let (user, effective_user, root) = {
-        let credentials = sender.credentials.lock();
-        (
-            credentials.user,
-            credentials.effective_user,
-            credentials.is_root(),
-        )
-    };
-    let (target_user, target_saved) = {
-        let credentials = target.credentials.lock();
-        (credentials.user, credentials.saved_user)
-    };
-    let same_user = [user, effective_user]
+    let same_user = [own.user, own.effective_user]
         .iter()
-        .any(|id| *id == target_user || *id == target_saved);
+        .any(|id| *id == theirs.user || *id == theirs.saved_user);
     let continuing = signal == Some(SIGCONT) && sender.session() == target.session();
-    if root || same_user || continuing {
+    if own.is_root() || same_user || continuing {
         Ok(())
     } else {
         Err(EPERM)
@@ -298,29 +284,42 @@ pub fn kill(pid: i32, number: u64) -> SyscallResult {
     send_to(&process, &targets, number, info, reach)
 }
 
-/// `tkill(tid, sig)`: to one thread. Every process has one thread, with the process's ID.
+/// `tkill(tid, sig)`: to one thread, of any process.
 pub fn tkill(tid: i32, number: u64) -> SyscallResult {
     if tid <= 0 {
         return Err(EINVAL);
     }
-    let process = current()?;
-    let targets = process::matching(|target| target.id == tid as u32);
-    let info = Info::Sent {
-        code: code::SI_TKILL,
-        sender: process.id,
-        user: process.credentials.lock().user,
-    };
-    send_to(&process, &targets, number, info, Reach::One)
+    signal_thread(None, tid as u32, number)
 }
 
-/// `tgkill(tgid, tid, sig)`: `tkill`, checking that the thread belongs to process `tgid`.
+/// `tgkill(tgid, tid, sig)`: to one thread of process `tgid`. Without that, the signal could
+/// reach a new thread that has got the ID of one that has ended.
 pub fn tgkill(tgid: i32, tid: i32, number: u64) -> SyscallResult {
     if tgid <= 0 || tid <= 0 {
         return Err(EINVAL);
     }
-    if tgid != tid {
-        // Every thread ID is its own process's ID.
-        return Err(ESRCH);
+    signal_thread(Some(tgid as u32), tid as u32, number)
+}
+
+fn signal_thread(process: Option<u32>, thread: u32, number: u64) -> SyscallResult {
+    let sender = current()?;
+    let target = process::find_thread(thread)
+        .filter(|target| process.is_none_or(|id| target.process.id == id))
+        .ok_or(ESRCH)?;
+    let signal = match number {
+        0 => None,
+        number => Some(signal_number(number)?),
+    };
+    let own = current_thread()?.credentials.lock().clone();
+    let theirs = target.thread.credentials.lock().clone();
+    may_signal(&sender, &own, &target.process, &theirs, signal)?;
+    if let Some(signal) = signal {
+        let info = Info::Sent {
+            code: code::SI_TKILL,
+            sender: sender.id,
+            user: own.user,
+        };
+        signal::send_to_thread(&target.process, &target.thread, signal, info);
     }
-    tkill(tid, number)
+    Ok(0)
 }

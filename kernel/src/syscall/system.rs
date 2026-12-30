@@ -2,7 +2,7 @@
 
 //! Syscalls about the system as a whole: its name and the clocks.
 
-use super::{SyscallResult, current, read_user, write_user};
+use super::{SyscallResult, current, current_thread, read_user, write_user};
 use crate::errno::{
     EFAULT, EINTR, EINVAL, EOPNOTSUPP, EPERM, ERESTART_RESTARTBLOCK, ERESTARTNOHAND, ERESTARTSYS,
     Errno,
@@ -47,7 +47,7 @@ pub fn uname(buffer: u64) -> SyscallResult {
 
 /// `sethostname(name, len)` and `setdomainname`: only root may.
 pub fn set_name(name: &hostname::Name, address: u64, length: u64) -> SyscallResult {
-    if !current()?.credentials.lock().is_root() {
+    if !current_thread()?.credentials.lock().is_root() {
         return Err(EPERM);
     }
     // An `int`: a negative one is refused like one that is too large.
@@ -88,6 +88,11 @@ pub(super) enum ClockId {
         id: u32,
         user_only: bool,
     },
+    /// The same of one thread.
+    Thread {
+        id: u32,
+        user_only: bool,
+    },
 }
 
 pub(super) fn clock_id(id: u64) -> Result<ClockId, Errno> {
@@ -98,34 +103,44 @@ pub(super) fn clock_id(id: u64) -> Result<ClockId, Errno> {
         clock::MONOTONIC | clock::BOOTTIME => ClockId::Monotonic,
         clock::MONOTONIC_RAW => ClockId::Raw,
         clock::REALTIME_COARSE | clock::MONOTONIC_COARSE => ClockId::Coarse,
-        // The one thread there is has the time of the process.
-        clock::PROCESS_CPUTIME | clock::THREAD_CPUTIME => ClockId::Process {
+        clock::PROCESS_CPUTIME => ClockId::Process {
             id: current()?.id,
             user_only: false,
         },
-        // A process's clock, from `clock_getcpuclockid`: the ID, inverted, then a bit for
-        // "this is a thread", and two for the kind of clock.
+        clock::THREAD_CPUTIME => ClockId::Thread {
+            id: current_thread()?.id,
+            user_only: false,
+        },
+        // Any process's or thread's clock, from `clock_getcpuclockid` or
+        // `pthread_getcpuclockid`: the ID, inverted, then a bit for "this is a thread", and two
+        // for the kind of clock.
         _ if id < 0 => {
-            let process = match !(id >> 3) {
-                0 => current()?.id,
-                process => u32::try_from(process).map_err(|_| EINVAL)?,
-            };
-            if process::find(process).is_none() {
-                return Err(EINVAL);
-            }
-            match id & 3 {
+            const THREAD: i32 = 4;
+            let user_only = match id & 3 {
                 // CPUCLOCK_PROF and CPUCLOCK_SCHED: all of it, one counted in ticks
-                0 | 2 => ClockId::Process {
-                    id: process,
-                    user_only: false,
-                },
+                0 | 2 => false,
                 // CPUCLOCK_VIRT
-                1 => ClockId::Process {
-                    id: process,
-                    user_only: true,
-                },
+                1 => true,
                 // A clock device, by descriptor.
                 _ => return Err(EINVAL),
+            };
+            let is_thread = id & THREAD != 0;
+            let process = current()?;
+            let id = match !(id >> 3) {
+                0 if is_thread => current_thread()?.id,
+                0 => process.id,
+                id => u32::try_from(id).map_err(|_| EINVAL)?,
+            };
+            if is_thread {
+                // Only of the caller's own process.
+                let target = process::find_thread(id).ok_or(EINVAL)?;
+                if target.process.id != process.id {
+                    return Err(EINVAL);
+                }
+                ClockId::Thread { id, user_only }
+            } else {
+                process::find(id).ok_or(EINVAL)?;
+                ClockId::Process { id, user_only }
             }
         }
         _ => return Err(EINVAL),
@@ -142,6 +157,11 @@ fn read_clock(id: u64) -> Result<u64, Errno> {
         ClockId::Monotonic | ClockId::Raw | ClockId::Coarse => time::monotonic(),
         ClockId::Process { id, user_only } => {
             let time = process::find(id).ok_or(EINVAL)?.cpu_time();
+            if user_only { time.user } else { time.total() }
+        }
+        ClockId::Thread { id, user_only } => {
+            let target = process::find_thread(id).ok_or(EINVAL)?;
+            let time = target.thread.cpu_time();
             if user_only { time.user } else { time.total() }
         }
     })
@@ -228,7 +248,7 @@ pub fn clock_nanosleep(id: u64, flags: u64, request: u64, remaining: u64) -> Sys
         ClockId::Real | ClockId::Monotonic => {}
         ClockId::Raw | ClockId::Coarse => return Err(EOPNOTSUPP),
         // Until a process has run for so long: not there yet.
-        ClockId::Process { .. } => return Err(EINVAL),
+        ClockId::Process { .. } | ClockId::Thread { .. } => return Err(EINVAL),
     }
     let start = read_clock(id)?;
     let duration = read_timespec(request)?;
@@ -261,8 +281,8 @@ fn sleep_relative(deadline: u64, remaining: u64) -> SyscallResult {
                 let left = deadline.saturating_sub(time::monotonic());
                 write_user(remaining, &timespec(left)).map_err(|_| EFAULT)?;
             }
-            let process = crate::process::current().ok_or(EINTR)?;
-            process.signals.lock().restart_block = Some(RestartBlock::Sleep {
+            let thread = crate::thread::current().ok_or(EINTR)?;
+            thread.signals.lock().restart_block = Some(RestartBlock::Sleep {
                 deadline,
                 remaining,
             });
@@ -275,8 +295,8 @@ fn sleep_relative(deadline: u64, remaining: u64) -> SyscallResult {
 /// `restart_syscall()`: goes on with the syscall a signal interrupted (the kernel makes the
 /// program call it; programs never do). Without a saved restart block, `EINTR`.
 pub fn restart_syscall() -> SyscallResult {
-    let process = crate::process::current().ok_or(EINTR)?;
-    let block = process.signals.lock().restart_block.take();
+    let thread = crate::thread::current().ok_or(EINTR)?;
+    let block = thread.signals.lock().restart_block.take();
     match block {
         Some(RestartBlock::Sleep {
             deadline,

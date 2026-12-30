@@ -6,7 +6,7 @@
 use log::debug;
 
 use super::transfer::{MAX_TRANSFER, with_signal};
-use super::{SyscallResult, current, read_user, write_user};
+use super::{SyscallResult, current, current_thread, read_user, write_user};
 use crate::errno::{EBADF, EINVAL, EISDIR, ENODEV, ENOTTY, EOPNOTSUPP, ESPIPE, Errno};
 use crate::file::{Descriptor, OpenFile, flags};
 use crate::limits::{self, Resource};
@@ -339,7 +339,7 @@ pub fn fcntl(fd: u64, command: u64, argument: u64) -> SyscallResult {
             if command == F_GETPIPE_SZ {
                 return Ok(pipe.capacity() as u64);
             }
-            let is_root = process.credentials.lock().is_root();
+            let is_root = current_thread()?.credentials.lock().is_root();
             // An `unsigned int`.
             let capacity = pipe.set_capacity(argument as u32 as usize, is_root)?;
             Ok(capacity as u64)

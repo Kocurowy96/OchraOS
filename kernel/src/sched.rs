@@ -10,7 +10,7 @@
 //! while some CPU idles sends that CPU an IPI, so the task runs at once instead of at that
 //! CPU's next timer tick (as Linux's reschedule IPI).
 //!
-//! Every task has a [`Thread`] record with its scheduling state. All state changes happen
+//! Every task has a [`Record`] with its scheduling state. All state changes happen
 //! under the run queue lock, so they are seen in one order by every CPU:
 //!
 //! ```text
@@ -45,17 +45,25 @@ use ochra_frame::task::{self, Task};
 use crate::cpu_time::{Leaving, Reading, Stopwatch};
 use crate::errno::{ERESTARTSYS, Errno};
 use crate::process::Process;
+use crate::thread::Thread;
 
-/// The kernel's record of a task.
-pub struct Thread {
+/// The scheduler's record of a task.
+pub struct Record {
     /// One of the `state` constants; changed only under the `RUN_QUEUE` lock.
     state: AtomicU8,
-    /// The process the task belongs to (user tasks; `None` for kernel tasks).
-    pub process: Option<Arc<Process>>,
+    /// The thread that the task runs (`None` for kernel tasks).
+    pub user: Option<UserThread>,
     /// A CPU's idle task: never queued, never blocks.
     idle: bool,
-    /// How long it has run.
-    stopwatch: Stopwatch,
+    /// How long a kernel task has run; a thread has its own (see [`Record::stopwatch`]).
+    kernel_time: Stopwatch,
+}
+
+/// A thread and the process it belongs to.
+#[derive(Clone)]
+pub struct UserThread {
+    pub process: Arc<Process>,
+    pub thread: Arc<Thread>,
 }
 
 mod state {
@@ -66,27 +74,34 @@ mod state {
     pub const EXITED: u8 = 4;
 }
 
-impl Thread {
-    fn new(process: Option<Arc<Process>>) -> Arc<Self> {
-        Self::with(process, false)
+impl Record {
+    fn new(user: Option<UserThread>) -> Arc<Self> {
+        Self::with(user, false)
     }
 
-    fn with(process: Option<Arc<Process>>, idle: bool) -> Arc<Self> {
+    fn with(user: Option<UserThread>, idle: bool) -> Arc<Self> {
         Arc::new(Self {
             // Becomes `READY` when queued.
             state: AtomicU8::new(state::READY),
-            process,
+            user,
             idle,
-            stopwatch: Stopwatch::default(),
+            kernel_time: Stopwatch::default(),
         })
+    }
+
+    fn stopwatch(&self) -> &Stopwatch {
+        match &self.user {
+            Some(user) => &user.thread.stopwatch,
+            None => &self.kernel_time,
+        }
     }
 }
 
 /// The scheduler's record of `task`.
-pub fn thread(task: &Task) -> &Thread {
+pub fn record(task: &Task) -> &Record {
     task.data()
-        .and_then(|data| data.downcast_ref::<Thread>())
-        .expect("every task is created by the scheduler, with a Thread")
+        .and_then(|data| data.downcast_ref::<Record>())
+        .expect("every task is created by the scheduler, with a Record")
 }
 
 /// The interrupt vector of the reschedule IPI, sent to an idle CPU when there is work.
@@ -115,10 +130,10 @@ struct Cpu {
 impl RunQueue {
     /// The task CPU `cpu` runs next: the first one in the queue, or its idle task. Marks it
     /// running. `leaving` is the one that had the CPU, and why it goes.
-    fn next(&mut self, cpu: usize, leaving: Option<(&Thread, Leaving)>) -> Arc<Task> {
+    fn next(&mut self, cpu: usize, leaving: Option<(&Record, Leaving)>) -> Arc<Task> {
         let now = crate::time::monotonic();
         if let Some((leaving, why)) = leaving {
-            leaving.stopwatch.stop(now, why);
+            leaving.stopwatch().stop(now, why);
         }
         let slot = &mut self.cpus[cpu];
         let next = match self.ready.pop_front() {
@@ -133,9 +148,9 @@ impl RunQueue {
                     .expect("sched::spawn_idle_tasks gives every CPU an idle task")
             }
         };
-        let thread = thread(&next);
-        thread.state.store(state::RUNNING, Ordering::Relaxed);
-        thread.stopwatch.start(now);
+        let record = record(&next);
+        record.state.store(state::RUNNING, Ordering::Relaxed);
+        record.stopwatch().start(now);
         next
     }
 
@@ -168,38 +183,38 @@ pub fn enqueue(task: Arc<Task>) {
 /// Creates a kernel task and puts it at the end of the queue. The kernel's own tasks start
 /// at boot, when there is memory for them.
 pub fn spawn(name: &'static str, entry: fn() -> !) {
-    let task = task::spawn(name, entry, Some(Thread::new(None)));
+    let task = task::spawn(name, entry, Some(Record::new(None)));
     enqueue(task.expect("out of memory for a kernel task"));
 }
 
-/// Creates a user task (see `task::spawn_user`) of `process`, for the caller to
+/// Creates a user task (see `task::spawn_user`) that runs `user`, for the caller to
 /// [`enqueue`]. `None` if there is no memory for its kernel stack.
 pub fn user_task(
     name: &'static str,
     space: Arc<UserSpace>,
     entry: u64,
     stack: u64,
-    process: Option<Arc<Process>>,
+    user: Option<UserThread>,
 ) -> Option<Arc<Task>> {
-    task::spawn_user(name, space, entry, stack, Some(Thread::new(process)))
+    task::spawn_user(name, space, entry, stack, Some(Record::new(user)))
 }
 
 /// The same for the task of a forked process (see `task::fork_user`).
 pub fn fork_task(
     space: Arc<UserSpace>,
     context: &ochra_frame::user_mode::UserContext,
-    process: Arc<Process>,
+    user: UserThread,
     reserve: Reserve,
 ) -> Option<Arc<Task>> {
-    let thread = Thread::new(Some(process));
-    task::fork_user("user", space, context, Some(thread), reserve)
+    let record = Record::new(Some(user));
+    task::fork_user("user", space, context, Some(record), reserve)
 }
 
-/// How long `task` has run.
-pub fn time_of(task: &Task) -> Reading {
+/// What `stopwatch` shows now.
+pub fn read(stopwatch: &Stopwatch) -> Reading {
     // The lock: another CPU may be about to stop it.
     let _queue = RUN_QUEUE.lock();
-    thread(task).stopwatch.read(crate::time::monotonic())
+    stopwatch.read(crate::time::monotonic())
 }
 
 /// Nanoseconds the CPUs had nothing to do, all of them together.
@@ -207,16 +222,17 @@ pub fn idle_time() -> u64 {
     let queue = RUN_QUEUE.lock();
     let now = crate::time::monotonic();
     let idle = queue.cpus.iter().filter_map(|cpu| cpu.idle.as_ref());
-    idle.map(|task| thread(task).stopwatch.read(now).ran).sum()
+    idle.map(|task| record(task).stopwatch().read(now).ran)
+        .sum()
 }
 
 /// A timer tick, which interrupted this CPU in user mode or in the kernel.
 pub fn count_tick(user_mode: bool) {
     if let Some(current) = task::current() {
-        let thread = thread(&current);
-        thread.stopwatch.tick(user_mode);
-        if let Some(process) = &thread.process {
-            crate::timers::check_cpu_timers(process);
+        let record = record(&current);
+        record.stopwatch().tick(user_mode);
+        if let Some(user) = &record.user {
+            crate::timers::check_cpu_timers(&user.process);
         }
     }
 }
@@ -247,7 +263,7 @@ pub fn spawn_idle_tasks(idle: fn() -> !) {
     let cpus = RUN_QUEUE.lock().cpus.len();
     let tasks: Vec<Arc<Task>> = (0..cpus)
         .map(|_| {
-            task::spawn("idle", idle, Some(Thread::with(None, true)))
+            task::spawn("idle", idle, Some(Record::with(None, true)))
                 .expect("out of memory for an idle task")
         })
         .collect();
@@ -287,11 +303,11 @@ pub fn schedule() {
         let next = {
             let mut queue = RUN_QUEUE.lock();
             let cpu = cpu_local::cpu_index() as usize;
-            let thread = thread(&current);
-            match thread.state.load(Ordering::Relaxed) {
+            let record = record(&current);
+            match record.state.load(Ordering::Relaxed) {
                 // Nothing else to run: go on (an idle CPU may be sent an IPI again).
                 state::RUNNING | state::SLEEPING if queue.ready.is_empty() => {
-                    if thread.idle {
+                    if record.idle {
                         queue.cpus[cpu].can_kick = true;
                     }
                     None
@@ -302,11 +318,11 @@ pub fn schedule() {
                 // preempted task on the run queue too). Back on a CPU, it finds itself
                 // running, so `block` returns and the wait checks again.
                 state::RUNNING | state::SLEEPING => {
-                    thread.state.store(state::READY, Ordering::Relaxed);
-                    if !thread.idle {
+                    record.state.store(state::READY, Ordering::Relaxed);
+                    if !record.idle {
                         queue.ready.push_back(current.clone());
                     }
-                    Some(queue.next(cpu, Some((thread, Leaving::Preempted))))
+                    Some(queue.next(cpu, Some((record, Leaving::Preempted))))
                 }
                 _ => None,
             }
@@ -325,7 +341,7 @@ pub fn schedule() {
 /// The current task is about to block: from now on a [`wake`] cancels the block.
 fn prepare_sleep(current: &Task) {
     let _queue = RUN_QUEUE.lock();
-    thread(current)
+    record(current)
         .state
         .store(state::SLEEPING, Ordering::Relaxed);
 }
@@ -333,9 +349,9 @@ fn prepare_sleep(current: &Task) {
 /// The reason to block went away before blocking: keep running.
 fn cancel_sleep(current: &Task) {
     let _queue = RUN_QUEUE.lock();
-    let thread = thread(current);
-    if thread.state.load(Ordering::Relaxed) == state::SLEEPING {
-        thread.state.store(state::RUNNING, Ordering::Relaxed);
+    let record = record(current);
+    if record.state.load(Ordering::Relaxed) == state::SLEEPING {
+        record.state.store(state::RUNNING, Ordering::Relaxed);
     }
 }
 
@@ -344,11 +360,11 @@ fn block(current: &Task) {
     let were_enabled = interrupts::disable();
     let next = {
         let mut queue = RUN_QUEUE.lock();
-        let thread = thread(current);
-        (thread.state.load(Ordering::Relaxed) == state::SLEEPING).then(|| {
-            thread.state.store(state::BLOCKED, Ordering::Relaxed);
+        let record = record(current);
+        (record.state.load(Ordering::Relaxed) == state::SLEEPING).then(|| {
+            record.state.store(state::BLOCKED, Ordering::Relaxed);
             let cpu = cpu_local::cpu_index() as usize;
-            queue.next(cpu, Some((thread, Leaving::ToWait)))
+            queue.next(cpu, Some((record, Leaving::ToWait)))
         })
     };
     if let Some(next) = next {
@@ -364,14 +380,14 @@ fn block(current: &Task) {
 pub fn wake(task: &Arc<Task>) {
     let kick = {
         let mut queue = RUN_QUEUE.lock();
-        let thread = thread(task);
-        match thread.state.load(Ordering::Relaxed) {
+        let record = record(task);
+        match record.state.load(Ordering::Relaxed) {
             state::SLEEPING => {
-                thread.state.store(state::RUNNING, Ordering::Relaxed);
+                record.state.store(state::RUNNING, Ordering::Relaxed);
                 None
             }
             state::BLOCKED => {
-                thread.state.store(state::READY, Ordering::Relaxed);
+                record.state.store(state::READY, Ordering::Relaxed);
                 queue.ready.push_back(task.clone());
                 queue.kick_idle_cpu()
             }
@@ -407,10 +423,10 @@ pub fn exit_current() -> ! {
     let current = task::current().expect("a task is running");
     let next = {
         let mut queue = RUN_QUEUE.lock();
-        let thread = thread(&current);
-        thread.state.store(state::EXITED, Ordering::Relaxed);
+        let record = record(&current);
+        record.state.store(state::EXITED, Ordering::Relaxed);
         let cpu = cpu_local::cpu_index() as usize;
-        queue.next(cpu, Some((thread, Leaving::ToWait)))
+        queue.next(cpu, Some((record, Leaving::ToWait)))
     };
     drop(current);
     task::exit_to(next)

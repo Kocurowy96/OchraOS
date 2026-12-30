@@ -39,7 +39,7 @@ use crate::errno::{ENOMEM, Errno};
 use crate::memory::{AddressSpace, FaultError, Touch};
 use crate::process::{self, Process};
 use crate::signal::{self, SIGKILL};
-use crate::{block, fs, time, vfs};
+use crate::{block, fs, thread, time, vfs};
 
 /// Allocations up to this size need no check: they may come from the reserve.
 const SMALL: usize = 4096;
@@ -196,8 +196,10 @@ pub fn handle_fault(process: &Process, address: u64, touch: Touch) -> Result<(),
         let reserve = reserve_for(Some(process));
         let result = space.fault(address, touch, reserve);
         if result != Err(FaultError::NoMemory) {
-            if result.is_ok() {
-                process.faults.fetch_add(1, Ordering::Relaxed);
+            if result.is_ok()
+                && let Some(thread) = thread::current()
+            {
+                thread.faults.fetch_add(1, Ordering::Relaxed);
             }
             return result;
         }
@@ -215,14 +217,16 @@ pub fn handle_fault(process: &Process, address: u64, touch: Touch) -> Result<(),
         time::wait_for_tick();
     }
     // As Linux words it. Not a second time, if the kernel goes on copying for it.
-    if !process.signals.lock().kill_pending() {
+    if !signal::kill_pending(process)
+        && let Some(thread) = thread::current()
+    {
         warn!(
             "Out of memory: Killed process {} ({}), resident {} kB",
             process.id,
             process.name(),
             space.tables.resident() * FRAME_SIZE / 1024
         );
-        signal::force(process, SIGKILL, signal::from_kernel());
+        signal::force(process, &thread, SIGKILL, signal::from_kernel());
     }
     Err(FaultError::NoMemory)
 }

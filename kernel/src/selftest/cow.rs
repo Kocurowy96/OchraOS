@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! Self-test of copy-on-write and TLB shootdowns with several CPUs in one address space.
-//! Programs cannot do that before they have threads (stage 4, P3), so this test makes the
+//! Programs cannot do that before they have threads (stage 4, P3b), so this test makes the
 //! tasks itself: they run a small loop in ring 3 (`ochra_frame::selftest::user_program`,
 //! "cow"), each with a counter of its own in one shared page, while this side takes the page
 //! away from them in every way the kernel knows.

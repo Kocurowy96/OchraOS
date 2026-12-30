@@ -47,6 +47,7 @@ use crate::hostname;
 use crate::memory::{FaultError, Touch};
 use crate::pressure;
 use crate::process::Process;
+use crate::thread::Thread;
 
 /// Linux x86-64 syscall numbers (`arch/x86/entry/syscalls/syscall_64.tbl`).
 mod number {
@@ -346,7 +347,7 @@ fn dispatch(context: &mut UserContext) {
         number::EXIT | number::EXIT_GROUP => process::exit(a0 as i32),
         number::WAIT4 => process::wait4(a0 as i64, a1, a2, a3),
         number::GETPID => process::getpid(),
-        number::GETTID => process::getpid(),
+        number::GETTID => process::gettid(),
         number::GETPPID => process::getppid(),
         number::GETUID | number::GETGID | number::GETEUID | number::GETEGID => {
             process::identity(number)
@@ -391,7 +392,7 @@ fn dispatch(context: &mut UserContext) {
         number::TIMER_DELETE => timers::timer_delete(a0),
         number::PRCTL => process::prctl(a0, a1, a2, a3, a4),
         number::ARCH_PRCTL => process::arch_prctl(a0, a1),
-        number::SET_TID_ADDRESS => process::getpid(),
+        number::SET_TID_ADDRESS => process::gettid(),
         number::FUTEX => futex::futex(a0, a1, a2, a3, a4, a5),
         number::GETRANDOM => process::getrandom(a0, a1, a2),
         number::RT_SIGACTION => signal::rt_sigaction(a0, a1, a2, a3),
@@ -424,10 +425,10 @@ fn dispatch(context: &mut UserContext) {
         return;
     }
     if let Err(ERESTARTSYS | ERESTARTNOINTR | ERESTARTNOHAND | ERESTART_RESTARTBLOCK) = result
-        && let Ok(process) = current()
+        && let Ok(thread) = current_thread()
     {
         // A signal interrupted the syscall; `signal::on_return` decides what the program sees.
-        process.signals.lock().restart = Some(number);
+        thread.signals.lock().restart = Some(number);
     }
     context.set_result(match result {
         Ok(value) => value,
@@ -439,6 +440,11 @@ fn dispatch(context: &mut UserContext) {
 /// self-tests run without a process, and they make no syscalls that need one.
 fn current() -> Result<Arc<Process>, Errno> {
     crate::process::current().ok_or(ENOSYS)
+}
+
+/// The calling thread of it.
+fn current_thread() -> Result<Arc<Thread>, Errno> {
+    crate::thread::current().ok_or(ENOSYS)
 }
 
 /// Copies from the program's memory: `copy_from_user`, with the pages that are not there yet
@@ -542,12 +548,12 @@ fn on_fault(_context: &mut UserContext, fault: UserFault) {
         }
     }
     let (signal, info) = crate::signal::for_fault(&fault, reason);
-    match process {
-        Some(process) => {
+    match (process, crate::thread::current()) {
+        (Some(process), Some(thread)) => {
             info!("process {} ({}): {fault}", process.id, process.name());
-            crate::signal::force(&process, signal, info);
+            crate::signal::force(&process, &thread, signal, info);
         }
-        None => {
+        _ => {
             if let Some(address) = fault.address
                 && crate::selftest::handle_fault(address, touch(&fault))
             {

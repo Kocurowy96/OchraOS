@@ -277,11 +277,9 @@ fn now() -> Time {
 /// Who changes the filesystem now: root may use the blocks kept for it (Linux checks
 /// `CAP_SYS_RESOURCE`; root has it, nobody else).
 fn context() -> Context {
-    let privileged =
-        crate::process::current().is_none_or(|process| process.credentials.lock().is_root());
     Context {
         now: now(),
-        privileged,
+        privileged: crate::thread::credentials().is_root(),
     }
 }
 

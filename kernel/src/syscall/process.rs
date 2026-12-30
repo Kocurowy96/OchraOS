@@ -11,7 +11,7 @@ use ochra_frame::user_mode::UserContext;
 use ochra_frame::{random, task};
 
 use super::usage::rusage;
-use super::{SyscallResult, current, read_string, read_u64, read_user, write_user};
+use super::{SyscallResult, current, current_thread, read_string, read_u64, read_user, write_user};
 use crate::errno::{E2BIG, EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOSYS, EPERM, ESRCH, Errno};
 use crate::exec::Strings;
 use crate::memory::STACK_LIMIT;
@@ -20,12 +20,11 @@ use crate::signal::MAX_SIGNAL;
 
 /// `fork()` (and `vfork()`, which may behave as `fork`: the parent just does not wait).
 pub fn fork(context: &UserContext) -> SyscallResult {
-    let process = current()?;
-    process::fork(&process, context, None).map(u64::from)
+    process::fork(&current()?, &*current_thread()?, context, None).map(u64::from)
 }
 
 /// `clone(flags, stack, parent_tid, child_tid, tls)`: only the forms that are a `fork` (no
-/// shared memory, no new stack, `SIGCHLD` at exit). Threads come in P3.
+/// shared memory, no new stack, `SIGCHLD` at exit). Threads come in P3b.
 ///
 /// glibc's `fork` asks for its thread ID in the child's memory (`CLONE_CHILD_SETTID`), and to
 /// have it cleared when the child ends (`CLONE_CHILD_CLEARTID`). The latter is for others who
@@ -39,7 +38,7 @@ pub fn clone(context: &UserContext, flags: u64, stack: u64, child_tid: u64) -> S
         return Err(ENOSYS);
     }
     let child_tid = (flags & CHILD_SETTID != 0).then_some(child_tid);
-    process::fork(&current()?, context, child_tid).map(u64::from)
+    process::fork(&current()?, &*current_thread()?, context, child_tid).map(u64::from)
 }
 
 /// Longest path `execve` takes, with its NUL (Linux's `PATH_MAX`).
@@ -61,7 +60,8 @@ pub fn execve(
     let arguments = read_strings(arguments, &mut total)?;
     let environment = read_strings(environment, &mut total)?;
     let process = current()?;
-    process::exec(&process, context, &path, arguments, environment)?;
+    let thread = current_thread()?;
+    process::exec(&process, &thread, context, &path, arguments, environment)?;
     Ok(0)
 }
 
@@ -139,10 +139,15 @@ pub fn wait4(pid: i64, status: u64, options: u64, usage: u64) -> SyscallResult {
     Ok(u64::from(child))
 }
 
-/// `getpid()`; also `gettid()` and `set_tid_address()` while each process has one thread
-/// (its thread ID is the process ID). `set_tid_address`'s pointer only matters for threads.
+/// `getpid()`.
 pub fn getpid() -> SyscallResult {
     Ok(u64::from(current()?.id))
+}
+
+/// `gettid()`; also `set_tid_address()`, which returns the same. Its pointer only matters for
+/// threads.
+pub fn gettid() -> SyscallResult {
+    Ok(u64::from(current_thread()?.id))
 }
 
 /// `getppid()`: 0 for a process the kernel started (init too, as in Linux).
@@ -152,8 +157,8 @@ pub fn getppid() -> SyscallResult {
 
 /// `getuid()`, `getgid()`, `geteuid()` and `getegid()`, by syscall number.
 pub fn identity(number: u64) -> SyscallResult {
-    let process = current()?;
-    let credentials = process.credentials.lock();
+    let thread = current_thread()?;
+    let credentials = thread.credentials.lock();
     let id = match number {
         super::number::GETUID => credentials.user,
         super::number::GETEUID => credentials.effective_user,
@@ -240,8 +245,9 @@ pub fn arch_prctl(code: u64, address: u64) -> SyscallResult {
     }
 }
 
-/// `prctl(option, arg2, …)`: all kinds of settings of the calling process. Those that programs
-/// here use; the others answer `EINVAL`, as an older Linux does for what it does not know.
+/// `prctl(option, arg2, …)`: all kinds of settings of the calling process or thread. Those that
+/// programs here use; the others answer `EINVAL`, as an older Linux does for what it does not
+/// know.
 pub fn prctl(option: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> SyscallResult {
     const PR_SET_PDEATHSIG: i32 = 1;
     const PR_GET_PDEATHSIG: i32 = 2;
@@ -281,11 +287,11 @@ pub fn prctl(option: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> SyscallResult {
                 }
                 name.push(byte[0]);
             }
-            process.set_command(&String::from_utf8_lossy(&name));
+            current_thread()?.set_name(&String::from_utf8_lossy(&name));
         }
         PR_GET_NAME => {
             let mut bytes = [0; NAME_SIZE];
-            let name = process.command();
+            let name = current_thread()?.name();
             bytes[..name.len()].copy_from_slice(name.as_bytes());
             write_user(a1, &bytes)?;
         }
@@ -295,10 +301,12 @@ pub fn prctl(option: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> SyscallResult {
         PR_CAPBSET_READ => return Err(EINVAL),
         // It cannot be taken back.
         PR_SET_NO_NEW_PRIVS if a1 == 1 && rest_is_zero => {
-            process.no_new_privileges.store(true, Ordering::Relaxed);
+            let given_up = &current_thread()?.no_new_privileges;
+            given_up.store(true, Ordering::Relaxed);
         }
         PR_GET_NO_NEW_PRIVS if a1 == 0 && rest_is_zero => {
-            return Ok(process.no_new_privileges.load(Ordering::Relaxed).into());
+            let given_up = &current_thread()?.no_new_privileges;
+            return Ok(given_up.load(Ordering::Relaxed).into());
         }
         option => {
             debug!("prctl {option:#x} is not implemented");

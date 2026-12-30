@@ -20,9 +20,9 @@ use ochra_frame::sync::IrqMutex;
 
 use crate::errno::{EAGAIN, EBADF, EBUSY, EINVAL, ENOMEM, ENOTTY, ENXIO, EPERM, EPIPE, Errno};
 use crate::file::{File, anonymous_metadata, events, flags};
-use crate::process;
 use crate::sched::WaitQueue;
 use crate::syscall::write_user;
+use crate::thread;
 use crate::vfs::{Metadata, Path, Timestamp, mode};
 
 const PAGE: usize = FRAME_SIZE as usize;
@@ -130,6 +130,7 @@ impl PipeBuffer {
 
 impl Pipe {
     fn new() -> Arc<Self> {
+        let credentials = thread::credentials();
         Arc::new(Self {
             state: IrqMutex::new(PipeState {
                 buffer: PipeBuffer::default(),
@@ -143,10 +144,7 @@ impl Pipe {
             writable: WaitQueue::new(),
             opened: WaitQueue::new(),
             created: Timestamp::now(),
-            owner: process::current().map_or((0, 0), |process| {
-                let credentials = process.credentials.lock();
-                (credentials.effective_user, credentials.effective_group)
-            }),
+            owner: (credentials.effective_user, credentials.effective_group),
         })
     }
 

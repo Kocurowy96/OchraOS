@@ -43,6 +43,7 @@ mod selftest;
 mod signal;
 mod storage;
 mod syscall;
+mod thread;
 mod time;
 mod timers;
 mod tty;

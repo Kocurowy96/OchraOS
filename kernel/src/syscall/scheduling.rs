@@ -8,10 +8,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-use super::{SyscallResult, current, write_user};
+use super::{SyscallResult, current, current_thread, write_user};
 use crate::errno::{EACCES, EINVAL, EPERM, ESRCH, Errno};
 use crate::process::{self, Process};
-use crate::{sched, time};
+use crate::sched::{self, UserThread};
+use crate::time;
 
 /// `sched_yield()`: lets the next task run.
 pub fn sched_yield() -> SyscallResult {
@@ -19,13 +20,21 @@ pub fn sched_yield() -> SyscallResult {
     Ok(0)
 }
 
-/// The process with this ID, or the caller for 0.
-fn target(pid: u64) -> Result<Arc<Process>, Errno> {
-    match pid as i32 {
-        0 => current(),
-        pid if pid < 0 => Err(EINVAL),
-        pid => process::find(pid as u32).ok_or(ESRCH),
+/// What these calls call a process is a thread, by its ID: that of a process is its main
+/// thread. 0 is the caller.
+fn target(id: u64) -> Result<UserThread, Errno> {
+    match id as i32 {
+        0 => caller(),
+        id if id < 0 => Err(EINVAL),
+        id => process::find_thread(id as u32).ok_or(ESRCH),
     }
+}
+
+fn caller() -> Result<UserThread, Errno> {
+    Ok(UserThread {
+        process: current()?,
+        thread: current_thread()?,
+    })
 }
 
 /// `sched_getaffinity(pid, cpusetsize, mask)`: on which CPUs the process may run, a bit for
@@ -76,24 +85,31 @@ pub fn priority_limit(policy: u64, highest: bool) -> SyscallResult {
     }
 }
 
-/// The processes that `getpriority` and `setpriority` mean.
-fn chosen(which: u64, who: u64) -> Result<Vec<Arc<Process>>, Errno> {
+/// The threads that `getpriority` and `setpriority` mean: one, or all of a process group or of
+/// a user. (POSIX speaks of processes; on Linux every thread has its own nice value.)
+fn chosen(which: u64, who: u64) -> Result<Vec<UserThread>, Errno> {
     const PRIO_PROCESS: i32 = 0;
     const PRIO_PGRP: i32 = 1;
     const PRIO_USER: i32 = 2;
-    let caller = current()?;
+    let caller = caller()?;
     let who = who as u32;
     let found = match which as i32 {
         PRIO_PROCESS if who == 0 => alloc::vec![caller],
-        PRIO_PROCESS => process::find(who).into_iter().collect(),
+        PRIO_PROCESS => process::find_thread(who).into_iter().collect(),
         PRIO_PGRP => {
-            let group = if who == 0 { caller.group() } else { who };
-            process::matching(|process| process.group() == group)
+            let group = if who == 0 {
+                caller.process.group()
+            } else {
+                who
+            };
+            threads_of(process::matching(|process| process.group() == group))
         }
         PRIO_USER => {
-            let own = caller.credentials.lock().user;
+            let own = caller.thread.credentials.lock().user;
             let user = if who == 0 { own } else { who };
-            process::matching(|process| process.credentials.lock().user == user)
+            let mut threads = threads_of(process::matching(|_| true));
+            threads.retain(|target| target.thread.credentials.lock().user == user);
+            threads
         }
         _ => return Err(EINVAL),
     };
@@ -103,32 +119,46 @@ fn chosen(which: u64, who: u64) -> Result<Vec<Arc<Process>>, Errno> {
     }
 }
 
+fn threads_of(processes: Vec<Arc<Process>>) -> Vec<UserThread> {
+    let mut found = Vec::new();
+    for process in &processes {
+        process.with_threads(|threads| {
+            found.extend(threads.iter().map(|thread| UserThread {
+                process: process.clone(),
+                thread: thread.clone(),
+            }));
+        });
+    }
+    found
+}
+
 /// `getpriority(which, who)`: the lowest nice value among them, as 20 minus it: a syscall
 /// cannot return negative numbers, those are errors. The C library turns it back.
 pub fn getpriority(which: u64, who: u64) -> SyscallResult {
     let nice = chosen(which, who)?
         .iter()
-        .map(|process| process.nice.load(Ordering::Relaxed))
+        .map(|target| target.thread.nice.load(Ordering::Relaxed))
         .min();
     Ok((20 - nice.unwrap_or(0)) as u64)
 }
 
 /// `setpriority(which, who, prio)`: sets the nice value. Everyone may become nicer; only root
-/// may become less so again, or change the processes of others.
+/// may become less so again, or change the threads of others.
 pub fn setpriority(which: u64, who: u64, nice: u64) -> SyscallResult {
     let nice = (nice as i32).clamp(-20, 19);
-    let caller = current()?.credentials.lock().clone();
+    let caller = current_thread()?.credentials.lock().clone();
     let mut result = Err(ESRCH);
-    for process in chosen(which, who)? {
-        let user = process.credentials.lock().user;
-        let own = caller.effective_user == user
-            || caller.effective_user == process.credentials.lock().effective_user;
+    for UserThread { thread, .. } in chosen(which, who)? {
+        let own = {
+            let credentials = thread.credentials.lock();
+            [credentials.user, credentials.effective_user].contains(&caller.effective_user)
+        };
         if !caller.is_root() && !own {
             result = Err(EPERM);
-        } else if !caller.is_root() && nice < process.nice.load(Ordering::Relaxed) {
+        } else if !caller.is_root() && nice < thread.nice.load(Ordering::Relaxed) {
             result = Err(EACCES);
         } else {
-            process.nice.store(nice, Ordering::Relaxed);
+            thread.nice.store(nice, Ordering::Relaxed);
             // An error with an earlier one stays.
             if result == Err(ESRCH) {
                 result = Ok(0);

@@ -40,6 +40,7 @@ use crate::process::{self, Process};
 use crate::sched::{self, WaitQueue};
 use crate::signal::{self, SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGWINCH};
 use crate::syscall::{read_user, write_user};
+use crate::thread;
 use crate::time;
 use crate::vfs::Metadata;
 use termios::index::*;
@@ -526,7 +527,7 @@ impl Tty {
     /// continued), unless it blocks or ignores the signal (then `SIGTTIN` fails with `EIO`,
     /// `SIGTTOU` lets it through) or its group is orphaned (`EIO`).
     fn job_check(self: &Arc<Self>, signal: u8) -> Result<(), Errno> {
-        let Some(process) = process::current() else {
+        let (Some(process), Some(thread)) = (process::current(), thread::current()) else {
             return Ok(());
         };
         if !process::controlling_tty(&process).is_some_and(|tty| Arc::ptr_eq(&tty, self)) {
@@ -537,7 +538,7 @@ impl Tty {
             Some(foreground) if foreground != group => {}
             _ => return Ok(()),
         }
-        if process.signals.lock().blocks_or_ignores(signal) {
+        if signal::blocks_or_ignores(&process, &thread, signal) {
             return if signal == SIGTTIN { Err(EIO) } else { Ok(()) };
         }
         if process::is_orphaned_group(group, None) {
@@ -701,9 +702,7 @@ impl Tty {
     fn opened(self: &Arc<Self>, open_flags: u32, may_control: bool) -> Result<(), Errno> {
         const O_NOCTTY: u32 = 0o400;
         let process = process::current();
-        let is_root = process
-            .as_ref()
-            .is_none_or(|process| process.credentials.lock().is_root());
+        let is_root = thread::credentials().is_root();
         let mut state = self.state.lock();
         if state.exclusive && !is_root {
             return Err(EBUSY);
@@ -914,7 +913,7 @@ impl Tty {
             return Err(EPERM);
         }
         if state.session.is_some() {
-            let root = process.credentials.lock().is_root();
+            let root = thread::credentials().is_root();
             if argument != 1 || !root {
                 return Err(EPERM);
             }

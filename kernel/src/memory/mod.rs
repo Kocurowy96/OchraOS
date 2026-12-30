@@ -163,7 +163,7 @@ pub struct Region {
 }
 
 /// An address space: what is mapped where, and the page tables for it. Tasks with the same
-/// memory will share one (`CLONE_VM`, step P3 of stage 4).
+/// memory will share one (`CLONE_VM`, step P3b of stage 4).
 pub struct AddressSpace {
     pub tables: Arc<UserSpace>,
     /// Whoever changes the address space holds this lock; it may be held for long (a page is

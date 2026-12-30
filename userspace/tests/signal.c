@@ -9,6 +9,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
@@ -48,6 +49,53 @@ static void on_signal_raising(int signal, siginfo_t *info, void *context) {
         raise(SIGUSR1);
         nested = handled == 2;
     }
+}
+
+// The masks of /proc/self/status: signals pending for this thread and for the whole process.
+static void pending_masks(unsigned long *own, unsigned long *shared) {
+    char line[256];
+    FILE *file = fopen("/proc/self/status", "r");
+    if (file == NULL) {
+        printf("no /proc/self/status\n");
+        return;
+    }
+    while (fgets(line, sizeof line, file) != NULL) {
+        sscanf(line, "SigPnd: %lx", own);
+        sscanf(line, "ShdPnd: %lx", shared);
+    }
+    fclose(file);
+}
+
+// kill(2) sends to the process, tgkill(2) to one thread, and the two wait apart: the same
+// signal can be pending in both places, and then its handler runs twice.
+static void to_process_and_thread(void) {
+    sigset_t set, old, pending;
+    unsigned long own = 0, shared = 0, bit = 1UL << (SIGUSR1 - 1);
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    install(SIGUSR1, on_signal, 0);
+    sigprocmask(SIG_BLOCK, &set, &old);
+    handled = 0;
+    kill(getpid(), SIGUSR1);
+    pending_masks(&own, &shared);
+    check("kill: pending for the process only", !(own & bit) && (shared & bit));
+    raise(SIGUSR1);
+    pending_masks(&own, &shared);
+    check("tgkill: also for the thread", (own & bit) && (shared & bit));
+    sigpending(&pending);
+    check("sigpending shows it", sigismember(&pending, SIGUSR1));
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    report("handled, once for each", handled);
+    check("the thread's came first", last_code == SI_USER);
+
+    // An ignored signal is dropped in both places.
+    sigprocmask(SIG_BLOCK, &set, NULL);
+    kill(getpid(), SIGUSR1);
+    raise(SIGUSR1);
+    signal(SIGUSR1, SIG_IGN);
+    pending_masks(&own, &shared);
+    check("ignoring drops both", !(own & bit) && !(shared & bit));
+    sigprocmask(SIG_SETMASK, &old, NULL);
 }
 
 static sigjmp_buf recover;
@@ -170,6 +218,8 @@ int main(int argc, char **argv) {
     sigpending(&pending);
     check("ignoring drops the pending signal", !sigismember(&pending, SIGUSR1));
     sigprocmask(SIG_UNBLOCK, &set, NULL);
+
+    to_process_and_thread();
 
     // The signal itself is blocked in its handler, unless SA_NODEFER.
     handled = 0;

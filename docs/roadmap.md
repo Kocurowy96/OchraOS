@@ -174,7 +174,10 @@ Checklist (the decisions behind it are in `docs/decisions.md`, 2026-12-23):
       `statx`, `statfs`, `prlimit64`, `sigaltstack`, `preadv2`/`pwritev2`, a correct
       `st_blocks`, and what else they call. The Arch tests are a group of their own, with
       their own time limit and memory
-- [ ] P3: threads: `clone3`, `futex`, signals per thread, `exit_group`, `execve` from a thread
+- [x] P3a: a record for each thread, apart from its process: signals (mask, pending ones, the
+      alternate stack), user and group IDs, name, CPU time; nothing new for programs yet
+- [ ] P3b: threads: `clone3`, the rest of `futex`, `exit_group`, `execve` from a thread, a real
+      `vfork`; tests with several threads, also of page faults on several CPUs
 - [ ] P4: `epoll`, `eventfd`, `timerfd`, `pidfd`, of the sockets only `socketpair`; python
       with threads, asyncio, `multiprocessing` (the `fork` method), sqlite3, and chosen modules
       of CPython's own tests, with the reason for each test left out

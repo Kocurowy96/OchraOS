@@ -6,7 +6,7 @@
 use ochra_frame::mm::FRAME_SIZE;
 use ochra_frame::mm::frames;
 
-use super::{SyscallResult, current, write_user};
+use super::{SyscallResult, current, current_thread, write_user};
 use crate::errno::EINVAL;
 use crate::process::{self, Usage};
 use crate::time::{self, NANOSECONDS_PER_SECOND};
@@ -41,7 +41,8 @@ pub fn getrusage(who: u64, address: u64) -> SyscallResult {
     const RUSAGE_CHILDREN: i32 = -1;
     let process = current()?;
     let usage = match who as i32 {
-        RUSAGE_SELF | RUSAGE_THREAD => process.usage(),
+        RUSAGE_SELF => process.usage(),
+        RUSAGE_THREAD => process.usage_of_thread(&*current_thread()?),
         RUSAGE_CHILDREN => process.children_usage(),
         _ => return Err(EINVAL),
     };

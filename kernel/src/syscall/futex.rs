@@ -9,7 +9,7 @@
 use log::debug;
 
 use super::system::read_timespec;
-use super::{SyscallResult, current};
+use super::{SyscallResult, current, current_thread};
 use crate::errno::{EINVAL, ENOSYS, ERESTART_RESTARTBLOCK, ERESTARTSYS};
 use crate::futex::{self, ALL_BITS, Wait};
 use crate::signal::RestartBlock;
@@ -93,11 +93,10 @@ pub fn futex(
 /// Waits; after a signal without a handler, a wait with a time limit goes on until the same
 /// moment (through `restart_syscall`), not for the whole time again.
 pub fn run(wait: Wait) -> SyscallResult {
-    let process = current()?;
-    let space = process.space()?;
+    let space = current()?.space()?;
     match futex::wait(&space, &wait) {
         Err(ERESTARTSYS) if wait.deadline.is_some() => {
-            process.signals.lock().restart_block = Some(RestartBlock::Futex(wait));
+            current_thread()?.signals.lock().restart_block = Some(RestartBlock::Futex(wait));
             Err(ERESTART_RESTARTBLOCK)
         }
         result => result.map(|()| 0),

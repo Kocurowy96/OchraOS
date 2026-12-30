@@ -12,13 +12,13 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{SyscallResult, current, read_user, write_user};
+use super::{SyscallResult, current, current_thread, read_user, write_user};
 use crate::errno::{EBADF, EINVAL, ERESTARTNOHAND, Errno};
 use crate::file::{MAX_DESCRIPTORS, OpenFile, events};
 use crate::limits::{self, Resource};
 use crate::pressure;
 use crate::sched::{self, WaitQueue};
-use crate::signal::{self, UNBLOCKABLE};
+use crate::signal;
 use crate::time::{self, NANOSECONDS_PER_SECOND};
 
 /// The size of a signal set (`sigsetsize`).
@@ -70,18 +70,12 @@ fn with_mask(mask: u64, wait: impl FnOnce() -> Result<usize, Errno>) -> Result<u
     }
     let mut bytes = [0; 8];
     read_user(&mut bytes, mask)?;
-    let process = current()?;
-    {
-        let mut signals = process.signals.lock();
-        signals.saved_mask = Some(signals.blocked);
-        signals.blocked = u64::from_le_bytes(bytes) & !UNBLOCKABLE;
-    }
+    let thread = current_thread()?;
+    let mask = u64::from_le_bytes(bytes);
+    thread.signals.lock().set_temporary_mask(mask);
     let result = wait();
     if result != Err(ERESTARTNOHAND) {
-        let mut signals = process.signals.lock();
-        if let Some(old) = signals.saved_mask.take() {
-            signals.blocked = old;
-        }
+        thread.signals.lock().restore_mask();
     }
     result
 }

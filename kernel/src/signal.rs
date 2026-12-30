@@ -9,6 +9,13 @@
 //! handler function. It may also block signals (`rt_sigprocmask`): they then stay pending
 //! until unblocked.
 //!
+//! The actions belong to the process, but every thread has its own mask, and a signal is
+//! delivered to one thread. Most are sent to the process ([`send`]): they are for any thread
+//! that does not block them. Some are meant for one thread ([`send_to_thread`]): those of
+//! `tgkill`, and the errors of its own program code ([`force`]). So the process and each of
+//! its threads have a set of [`Pending`] signals. Where both locks are needed, that of the
+//! process comes first.
+//!
 //! Delivery happens on the way back to user mode (`on_return`, called by `ochra-frame` after
 //! every syscall, interrupt and exception). To call a handler, the kernel saves the
 //! program's registers in a "signal frame" on the user stack, in Linux's layout
@@ -27,8 +34,7 @@
 //! stop signals, and a stop signal drops a pending `SIGCONT`.
 //!
 //! Simplifications for now: standard signals and real-time signals (32–64) are both
-//! "one pending at a time" (Linux queues real-time ones); no `sigaltstack`; every process may
-//! signal every other (there are no users yet).
+//! "one pending at a time" (Linux queues real-time ones).
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -46,6 +52,7 @@ use crate::futex;
 use crate::memory::FaultError;
 use crate::process::{self, Exit, Process};
 use crate::syscall::{read_user, write_user};
+use crate::thread::{self, Thread};
 use crate::timers;
 
 pub const SIGHUP: u8 = 1;
@@ -292,57 +299,76 @@ impl AlternateStack {
     }
 }
 
-/// A process's signal state. The tables are on the heap: kernel stacks are small, and the
-/// state is moved around when a process is created.
+/// Signals that were sent and wait to be delivered, at most one of each kind.
+struct Pending {
+    /// Bit `n - 1` for signal `n`.
+    set: u64,
+    /// Where each came from. On the heap: kernel stacks are small.
+    info: Box<[Option<Info>]>,
+}
+
+impl Pending {
+    fn new() -> Self {
+        Self {
+            set: 0,
+            info: vec![None; usize::from(MAX_SIGNAL)].into_boxed_slice(),
+        }
+    }
+
+    fn add(&mut self, signal: u8, info: Info) -> Sent {
+        if self.set & bit(signal) != 0 {
+            return Sent::AlreadyPending;
+        }
+        self.set |= bit(signal);
+        self.info[usize::from(signal - 1)] = Some(info);
+        Sent::Pending
+    }
+
+    fn discard(&mut self, signal: u8) {
+        self.set &= !bit(signal);
+        self.info[usize::from(signal - 1)] = None;
+    }
+
+    /// Takes the one with the lowest number that is not in `blocked`.
+    fn take(&mut self, blocked: u64) -> Option<(u8, Info)> {
+        let deliverable = self.set & !blocked;
+        if deliverable == 0 {
+            return None;
+        }
+        let signal = deliverable.trailing_zeros() as u8 + 1;
+        let info = self.info[usize::from(signal - 1)].take();
+        self.set &= !bit(signal);
+        Some((signal, info.unwrap_or(from_kernel())))
+    }
+}
+
+/// What the threads of a process share.
 pub struct Signals {
     /// By signal number minus 1.
     actions: Box<[Action]>,
-    /// Signals that wait while blocked.
-    pub blocked: u64,
-    pending: u64,
-    /// Where each pending signal came from.
-    info: Box<[Option<Info>]>,
-    /// The syscall that just returned a restart code (`ERESTARTSYS`…), by number; set by the
-    /// syscall dispatcher, taken by `on_return` before going back to the program.
-    pub restart: Option<u64>,
-    /// How `restart_syscall` goes on with a syscall that returned `ERESTART_RESTARTBLOCK`
-    /// (Linux's `restart_block`).
-    pub restart_block: Option<RestartBlock>,
-    /// The mask to restore after a handler started by `rt_sigsuspend` (which runs with a
-    /// temporary mask).
-    pub saved_mask: Option<u64>,
-    pub alternate_stack: AlternateStack,
+    /// Those sent to the process: any thread may take them.
+    pending: Pending,
 }
 
 impl Signals {
     pub fn new() -> Self {
         Self {
             actions: vec![Action::default(); usize::from(MAX_SIGNAL)].into_boxed_slice(),
-            blocked: 0,
-            pending: 0,
-            info: vec![None; usize::from(MAX_SIGNAL)].into_boxed_slice(),
-            restart: None,
-            restart_block: None,
-            saved_mask: None,
-            alternate_stack: AlternateStack::default(),
+            pending: Pending::new(),
         }
     }
 
-    /// The state of a `fork` child: the same actions and mask, nothing pending.
+    /// The state of a `fork` child: the same actions, nothing pending.
     pub fn for_child(&self) -> Self {
         Self {
             actions: self.actions.clone(),
-            blocked: self.blocked,
-            alternate_stack: self.alternate_stack,
-            ..Self::new()
+            pending: Pending::new(),
         }
     }
 
     /// `execve`: handlers belong to the old program, so they go back to the default;
-    /// ignored signals stay ignored. The mask and pending signals stay. The alternate stack was
-    /// in the old program's memory.
+    /// ignored signals stay ignored. Pending signals stay.
     pub fn reset_handlers(&mut self) {
-        self.alternate_stack = AlternateStack::default();
         for action in self.actions.iter_mut() {
             let ignored = action.handler == SIG_IGN;
             *action = Action::default();
@@ -356,22 +382,8 @@ impl Signals {
         self.actions[usize::from(signal - 1)]
     }
 
-    /// Sets the action. A pending signal that is now ignored is dropped (as in Linux).
-    pub fn set_action(&mut self, signal: u8, action: Action) {
-        self.actions[usize::from(signal - 1)] = action;
-        if self.ignores(signal) {
-            self.discard(signal);
-        }
-    }
-
-    /// Signals pending and blocked (`rt_sigpending`).
-    pub fn pending_blocked(&self) -> u64 {
-        self.pending & self.blocked
-    }
-
-    /// For `/proc/<pid>/status`: pending, blocked, ignored (`SIG_IGN`) and caught (with a
-    /// handler) signals, as bit masks (bit `n - 1` for signal `n`).
-    pub fn masks(&self) -> [u64; 4] {
+    /// For `/proc/<pid>/status`: ignored signals (`SIG_IGN`) and caught ones (with a handler).
+    fn ignored_and_caught(&self) -> (u64, u64) {
         let (mut ignored, mut caught) = (0, 0);
         for (index, action) in self.actions.iter().enumerate() {
             match action.handler {
@@ -380,7 +392,7 @@ impl Signals {
                 _ => caught |= 1 << index,
             }
         }
-        [self.pending, self.blocked, ignored, caught]
+        (ignored, caught)
     }
 
     /// Whether the action for `signal` is to ignore it.
@@ -398,39 +410,133 @@ impl Signals {
         let action = self.action(SIGCHLD);
         action.handler == SIG_IGN || action.flags & flags::SA_NOCLDWAIT != 0
     }
+}
 
-    /// Whether `signal` is blocked or ignored: then a terminal does not stop a background
-    /// process with it (Linux's `is_ignored` in `tty_check_change`).
-    pub fn blocks_or_ignores(&self, signal: u8) -> bool {
-        self.blocked & bit(signal) != 0 || self.action(signal).handler == SIG_IGN
-    }
+/// What each thread has for itself.
+pub struct ThreadSignals {
+    /// Signals that wait while blocked.
+    pub blocked: u64,
+    /// Those sent to this thread.
+    pending: Pending,
+    /// The syscall that just returned a restart code (`ERESTARTSYS`…), by number; set by the
+    /// syscall dispatcher, taken by `on_return` before going back to the program.
+    pub restart: Option<u64>,
+    /// How `restart_syscall` goes on with a syscall that returned `ERESTART_RESTARTBLOCK`
+    /// (Linux's `restart_block`).
+    pub restart_block: Option<RestartBlock>,
+    /// The mask to restore after a handler started by a syscall with a temporary mask
+    /// ([`Self::set_temporary_mask`]).
+    saved_mask: Option<u64>,
+    pub alternate_stack: AlternateStack,
+}
 
-    /// Whether `SIGKILL` is pending: it ends a stop.
-    pub fn kill_pending(&self) -> bool {
-        self.pending & bit(SIGKILL) != 0
-    }
-
-    fn discard(&mut self, signal: u8) {
-        self.pending &= !bit(signal);
-        self.info[usize::from(signal - 1)] = None;
-    }
-
-    fn deliverable(&self) -> u64 {
-        self.pending & !self.blocked
-    }
-
-    /// Takes the lowest deliverable signal.
-    fn take_next(&mut self) -> Option<(u8, Info, Action)> {
-        let deliverable = self.deliverable();
-        if deliverable == 0 {
-            return None;
+impl ThreadSignals {
+    pub fn new() -> Self {
+        Self {
+            blocked: 0,
+            pending: Pending::new(),
+            restart: None,
+            restart_block: None,
+            saved_mask: None,
+            alternate_stack: AlternateStack::default(),
         }
-        let signal = deliverable.trailing_zeros() as u8 + 1;
-        let info = self.info[usize::from(signal - 1)].take();
-        self.pending &= !bit(signal);
-        let info = info.unwrap_or(from_kernel());
-        Some((signal, info, self.action(signal)))
     }
+
+    /// For the only thread of a `fork` child: the same mask and stack, nothing pending.
+    pub fn for_child(&self) -> Self {
+        Self {
+            blocked: self.blocked,
+            alternate_stack: self.alternate_stack,
+            ..Self::new()
+        }
+    }
+
+    /// Another mask while a syscall waits (`rt_sigsuspend`, `ppoll`). The old one comes back
+    /// after the handler of the signal that ends the wait, as the handler runs with this one.
+    pub fn set_temporary_mask(&mut self, mask: u64) {
+        self.saved_mask = Some(self.blocked);
+        self.blocked = mask & !UNBLOCKABLE;
+    }
+
+    /// The old one back, if there is one.
+    pub fn restore_mask(&mut self) {
+        if let Some(mask) = self.saved_mask.take() {
+            self.blocked = mask;
+        }
+    }
+}
+
+/// Sets the action of a process for `signal`; returns the old one. A pending signal that is
+/// now ignored is dropped (as in Linux).
+pub fn set_action(process: &Process, signal: u8, action: Action) -> Action {
+    process.with_threads(|threads| {
+        let mut signals = process.signals.lock();
+        let slot = &mut signals.actions[usize::from(signal - 1)];
+        let old = core::mem::replace(slot, action);
+        if signals.ignores(signal) {
+            discard(&mut signals, threads, &[signal]);
+        }
+        old
+    })
+}
+
+/// Drops pending signals of a process, wherever they wait.
+fn discard(signals: &mut Signals, threads: &[Arc<Thread>], which: &[u8]) {
+    for &signal in which {
+        signals.pending.discard(signal);
+        for thread in threads {
+            thread.signals.lock().pending.discard(signal);
+        }
+    }
+}
+
+/// The signals that wait for a thread because it blocks them (`rt_sigpending`).
+pub fn pending_blocked(process: &Process, thread: &Thread) -> u64 {
+    let signals = process.signals.lock();
+    let own = thread.signals.lock();
+    (signals.pending.set | own.pending.set) & own.blocked
+}
+
+/// For `/proc`: signals as bit masks (bit `n - 1` for signal `n`).
+pub struct Masks {
+    /// Pending for the thread, and for the process.
+    pub pending: u64,
+    pub shared_pending: u64,
+    pub blocked: u64,
+    /// `SIG_IGN`, and with a handler.
+    pub ignored: u64,
+    pub caught: u64,
+}
+
+pub fn masks(process: &Process, thread: &Thread) -> Masks {
+    let signals = process.signals.lock();
+    let own = thread.signals.lock();
+    let (ignored, caught) = signals.ignored_and_caught();
+    Masks {
+        pending: own.pending.set,
+        shared_pending: signals.pending.set,
+        blocked: own.blocked,
+        ignored,
+        caught,
+    }
+}
+
+/// Whether a thread blocks `signal`, or its process ignores it: then a terminal does not stop
+/// a background process with it (Linux's `is_ignored` in `tty_check_change`).
+pub fn blocks_or_ignores(process: &Process, thread: &Thread, signal: u8) -> bool {
+    let blocks = thread.signals.lock().blocked & bit(signal) != 0;
+    blocks || process.signals.lock().action(signal).handler == SIG_IGN
+}
+
+/// Whether `SIGKILL` is pending: it ends a stop.
+pub fn kill_pending(process: &Process) -> bool {
+    process.with_threads(|threads| {
+        let mut pending = process.signals.lock().pending.set;
+        for thread in threads {
+            pending |= thread.signals.lock().pending.set;
+        }
+        pending & bit(SIGKILL) != 0
+    })
 }
 
 /// What became of a signal that was sent.
@@ -443,39 +549,54 @@ pub enum Sent {
     Dropped,
 }
 
-/// Sends `signal` to `process`. A signal it ignores is dropped at once (unless blocked:
-/// the action may change before it is unblocked); a signal already pending is not queued
-/// twice. Init never gets signals it has no handler for, so it cannot be killed by mistake
-/// (as in Linux).
+/// Sends `signal` to `process`: to whichever of its threads does not block it. A signal it
+/// ignores is dropped at once (unless blocked: the action may change before it is unblocked); a
+/// signal already pending is not queued twice. Init never gets signals it has no handler for, so
+/// it cannot be killed by mistake (as in Linux).
 pub fn send(process: &Process, signal: u8, info: Info) -> Sent {
+    post(process, None, signal, info)
+}
+
+/// Sends `signal` to one thread of `process`, in the same way.
+pub fn send_to_thread(process: &Process, thread: &Thread, signal: u8, info: Info) -> Sent {
+    post(process, Some(thread), signal, info)
+}
+
+fn post(process: &Process, only: Option<&Thread>, signal: u8, info: Info) -> Sent {
     if process.exit().is_some() {
         return Sent::Dropped;
     }
-    // Job control happens when the signal is sent, even if it is blocked or ignored.
-    if signal == SIGCONT {
+    let takes = |thread: &Thread| thread.signals.lock().blocked & bit(signal) == 0;
+    let (sent, receiver) = process.with_threads(|threads| {
         let mut signals = process.signals.lock();
-        for stop in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
-            signals.discard(stop);
+        // Job control happens when the signal is sent, even if it is blocked or ignored.
+        if signal == SIGCONT {
+            let stops = [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU];
+            discard(&mut signals, threads, &stops);
+        } else if is_stop(signal) {
+            discard(&mut signals, threads, &[SIGCONT]);
         }
-    } else if is_stop(signal) {
-        process.signals.lock().discard(SIGCONT);
-    }
-    let (wake, sent) = {
-        let mut signals = process.signals.lock();
-        let blocked = signals.blocked & bit(signal) != 0;
         let default = signals.action(signal).handler == SIG_DFL;
-        let dropped = !blocked && (signals.ignores(signal) || default && process::is_init(process));
-        let sent = if dropped {
+        let unwanted = signals.ignores(signal) || default && process::is_init(process);
+        // For a signal to the process, the mask of the main thread counts here.
+        let sent = if unwanted && takes(only.unwrap_or(&threads[0])) {
             Sent::Dropped
-        } else if signals.pending & bit(signal) != 0 {
-            Sent::AlreadyPending
         } else {
-            signals.pending |= bit(signal);
-            signals.info[usize::from(signal - 1)] = Some(info);
-            Sent::Pending
+            match only {
+                Some(thread) => thread.signals.lock().pending.add(signal, info),
+                None => signals.pending.add(signal, info),
+            }
         };
-        (!dropped && !blocked, sent)
-    };
+        let receiver = match only {
+            _ if sent == Sent::Dropped => None,
+            Some(thread) => takes(thread).then(|| thread.task()),
+            None => threads
+                .iter()
+                .find(|thread| takes(thread))
+                .map(|thread| thread.task()),
+        };
+        (sent, receiver.flatten())
+    });
     // Only now, with `SIGCONT` already pending: the process may run on another CPU at once and
     // must find it there, or it could even exit before its handler ran (Linux does both under
     // one lock).
@@ -484,7 +605,7 @@ pub fn send(process: &Process, signal: u8, info: Info) -> Sent {
     }
     // A blocked task gives up its wait (see `interrupted`); a running one sees the signal
     // when it next returns to user mode, at the latest after one timer tick.
-    if wake && let Some(task) = process.task() {
+    if let Some(task) = receiver {
         crate::sched::wake(&task);
     }
     sent
@@ -512,33 +633,54 @@ pub fn from_kernel() -> Info {
     }
 }
 
-/// The information of a signal that `process` causes itself, or sends with `kill`.
+/// The information of a signal that `process`, the running one, causes itself or sends with
+/// `kill`.
 pub fn from_user(process: &Process) -> Info {
     Info::Sent {
         code: code::SI_USER,
         sender: process.id,
-        user: process.credentials.lock().user,
+        user: thread::credentials().user,
     }
 }
 
-/// Sends a signal the current program cannot go on without (a CPU exception): if it is
+/// Sends the running thread a signal it cannot go on without (a CPU exception): if it is
 /// blocked or ignored, the default action applies, which ends the process. Delivered by
 /// `on_return`.
-pub fn force(process: &Process, signal: u8, info: Info) {
+pub fn force(process: &Process, thread: &Thread, signal: u8, info: Info) {
     let mut signals = process.signals.lock();
-    let index = usize::from(signal - 1);
-    if signals.blocked & bit(signal) != 0 || signals.actions[index].handler == SIG_IGN {
-        signals.actions[index].handler = SIG_DFL;
-        signals.blocked &= !bit(signal);
+    let mut own = thread.signals.lock();
+    let action = &mut signals.actions[usize::from(signal - 1)];
+    if own.blocked & bit(signal) != 0 || action.handler == SIG_IGN {
+        action.handler = SIG_DFL;
+        own.blocked &= !bit(signal);
     }
-    signals.pending |= bit(signal);
-    signals.info[index] = Some(info);
+    // In place of one that is pending already: this one tells what went wrong.
+    own.pending.discard(signal);
+    own.pending.add(signal, info);
 }
 
-/// Whether the current process has a signal to deliver: then a blocking syscall gives up
-/// its wait.
+/// Whether the running thread has a signal to deliver: then a blocking syscall gives up its
+/// wait.
 pub fn interrupted() -> bool {
-    process::current().is_some_and(|process| process.signals.lock().deliverable() != 0)
+    let (Some(process), Some(thread)) = (process::current(), thread::current()) else {
+        return false;
+    };
+    let signals = process.signals.lock();
+    let own = thread.signals.lock();
+    (signals.pending.set | own.pending.set) & !own.blocked != 0
+}
+
+/// Takes the next signal for the running thread, with what to do about it: first those sent to
+/// it alone, then those for the process.
+fn take_next(process: &Process, thread: &Thread) -> Option<(u8, Info, Action)> {
+    let mut signals = process.signals.lock();
+    let mut own = thread.signals.lock();
+    let blocked = own.blocked;
+    let (signal, info) = own
+        .pending
+        .take(blocked)
+        .or_else(|| signals.pending.take(blocked))?;
+    Some((signal, info, signals.action(signal)))
 }
 
 /// The signal for a CPU exception in user mode, as Linux chooses it, with its `si_code`. For a
@@ -580,16 +722,22 @@ pub fn for_fault(fault: &UserFault, reason: FaultError) -> (u8, Info) {
 /// Called before every return to user mode: finishes an interrupted syscall (run it again,
 /// or `EINTR`) and delivers the pending signals that are not blocked.
 pub fn on_return(context: &mut UserContext) {
-    let Some(process) = process::current() else {
+    let (Some(process), Some(thread)) = (process::current(), thread::current()) else {
         return;
     };
-    let mut restart = process.signals.lock().restart.take();
-    loop {
-        let Some((signal, mut info, action)) = process.signals.lock().take_next() else {
-            break;
-        };
+    if let Some(exit) = deliver(context, &process, &thread) {
+        // `exit` never returns, so what is not let go of here would stay in memory for ever.
+        drop(thread);
+        process::exit(process, exit);
+    }
+}
+
+/// Does the work of [`on_return`]. If a signal ends the process, says how.
+fn deliver(context: &mut UserContext, process: &Arc<Process>, thread: &Thread) -> Option<Exit> {
+    let mut restart = thread.signals.lock().restart.take();
+    while let Some((signal, mut info, action)) = take_next(process, thread) {
         if let Info::Timer { id, overrun, .. } = &mut info {
-            *overrun = timers::delivered(&process, *id);
+            *overrun = timers::delivered(process, *id);
         }
         match action.handler {
             SIG_IGN => continue,
@@ -598,13 +746,13 @@ pub fn on_return(context: &mut UserContext) {
                 Default::Stop => {
                     // Stopping a group nobody outside it can continue would leave it stuck,
                     // so only `SIGSTOP` stops an orphaned group (POSIX).
-                    let group = process::group(&process);
+                    let group = process::group(process);
                     if signal == SIGSTOP || !process::is_orphaned_group(group, None) {
-                        process::stop(&process, signal);
+                        process::stop(process, signal);
                     }
                     continue;
                 }
-                Default::Terminate | Default::Core => process::exit(process, Exit::Signal(signal)),
+                Default::Terminate | Default::Core => return Some(Exit::Signal(signal)),
             },
             _ => {}
         }
@@ -612,39 +760,37 @@ pub fn on_return(context: &mut UserContext) {
             finish_syscall(context, number, Some(action.flags));
         }
         let (mask, stack) = {
-            let signals = process.signals.lock();
-            let mask = signals.saved_mask.unwrap_or(signals.blocked);
-            (mask, signals.alternate_stack)
+            let own = thread.signals.lock();
+            let mask = own.saved_mask.unwrap_or(own.blocked);
+            (mask, own.alternate_stack)
         };
         if setup_frame(context, signal, info, &action, mask, stack).is_err() {
             // No room for the frame (or no restorer): the program cannot go on.
-            process::exit(process, Exit::Signal(SIGSEGV));
+            return Some(Exit::Signal(SIGSEGV));
         }
-        let mut signals = process.signals.lock();
-        signals.saved_mask = None;
-        // A handler ran: the interrupted syscall failed with `EINTR`, nothing to go on with.
-        signals.restart_block = None;
-        if stack.disarm {
-            signals.alternate_stack = AlternateStack::default();
-        }
-        signals.blocked |= action.mask;
-        if action.flags & flags::SA_NODEFER == 0 {
-            signals.blocked |= bit(signal);
-        }
-        signals.blocked &= !UNBLOCKABLE;
         if action.flags & flags::SA_RESETHAND != 0 {
-            signals.actions[usize::from(signal - 1)] = Action::default();
+            process.signals.lock().actions[usize::from(signal - 1)] = Action::default();
         }
+        let mut own = thread.signals.lock();
+        own.saved_mask = None;
+        // A handler ran: the interrupted syscall failed with `EINTR`, nothing to go on with.
+        own.restart_block = None;
+        if stack.disarm {
+            own.alternate_stack = AlternateStack::default();
+        }
+        own.blocked |= action.mask;
+        if action.flags & flags::SA_NODEFER == 0 {
+            own.blocked |= bit(signal);
+        }
+        own.blocked &= !UNBLOCKABLE;
     }
     // No handler ran: an interrupted syscall simply runs again, and the temporary mask of
     // `rt_sigsuspend` goes away.
     if let Some(number) = restart {
         finish_syscall(context, number, None);
     }
-    let mut signals = process.signals.lock();
-    if let Some(mask) = signals.saved_mask.take() {
-        signals.blocked = mask;
-    }
+    thread.signals.lock().restore_mask();
+    None
 }
 
 /// Turns the restart code in RAX of syscall `number` into what the program sees: `EINTR`,
@@ -807,10 +953,14 @@ fn setup_frame(
 /// the stack pointer is at the `ucontext`. Every register comes back from it (the program
 /// may have changed them; `set_registers` keeps that harmless), and so do the x87/SSE state
 /// and the signal mask. The result is the restored RAX.
-pub fn sigreturn(process: &Arc<Process>, context: &mut UserContext) -> Result<u64, Errno> {
+pub fn sigreturn(
+    process: &Process,
+    thread: &Thread,
+    context: &mut UserContext,
+) -> Result<u64, Errno> {
     let mut ucontext = [0; frame::UCONTEXT_SIZE];
     if read_user(&mut ucontext, context.stack_pointer()).is_err() {
-        return Err(bad_frame(process));
+        return Err(bad_frame(process, thread));
     }
     let word = |offset: usize| u64::from_le_bytes(ucontext[offset..][..8].try_into().unwrap());
     let mut registers = Registers::default();
@@ -823,28 +973,28 @@ pub fn sigreturn(process: &Arc<Process>, context: &mut UserContext) -> Result<u6
     } else {
         let mut fpu = [0; frame::FPU_SIZE as usize];
         if read_user(&mut fpu, fpu_address).is_err() {
-            return Err(bad_frame(process));
+            return Err(bad_frame(process, thread));
         }
         task::set_fpu_state(&fpu);
     }
     context.set_registers(&registers);
     let stack = ucontext[frame::STACK..][..24].try_into().expect("24 bytes");
-    let mut signals = process.signals.lock();
-    signals.blocked = word(frame::SIGMASK) & !UNBLOCKABLE;
+    let mut own = thread.signals.lock();
+    own.blocked = word(frame::SIGMASK) & !UNBLOCKABLE;
     // As if with `sigaltstack`, whose errors do not matter here: back on that stack, it cannot
     // be changed, and need not be.
-    if !signals.alternate_stack.holds(registers.rsp)
+    if !own.alternate_stack.holds(registers.rsp)
         && let Ok(stack) = AlternateStack::from_bytes(stack)
     {
-        signals.alternate_stack = stack;
+        own.alternate_stack = stack;
     }
-    drop(signals);
+    drop(own);
     Ok(registers.rax)
 }
 
 /// A signal frame the program broke: `SIGSEGV`, as in Linux.
-fn bad_frame(process: &Process) -> Errno {
-    force(process, SIGSEGV, from_kernel());
+fn bad_frame(process: &Process, thread: &Thread) -> Errno {
+    force(process, thread, SIGSEGV, from_kernel());
     EFAULT
 }
 
@@ -871,7 +1021,7 @@ fn child_changed(child: &Process, code: i32, status: i32) -> Info {
     Info::Child {
         code,
         child: child.id,
-        user: child.credentials.lock().user,
+        user: child.credentials().user,
         status,
         user_time: crate::time::user_ticks(time.user),
         system_time: crate::time::user_ticks(time.system),

@@ -4,7 +4,7 @@
 
 use alloc::sync::Arc;
 
-use super::{SyscallResult, current, read_user, write_user};
+use super::{SyscallResult, current, current_thread, read_user, write_user};
 use crate::errno::{EPERM, ESRCH, Errno};
 use crate::limits::{Limit, Resource};
 use crate::process::{self, Process};
@@ -56,8 +56,8 @@ pub fn prlimit64(pid: u64, resource: u64, new: u64, old: u64) -> SyscallResult {
             .ok_or(ESRCH)?,
     };
     if !Arc::ptr_eq(&caller, &target) {
-        let caller = caller.credentials.lock().clone();
-        let target = target.credentials.lock().clone();
+        let caller = current_thread()?.credentials.lock().clone();
+        let target = target.credentials();
         let same_user = [target.user, target.effective_user, target.saved_user]
             .iter()
             .all(|&user| user == caller.user);
@@ -77,7 +77,7 @@ pub fn prlimit64(pid: u64, resource: u64, new: u64, old: u64) -> SyscallResult {
 
 /// Sets a limit of `process`, if there is a new one, and returns the old one.
 fn change(process: &Process, resource: u64, new: Option<Limit>) -> Result<Limit, Errno> {
-    let is_root = current()?.credentials.lock().is_root();
+    let is_root = current_thread()?.credentials.lock().is_root();
     let mut limits = process.limits.lock();
     let old = limits.get(resource)?;
     if let Some(new) = new {

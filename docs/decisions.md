@@ -4,6 +4,9 @@ Short record of what was decided and why. Newest first.
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| 2026-12-30 | A thread's record (`thread.rs`) is apart from its process's: signal mask, signals sent to it, alternate stack, user and group IDs, name, nice value, CPU time. The change comes as a step of its own (P3a), before programs can start threads (P3b) | the owner's choice of two pitstops: P2 was one commit of almost 10,000 lines; a step that changes nothing for programs can be checked with the tests there are |
+| 2026-12-30 | User and group IDs belong to the thread, as on Linux, not to the process as POSIX says | the ABI is the specification; glibc keeps the threads the same by itself, and programs that change one thread's IDs on purpose (file servers) would otherwise get rights they did not ask for |
+| 2026-12-30 | No `rseq` and no priority-inheriting futexes in stage 4 | glibc works without `rseq`, which needs work at every switch; our scheduler has no priorities to inherit |
 | 2026-12-24 | A file in `/proc` makes its contents when it is read from the start, no longer when it is opened | a shell opens `< /proc/self/cmdline` before the program starts; Linux's `seq_file` does the same |
 | 2026-12-24 | User and system time are divided by what the timer tick interrupts; only their sum is exact | reading the clock twice in every syscall would make all of them slower; Linux's usual configuration does it this way too |
 | 2026-12-24 | Timers are as precise as the tick (10 ms), and a kernel task sends their signals | nothing needs more yet; the interrupt handler stays short and needs no lock on processes |

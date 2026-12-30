@@ -2,7 +2,33 @@
 
 How OchraOS runs programs, and where it differs from Linux on purpose. The reasons for the
 decisions are in `docs/decisions.md`. Memory is described in `docs/memory.md`, files in
-`docs/vfs.md`. Threads come with stage 4, P3.
+`docs/vfs.md`.
+
+## Processes and threads
+
+What runs is a thread; a process is what its threads share. The kernel has a record for each
+(stage 4, P3a). Programs cannot start a second thread yet (`clone3` comes with P3b), but
+everything is already kept where it belongs:
+
+| `Process` (`kernel/src/process.rs`) | `Thread` (`kernel/src/thread.rs`) |
+| --- | --- |
+| memory, open files, current directory, root | registers and kernel stack (its task) |
+| limits, umask, parent, group, session | thread ID, name (`comm`), nice value |
+| the program and its arguments | user and group IDs |
+| signal actions, signals sent to the process | signal mask, signals sent to the thread |
+| timers | the alternate signal stack, a syscall to restart |
+| what ended children used | CPU time, page faults |
+
+The main thread has the ID of the process. It stays in the list even after it has ended, as on
+Linux. The IDs of processes and threads are the same numbers.
+
+Each thread has user and group IDs of its own, as on Linux: `setuid` changes only the caller's,
+and the C library has every thread call it. For others (`kill`, `/proc`) those of the main thread
+count.
+
+Locks are taken in this order: the process table, a process's list of threads, its signals, a
+thread's own signals. Sending a signal allocates nothing, as it may happen in an interrupt or
+when there is no memory left.
 
 ## Starting a program
 
@@ -29,10 +55,15 @@ Every lock of a C library is built on it; a lock nobody waits for never enters t
   mapped it.
 - The number is compared and the waiter joins the list under one lock, so no wake-up is lost.
 - There are `WAIT`, `WAKE`, `REQUEUE`, `CMP_REQUEUE` and the two with bit masks. `WAKE_OP`,
-  the priority-inheriting ones and robust lists give `ENOSYS` until P3 or later.
+  robust lists give `ENOSYS` until P3b. So do the priority-inheriting ones, for longer: the
+  scheduler has no priorities to inherit.
 
 ## Signals
 
+- A signal sent to the process (`kill`, a terminal, a timer) is delivered to a thread that does
+  not block it. One for a thread (`tgkill`, an error in its own code, `SIGPIPE`) waits for that
+  thread. The two wait apart, so the same signal may be pending in both places (`ShdPnd` and
+  `SigPnd` in `/proc/<pid>/status`), and its handler then runs twice.
 - `SA_ONSTACK` and `sigaltstack`: a handler may run on a stack of its own, for instance to
   report that the normal one is full. If the handler's frame does not fit on it, the process
   gets `SIGSEGV`.

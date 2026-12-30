@@ -19,7 +19,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-use super::{SyscallResult, current, read_user, write_user};
+use super::{SyscallResult, current, current_thread, read_user, write_user};
 use crate::errno::{EINVAL, EPERM};
 use crate::pressure;
 use crate::vfs::Credentials;
@@ -88,7 +88,8 @@ fn change_ids(
     change: impl FnOnce(Ids, bool) -> Result<Ids, crate::errno::Errno>,
 ) -> SyscallResult {
     let process = current()?;
-    let mut credentials = process.credentials.lock();
+    let thread = current_thread()?;
+    let mut credentials = thread.credentials.lock();
     let ids = change(Ids::of(&credentials, kind), credentials.is_root())?;
     let effective = Ids::of(&credentials, kind).effective;
     ids.store(&mut credentials, kind);
@@ -171,7 +172,7 @@ fn set_all(kind: Kind, real: u32, effective: u32, saved: u32) -> SyscallResult {
 
 /// `getresuid(ruid, euid, suid)` and `getresgid`: the three IDs, each to its own address.
 fn get_all(kind: Kind, addresses: [u64; 3]) -> SyscallResult {
-    let ids = Ids::of(&current()?.credentials.lock(), kind);
+    let ids = Ids::of(&current_thread()?.credentials.lock(), kind);
     for (address, id) in addresses
         .into_iter()
         .zip([ids.real, ids.effective, ids.saved])
@@ -220,7 +221,7 @@ pub fn getgroups(size: u64, list: u64) -> SyscallResult {
     if size < 0 {
         return Err(EINVAL);
     }
-    let groups = current()?.credentials.lock().groups.clone();
+    let groups = current_thread()?.credentials.lock().groups.clone();
     if size > 0 {
         if groups.len() > size as usize {
             return Err(EINVAL);
@@ -237,8 +238,8 @@ pub fn getgroups(size: u64, list: u64) -> SyscallResult {
 /// `setgroups(size, list)`: replaces the supplementary groups; only with the privilege
 /// (checked first, as Linux does), at most `NGROUPS_MAX`. Kept sorted.
 pub fn setgroups(size: u64, list: u64) -> SyscallResult {
-    let process = current()?;
-    if !process.credentials.lock().is_root() {
+    let thread = current_thread()?;
+    if !thread.credentials.lock().is_root() {
         return Err(EPERM);
     }
     // Linux compares the `int` as unsigned: a negative size is too large.
@@ -256,6 +257,6 @@ pub fn setgroups(size: u64, list: u64) -> SyscallResult {
         .map(|group| u32::from_le_bytes(*group))
         .collect();
     groups.sort_unstable();
-    process.credentials.lock().groups = groups.into();
+    thread.credentials.lock().groups = groups.into();
     Ok(0)
 }

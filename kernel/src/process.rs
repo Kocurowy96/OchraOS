@@ -19,30 +19,31 @@
 //! and may read from it. A group whose members' parents are all inside it or outside the
 //! session is "orphaned": nobody could continue it, so it may not stay stopped.
 //!
-//! For now a process has one task (thread).
+//! What runs in a process are its threads (`thread.rs`). For now there is only the main one.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use log::debug;
 use ochra_frame::mm::FRAME_SIZE;
 use ochra_frame::mm::frames::Reserve;
 use ochra_frame::sync::IrqMutex;
-use ochra_frame::task::{self, Task};
+use ochra_frame::task;
 use ochra_frame::user_mode::UserContext;
 
-use crate::cpu_time::Split;
+use crate::cpu_time::{Reading, Split};
 use crate::errno::{EACCES, EAGAIN, ECHILD, ENOMEM, EPERM, ESRCH, Errno};
 use crate::exec::{Strings, load_program};
 use crate::file::FdTable;
 use crate::limits::Limits;
 use crate::memory::{AddressSpace, FaultError, Memory, Touch};
 use crate::pressure;
-use crate::sched::{self, WaitQueue};
-use crate::signal::{self, SIGCHLD, Signals};
+use crate::sched::{self, UserThread, WaitQueue};
+use crate::signal::{self, AlternateStack, SIGCHLD, Signals};
+use crate::thread::Thread;
 use crate::timers::{self, Timers};
 use crate::tty::Tty;
 use crate::vfs::{self, Credentials};
@@ -77,16 +78,12 @@ pub struct Process {
     pub environment: IrqMutex<Arc<Strings>>,
     /// The program's path, for the log.
     name: IrqMutex<String>,
-    /// The name that `ps` shows.
-    command: IrqMutex<String>,
     /// The current directory.
     pub cwd: IrqMutex<vfs::Path>,
     /// What `/` means to the process (`chroot`).
     pub root: IrqMutex<vfs::Path>,
     /// How much of some things it may use (`ulimit`).
     pub limits: IrqMutex<Limits>,
-    /// Who the process is, for permission checks; everyone is root until there are users.
-    pub credentials: IrqMutex<Credentials>,
     /// Permission bits taken away from new files (`umask`).
     pub umask: AtomicU32,
     /// `None` once the process has exited.
@@ -98,30 +95,24 @@ pub struct Process {
     orphan: AtomicBool,
     /// Woken when a child exits (`wait4` waits here).
     children_changed: WaitQueue,
+    /// The main thread first, which stays as long as the process does, then the others.
+    /// This lock comes before that of `signals`, and that one before the threads' own.
+    threads: IrqMutex<Vec<Arc<Thread>>>,
     pub signals: IrqMutex<Signals>,
     /// The alarms it has set, and other timers.
     pub timers: IrqMutex<Timers>,
     /// Whether it ever set one on its CPU time: only then the tick looks for them.
     pub has_cpu_timers: AtomicBool,
-    /// How polite it is to others, from -20 to 19 (`nice`). Kept for the program; the
-    /// scheduler treats everyone the same so far.
-    pub nice: AtomicI32,
     /// The signal it wants when its parent ends (`PR_SET_PDEATHSIG`); 0: none.
     pub parent_death_signal: AtomicU8,
     /// Whether others of the same user may look into it (`PR_SET_DUMPABLE`).
     pub dumpable: AtomicBool,
-    /// It gave up getting more rights through `execve`, for good (`PR_SET_NO_NEW_PRIVS`).
-    pub no_new_privileges: AtomicBool,
     accounts: IrqMutex<Accounts>,
-    /// Page faults that were no mistake: a page came, or was copied.
-    pub faults: AtomicU64,
     /// The most memory it was seen to have, in bytes.
     largest_memory: AtomicU64,
-    /// The process's task (thread), for signals to wake it.
-    task: IrqMutex<Weak<Task>>,
 }
 
-/// What a process has used so far (`getrusage`).
+/// What a process, or a thread, has used so far (`getrusage`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Usage {
     pub time: Split,
@@ -210,16 +201,20 @@ impl Process {
         self.name.lock().clone()
     }
 
-    /// The name that `ps` shows.
-    pub fn command(&self) -> String {
-        self.command.lock().clone()
+    /// The main thread, whose ID is that of the process.
+    pub fn main(&self) -> Arc<Thread> {
+        self.threads.lock()[0].clone()
     }
 
-    /// Changes it: to the name of the program just started, or to what the program wants
-    /// (`PR_SET_NAME`). At most 15 bytes are kept (Linux's `TASK_COMM_LEN` with the NUL).
-    pub fn set_command(&self, name: &str) {
-        let kept = String::from(&name[..name.floor_char_boundary(15)]);
-        *self.command.lock() = kept;
+    /// What counts as the process's user and group for others: those of its main thread.
+    pub fn credentials(&self) -> Credentials {
+        self.main().credentials.lock().clone()
+    }
+
+    /// Calls `look` with all its threads, the main one first (that one is there even after it
+    /// has ended). Under a lock, without a copy: signals are also sent when there is no memory.
+    pub fn with_threads<T>(&self, look: impl FnOnce(&[Arc<Thread>]) -> T) -> T {
+        look(&self.threads.lock())
     }
 
     pub fn group(&self) -> u32 {
@@ -252,17 +247,32 @@ impl Process {
     }
 
     fn usage_now(&self) -> Usage {
-        // Before the lock: this takes others.
-        let reading = self.task().map(|task| sched::time_of(&task));
+        let mut reading = Reading::default();
+        let mut faults = 0;
+        // Before the lock below: this takes others.
+        for thread in self.threads.lock().iter() {
+            reading.add(&thread.reading());
+            faults += thread.faults.load(Ordering::Relaxed);
+        }
         let mut accounts = self.accounts.lock();
         if let Some(last) = accounts.last {
             return last;
         }
-        let reading = reading.unwrap_or_default();
         accounts.time = accounts.time.next(&reading);
+        self.usage_of(accounts.time, &reading, faults)
+    }
+
+    /// Only what `thread` has used of it.
+    pub fn usage_of_thread(&self, thread: &Thread) -> Usage {
+        self.note_memory();
+        let faults = thread.faults.load(Ordering::Relaxed);
+        self.usage_of(thread.cpu_time(), &thread.reading(), faults)
+    }
+
+    fn usage_of(&self, time: Split, reading: &Reading, faults: u64) -> Usage {
         Usage {
-            time: accounts.time,
-            faults: self.faults.load(Ordering::Relaxed),
+            time,
+            faults,
             largest_memory: self.largest_memory.load(Ordering::Relaxed),
             waits: reading.waits,
             preemptions: reading.preemptions,
@@ -283,15 +293,17 @@ impl Process {
         }
     }
 
-    /// The process's task, while it exists.
-    pub fn task(&self) -> Option<Arc<Task>> {
-        self.task.lock().upgrade()
-    }
-
-    /// A new process record, not yet in the table and without a task.
-    fn new(parent: u32, group: u32, session: u32, name: String, space: Arc<AddressSpace>) -> Self {
+    /// A new process record with its main thread, not yet in the table.
+    fn new(
+        main: Thread,
+        parent: u32,
+        group: u32,
+        session: u32,
+        name: String,
+        space: Arc<AddressSpace>,
+    ) -> Self {
         Self {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            id: main.id,
             parent: AtomicU32::new(parent),
             group: AtomicU32::new(group),
             session: AtomicU32::new(session),
@@ -304,28 +316,23 @@ impl Process {
             arguments: IrqMutex::new(Arc::new(Strings::default())),
             environment: IrqMutex::new(Arc::new(Strings::default())),
             name: IrqMutex::new(name),
-            command: IrqMutex::new(String::new()),
             cwd: IrqMutex::new(vfs::root()),
             root: IrqMutex::new(vfs::root()),
             limits: IrqMutex::new(Limits::new()),
-            credentials: IrqMutex::new(Credentials::root()),
             umask: AtomicU32::new(0o022),
             space: IrqMutex::new(Some(space)),
             files: IrqMutex::new(FdTable::default()),
             exit: IrqMutex::new(None),
             orphan: AtomicBool::new(false),
             children_changed: WaitQueue::new(),
+            threads: IrqMutex::new(alloc::vec![Arc::new(main)]),
             signals: IrqMutex::new(Signals::new()),
             timers: IrqMutex::new(Timers::default()),
             has_cpu_timers: AtomicBool::new(false),
-            nice: AtomicI32::new(0),
             parent_death_signal: AtomicU8::new(0),
             dumpable: AtomicBool::new(true),
-            no_new_privileges: AtomicBool::new(false),
             accounts: IrqMutex::new(Accounts::default()),
-            faults: AtomicU64::new(0),
             largest_memory: AtomicU64::new(0),
-            task: IrqMutex::new(Weak::new()),
         }
     }
 }
@@ -336,12 +343,18 @@ static TABLE: IrqMutex<BTreeMap<u32, Arc<Process>>> = IrqMutex::new(BTreeMap::ne
 static INIT: AtomicU32 = AtomicU32::new(0);
 /// Woken when a process the kernel started (parent 0) exits.
 static KERNEL_CHILDREN: WaitQueue = WaitQueue::new();
+/// The next ID of a process or a thread: they share the numbers.
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+fn new_id() -> u32 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// The process of the running task, if it is a user task with one.
 pub fn current() -> Option<Arc<Process>> {
     let task = task::current()?;
-    sched::thread(&task).process.clone()
+    let user = sched::record(&task).user.as_ref()?;
+    Some(user.process.clone())
 }
 
 /// Starts the program at `path` as a new process of the kernel (parent 0) with the given
@@ -359,9 +372,10 @@ pub fn spawn(
         Strings::new(arguments)?,
         Strings::new(environment)?,
     )?;
-    let process = Process::new(0, 0, 0, String::from(path), image.space.clone());
+    let main = Thread::new(new_id());
+    main.set_name(file_name(path));
+    let process = Process::new(main, 0, 0, 0, String::from(path), image.space.clone());
     *process.files.lock() = files;
-    process.set_command(path.rsplit('/').next().unwrap_or(path));
     *process.executable.lock() = image.executable;
     *process.arguments.lock() = image.arguments;
     *process.environment.lock() = image.environment;
@@ -369,18 +383,29 @@ pub fn spawn(
     // A process started by the kernel leads its own session and group, as init does.
     process.group.store(process.id, Ordering::Relaxed);
     process.session.store(process.id, Ordering::Relaxed);
-    let process = Arc::new(process);
+    let user = main_thread_of(Arc::new(process));
+    let process = user.process.clone();
     let (entry, stack) = (image.entry, image.stack_pointer);
     let tables = image.space.tables.clone();
-    let task = sched::user_task("user", tables, entry, stack, Some(process.clone()));
+    let task = sched::user_task("user", tables, entry, stack, Some(user));
     start(&process, task.ok_or(ENOMEM)?);
     Ok(process)
 }
 
-/// Puts a new process into the table and lets its task run. In this order, so whoever finds
-/// the process can already send it signals.
-fn start(process: &Arc<Process>, task: Arc<Task>) {
-    *process.task.lock() = Arc::downgrade(&task);
+/// The name of a program in its path: what `ps` shows.
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn main_thread_of(process: Arc<Process>) -> UserThread {
+    let thread = process.main();
+    UserThread { process, thread }
+}
+
+/// Puts a new process into the table and lets its main thread run. In this order, so whoever
+/// finds the process can already send it signals.
+fn start(process: &Arc<Process>, task: Arc<task::Task>) {
+    process.main().set_task(&task);
     TABLE.lock().insert(process.id, process.clone());
     sched::enqueue(task);
 }
@@ -390,8 +415,8 @@ pub fn set_init(process: &Process) {
     INIT.store(process.id, Ordering::Relaxed);
 }
 
-/// `fork`: a copy of `parent` that continues from `context` with 0 as the result. Returns
-/// the child's ID.
+/// `fork`: a copy of `parent` with one thread, a copy of `caller`, that continues from
+/// `context` with 0 as the result. Returns the child's ID.
 ///
 /// `EAGAIN` when there are as many processes as there may be, `ENOMEM` when memory is short,
 /// as on Linux; nothing has changed then.
@@ -400,6 +425,7 @@ pub fn set_init(process: &Process) {
 /// nobody is told when it cannot be written there.
 pub fn fork(
     parent: &Arc<Process>,
+    caller: &Thread,
     context: &UserContext,
     id_address: Option<u64>,
 ) -> Result<u32, Errno> {
@@ -412,35 +438,29 @@ pub fn fork(
     let tables = space.tables.clone();
     let group = parent.group.load(Ordering::Relaxed);
     let session = parent.session.load(Ordering::Relaxed);
-    let child = Process::new(parent.id, group, session, parent.name(), space);
+    let main = caller.copy(new_id());
+    let child = Process::new(main, parent.id, group, session, parent.name(), space);
     *child.controlling_tty.lock() = parent.controlling_tty.lock().clone();
     *child.executable.lock() = parent.executable.lock().clone();
     *child.arguments.lock() = parent.arguments.lock().clone();
     *child.environment.lock() = parent.environment.lock().clone();
     *child.files.lock() = parent.files.lock().clone();
-    *child.command.lock() = parent.command.lock().clone();
     *child.cwd.lock() = parent.cwd.lock().clone();
     *child.root.lock() = parent.root.lock().clone();
     *child.limits.lock() = parent.limits.lock().clone();
-    *child.credentials.lock() = parent.credentials.lock().clone();
     child
         .umask
         .store(parent.umask.load(Ordering::Relaxed), Ordering::Relaxed);
     child
-        .nice
-        .store(parent.nice.load(Ordering::Relaxed), Ordering::Relaxed);
-    for (of_child, of_parent) in [
-        (&child.dumpable, &parent.dumpable),
-        (&child.no_new_privileges, &parent.no_new_privileges),
-    ] {
-        of_child.store(of_parent.load(Ordering::Relaxed), Ordering::Relaxed);
-    }
+        .dumpable
+        .store(parent.dumpable.load(Ordering::Relaxed), Ordering::Relaxed);
     *child.signals.lock() = parent.signals.lock().for_child();
     if let Some(address) = id_address {
         let _ = store(&*child.space()?, address, &child.id.to_le_bytes(), reserve);
     }
     let child = Arc::new(child);
-    let Some(task) = sched::fork_task(tables, context, child.clone(), reserve) else {
+    let user = main_thread_of(child.clone());
+    let Some(task) = sched::fork_task(tables, context, user, reserve) else {
         release(&*child.space()?);
         return Err(ENOMEM);
     };
@@ -470,10 +490,11 @@ fn store(
     Ok(())
 }
 
-/// `execve`: replaces the program of the current process. On success the caller's context
-/// starts the new program; on failure nothing has changed.
+/// `execve`: replaces the program of the current process, whose running thread is `thread`. On
+/// success the caller's context starts the new program; on failure nothing has changed.
 pub fn exec(
     process: &Process,
+    thread: &Thread,
     context: &mut UserContext,
     path: &str,
     arguments: Strings,
@@ -481,7 +502,7 @@ pub fn exec(
 ) -> Result<(), Errno> {
     pressure::check()?;
     let cwd = process.cwd.lock().clone();
-    let credentials = process.credentials.lock().clone();
+    let credentials = thread.credentials.lock().clone();
     let image = load_program(&cwd, &credentials, path, arguments, environment)?;
     // From here on nothing can fail: the old program is gone.
     process.note_memory();
@@ -489,7 +510,7 @@ pub fn exec(
     process.dumpable.store(true, Ordering::Relaxed);
     let old = process.space.lock().replace(image.space.clone());
     *process.name.lock() = String::from(path);
-    process.set_command(path.rsplit('/').next().unwrap_or(path));
+    thread.set_name(file_name(path));
     let old_program = core::mem::replace(&mut *process.executable.lock(), image.executable);
     drop(old_program);
     *process.arguments.lock() = image.arguments;
@@ -504,11 +525,13 @@ pub fn exec(
     let closed = process.files.lock().take_close_on_exec();
     drop(closed);
     process.signals.lock().reset_handlers();
+    // It was in the old program's memory.
+    thread.signals.lock().alternate_stack = AlternateStack::default();
     // The effective IDs become the saved ones (`man 2 execve`): the new program may switch
     // back to them, but not to IDs only the old program had kept. Set-user-ID and
     // set-group-ID bits of the file are not honoured yet, so the effective IDs stay.
     {
-        let mut credentials = process.credentials.lock();
+        let mut credentials = thread.credentials.lock();
         credentials.saved_user = credentials.effective_user;
         credentials.saved_group = credentials.effective_group;
     }
@@ -621,7 +644,8 @@ pub fn exit(process: Arc<Process>, exit: Exit) -> ! {
         }
         None => KERNEL_CHILDREN.wake_all(),
     }
-    // The record lives on while the table (a zombie) or the task's `Thread` holds it.
+    // The record lives on while the table (a zombie) or the scheduler's record of the task
+    // holds it.
     drop(process);
     sched::exit_current()
 }
@@ -732,7 +756,7 @@ pub fn stop(process: &Arc<Process>, signal: u8) {
     // Not interruptible: other signals wait until `SIGCONT`; only `SIGKILL` ends a stop.
     process.resumed.wait_until(|| {
         let stopped = process.job.lock().stopped;
-        (!stopped || process.signals.lock().kill_pending()).then_some(())
+        (!stopped || signal::kill_pending(process)).then_some(())
     });
 }
 
@@ -835,6 +859,22 @@ pub fn controlling_tty(process: &Process) -> Option<Arc<Tty>> {
 /// The process with ID `id` (zombies too).
 pub fn find(id: u32) -> Option<Arc<Process>> {
     TABLE.lock().get(&id).cloned()
+}
+
+/// The thread with ID `id`, and its process.
+pub fn find_thread(id: u32) -> Option<UserThread> {
+    let table = TABLE.lock();
+    if let Some(process) = table.get(&id) {
+        return Some(main_thread_of(process.clone()));
+    }
+    table.values().find_map(|process| {
+        let threads = process.threads.lock();
+        let thread = threads.iter().find(|thread| thread.id == id)?;
+        Some(UserThread {
+            process: process.clone(),
+            thread: thread.clone(),
+        })
+    })
 }
 
 /// `setsid`: `process` starts a new session and group, both with its own ID, without a

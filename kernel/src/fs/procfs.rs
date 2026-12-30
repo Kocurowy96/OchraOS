@@ -38,7 +38,9 @@ use crate::memory::MappedFile;
 use crate::pressure;
 use crate::process::{self, Process};
 use crate::sched;
+use crate::signal::{self, Masks};
 use crate::syscall::{ABI_TARGET_RELEASE, SYSTEM_NAME, VERSION};
+use crate::thread;
 use crate::time::{self, NANOSECONDS_PER_SECOND, user_ticks};
 use crate::vfs::{self, InodeRef, Path, anonymous_device, mounts};
 
@@ -138,14 +140,14 @@ fn may_inspect(target: &Process) -> Result<(), Errno> {
     if caller.id == target.id {
         return Ok(());
     }
-    let caller = caller.credentials.lock().clone();
+    let caller = thread::credentials();
     if caller.is_root() {
         return Ok(());
     }
     if !target.dumpable.load(Ordering::Relaxed) {
         return Err(EACCES);
     }
-    let target = target.credentials.lock().clone();
+    let target = target.credentials();
     let user = caller.effective_user;
     let group = caller.effective_group;
     let same_user = [target.user, target.effective_user, target.saved_user]
@@ -187,7 +189,7 @@ impl Subject {
 }
 
 fn owner(process: &Process) -> (u32, u32) {
-    let credentials = process.credentials.lock();
+    let credentials = process.credentials();
     (credentials.effective_user, credentials.effective_group)
 }
 
@@ -372,10 +374,13 @@ impl ProcessDirectory {
             ),
             ProcessKind::Command => synthetic::writable_file(
                 attributes(inode, 0o644, owner),
-                Box::new(move || Ok((subject.find()?.command() + "\n").into_bytes())),
+                {
+                    let subject = subject.clone();
+                    Box::new(move || Ok((subject.find()?.main().name() + "\n").into_bytes()))
+                },
                 Arc::new(move |name| match process::current() {
-                    Some(current) if current.id == target.id => {
-                        current.set_command(&String::from_utf8_lossy(name));
+                    Some(current) if current.id == subject.id => {
+                        current.main().set_name(&String::from_utf8_lossy(name));
                         Ok(())
                     }
                     _ => Err(EINVAL),
@@ -545,12 +550,19 @@ fn stat(process: &Process) -> Result<String, Errno> {
         .map_or(-1, i64::from);
     let start = user_ticks(process.started);
     let (size, resident) = memory_size(process);
-    let [pending, blocked, ignored, caught] = process.signals.lock().masks();
+    let main = process.main();
+    let Masks {
+        pending,
+        blocked,
+        ignored,
+        caught,
+        ..
+    } = signal::masks(process, &main);
     let exit_code = process.exit().map_or(0, |exit| exit.wait_status());
     let mut line = format!(
         "{} ({}) {} {} {} {} {} {}",
         process.id,
-        process.command(),
+        main.name(),
         state,
         process.parent(),
         process.group(),
@@ -571,8 +583,9 @@ fn stat(process: &Process) -> Result<String, Errno> {
         let _ = write!(line, " {}", user_ticks(time));
     }
     // priority, nice, num_threads, itrealvalue
-    let nice = process.nice.load(Ordering::Relaxed);
-    let _ = write!(line, " {} {nice} 1 0", 20 + nice);
+    let nice = main.nice.load(Ordering::Relaxed);
+    let threads = process.with_threads(|threads| threads.len());
+    let _ = write!(line, " {} {nice} {threads} 0", 20 + nice);
     let _ = write!(line, " {start} {size} {}", resident / FRAME_SIZE);
     // rsslim (unlimited), startcode, endcode, startstack, kstkesp, kstkeip: no addresses.
     line.push_str(" 18446744073709551615 0 0 0 0 0");
@@ -588,9 +601,10 @@ fn stat(process: &Process) -> Result<String, Errno> {
 /// `/proc/<pid>/status`: the same, by name.
 fn status(process: &Process) -> Result<String, Errno> {
     let (letter, state) = state(process);
-    let credentials = process.credentials.lock().clone();
+    let credentials = process.credentials();
     let mut text = String::new();
-    let _ = writeln!(text, "Name:\t{}", process.command());
+    let main = process.main();
+    let _ = writeln!(text, "Name:\t{}", main.name());
     let umask = process.umask.load(Ordering::Relaxed);
     let _ = writeln!(text, "Umask:\t{umask:04o}");
     let _ = writeln!(text, "State:\t{letter} ({state})");
@@ -629,13 +643,18 @@ fn status(process: &Process) -> Result<String, Errno> {
         let _ = writeln!(text, "VmSize:\t{:8} kB", size / 1024);
         let _ = writeln!(text, "VmRSS:\t{:8} kB", resident / 1024);
     }
-    text.push_str("Threads:\t1\n");
-    let [pending, blocked, ignored, caught] = process.signals.lock().masks();
-    let _ = writeln!(text, "SigPnd:\t{pending:016x}");
-    text.push_str("ShdPnd:\t0000000000000000\n");
-    let _ = writeln!(text, "SigBlk:\t{blocked:016x}");
-    let _ = writeln!(text, "SigIgn:\t{ignored:016x}");
-    let _ = writeln!(text, "SigCgt:\t{caught:016x}");
+    let threads = process.with_threads(|threads| threads.len());
+    let _ = writeln!(text, "Threads:\t{threads}");
+    let masks = signal::masks(process, &main);
+    for (name, mask) in [
+        ("SigPnd", masks.pending),
+        ("ShdPnd", masks.shared_pending),
+        ("SigBlk", masks.blocked),
+        ("SigIgn", masks.ignored),
+        ("SigCgt", masks.caught),
+    ] {
+        let _ = writeln!(text, "{name}:\t{mask:016x}");
+    }
     Ok(text)
 }
 

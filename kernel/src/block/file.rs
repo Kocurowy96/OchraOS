@@ -185,9 +185,7 @@ impl File for BlockFile {
             BLKROGET => write_user(argument, &i32::from(!device.writable()).to_le_bytes())?,
             BLKFLSBUF => {
                 // Linux asks for CAP_SYS_ADMIN: root, here.
-                let root = crate::process::current()
-                    .is_none_or(|process| process.credentials.lock().is_root());
-                if !root {
+                if !crate::thread::credentials().is_root() {
                     return Err(EACCES);
                 }
                 self.node.cache.drop_pages()?;

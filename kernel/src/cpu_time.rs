@@ -39,6 +39,17 @@ pub struct Reading {
     pub preemptions: u64,
 }
 
+impl Reading {
+    /// Adds what another task used: a process's threads together.
+    pub fn add(&mut self, other: &Self) {
+        self.ran += other.ran;
+        self.user_ticks += other.user_ticks;
+        self.system_ticks += other.system_ticks;
+        self.waits += other.waits;
+        self.preemptions += other.preemptions;
+    }
+}
+
 /// Why a task leaves its CPU.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Leaving {

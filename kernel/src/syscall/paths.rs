@@ -11,7 +11,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 
-use super::{SyscallResult, current, read_string, read_user, write_user};
+use super::{SyscallResult, current, current_thread, read_string, read_user, write_user};
 use crate::errno::{
     EBADF, EEXIST, EFAULT, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, EOPNOTSUPP, EPERM,
     ERANGE, Errno,
@@ -38,9 +38,9 @@ pub fn read_path(address: u64) -> Result<String, Errno> {
     String::from_utf8(path).map_err(|_| ENOENT)
 }
 
-/// The calling process's credentials.
+/// The calling thread's credentials.
 pub fn credentials() -> Result<Credentials, Errno> {
-    Ok(current()?.credentials.lock().clone())
+    Ok(current_thread()?.credentials.lock().clone())
 }
 
 /// The directory a relative path starts from: the current one, or the directory `dirfd`.
@@ -130,7 +130,7 @@ pub fn openat(dirfd: i32, path: u64, open_flags: u64, permissions: u64) -> Sysca
     pressure::check()?;
     let path = read_path(path)?;
     let process = current()?;
-    let credentials = process.credentials.lock().clone();
+    let credentials = credentials()?;
     let (found, created) = if open_flags & O_CREAT != 0 {
         let umask = process.umask.load(core::sync::atomic::Ordering::Relaxed);
         let permissions = permissions as u32 & mode::CHANGEABLE & !umask;
