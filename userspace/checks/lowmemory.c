@@ -4,7 +4,7 @@
 // it: a page that cannot be had kills it (SIGKILL), a syscall that would make the kernel
 // keep more memory fails (ENOMEM, or EAGAIN for too many processes), and the rest of the
 // system goes on. `cargo xtask test lowmemory` runs it from the shell, in the background, and
-// types commands meanwhile: at three points this program waits until the shell has sent it
+// types commands meanwhile: at four points this program waits until the shell has sent it
 // SIGUSR1 (see `shell_must_answer`). Only for OchraOS: nobody wants this on the host.
 //
 // Files on disks are the other way round: their cached pages go when memory is short, and come
@@ -22,9 +22,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -422,6 +425,21 @@ static int fill_one(void) {
     return write(fds[1], data, sizeof data) == sizeof data ? 0 : -1;
 }
 
+// An epoll that watches an eventfd and a timer that is on.
+static int watch_one(void) {
+    int epoll = epoll_create1(0), counter = eventfd(0, 0), timer = timerfd_create(CLOCK_MONOTONIC, 0);
+    if (epoll < 0 || counter < 0 || timer < 0) {
+        return -1;
+    }
+    struct itimerspec soon = {{0, 1000000}, {0, 1000000}};
+    struct epoll_event event = {.events = EPOLLIN};
+    return timerfd_settime(timer, 0, &soon, NULL) < 0 ||
+                   epoll_ctl(epoll, EPOLL_CTL_ADD, counter, &event) < 0 ||
+                   epoll_ctl(epoll, EPOLL_CTL_ADD, timer, &event) < 0
+               ? -1
+               : 0;
+}
+
 // Every second page with other rights, so that no two areas can be merged.
 static int map_one(void) {
     static int number;
@@ -447,6 +465,10 @@ static void fill_pipes(void) {
 
 static void map_many(void) {
     until_no_memory("areas", map_one);
+}
+
+static void watch_many(void) {
+    until_no_memory("epolls with a counter and a timer", watch_one);
 }
 
 static void too_large(void) {
@@ -749,6 +771,152 @@ static void stop_fork_bomb(pid_t bomb) {
     expect("the fork bomb can be stopped", gone);
 }
 
+#define WATCH_LIMIT "/proc/sys/fs/epoll/max_user_watches"
+
+static long watch_limit(void) {
+    char text[32] = {0};
+    int fd = open(WATCH_LIMIT, O_RDONLY);
+    read(fd, text, sizeof text - 1);
+    close(fd);
+    return atol(text);
+}
+
+static int set_watch_limit(const char *text) {
+    int fd = open(WATCH_LIMIT, O_WRONLY);
+    if (fd < 0) {
+        return -1;
+    }
+    long written = write(fd, text, strlen(text));
+    close(fd);
+    return written < 0 ? -1 : 0;
+}
+
+// As user `user`, lets epolls watch `file` under many numbers until the kernel says that it is
+// enough, at most `most` times; returns how often that worked. errno tells how it ended.
+static long watch_as(uid_t user, int file, long most) {
+    if (setuid(user) != 0) {
+        return -1;
+    }
+    int numbers[500];
+    for (int i = 0; i < 500; i++) {
+        numbers[i] = dup(file);
+    }
+    long count = 0;
+    while (count < most) {
+        int epoll = epoll_create1(0);
+        for (int i = 0; i < 500 && count < most; i++, count++) {
+            struct epoll_event event = {.events = EPOLLIN};
+            if (epoll_ctl(epoll, EPOLL_CTL_ADD, numbers[i], &event) != 0) {
+                return count;
+            }
+        }
+    }
+    errno = 0;
+    return count;
+}
+
+// Runs `watch_as` in a child, which then holds the watches until it is killed.
+static pid_t start_watching(uid_t user, int file, long most, long *count, int *error) {
+    int ready[2];
+    pipe(ready);
+    pid_t child = fork();
+    if (child == 0) {
+        long result[2];
+        result[0] = watch_as(user, file, most);
+        result[1] = errno;
+        write(ready[1], result, sizeof result);
+        for (;;) {
+            pause();
+        }
+    }
+    long result[2] = {-1, 0};
+    read(ready[0], result, sizeof result);
+    close(ready[0]);
+    close(ready[1]);
+    *count = result[0];
+    *error = (int)result[1];
+    return child;
+}
+
+static void stop(pid_t child) {
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+}
+
+// How long a key takes from the keyboard's side of a terminal to a program, at the most.
+static long key_us(int master, int slave) {
+    long slowest = 0;
+    for (int i = 0; i < 20; i++) {
+        struct timespec start, end;
+        char key = '\n';
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        write(master, &key, 1);
+        read(slave, &key, 1);
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        long took = (end.tv_sec - start.tv_sec) * 1000000 + (end.tv_nsec - start.tv_nsec) / 1000;
+        slowest = took > slowest ? took : slowest;
+        // What the terminal prints.
+        char echo[8];
+        read(master, echo, sizeof echo);
+    }
+    return slowest;
+}
+
+// Every event of a file goes to every epoll that watches it, so a user may have only so many
+// watches. With all of them on one terminal, that still answers.
+static void watch_the_terminal(void) {
+    long limit = watch_limit(), count, others;
+    int error, other_error;
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    unlockpt(master);
+    int slave = open(ptsname(master), O_RDWR | O_NOCTTY);
+    long before = key_us(master, slave);
+    pid_t child = start_watching(1000, slave, limit + 1, &count, &error);
+    expect("as many watches as a user may have", count == limit && error == ENOSPC);
+    long after = key_us(master, slave);
+    printf("lowmemory: a key takes up to %ld us, and %ld us with %ld watches\n", before, after,
+           count);
+    expect("a terminal answers at once", after < 100000);
+    pid_t other = start_watching(1001, slave, 10, &others, &other_error);
+    expect("another user has their own", others == 10 && other_error == 0);
+    stop(other);
+    stop(child);
+    close(master);
+    close(slave);
+
+    // The same on the terminal that the shell reads.
+    int console = open("/dev/console", O_RDWR | O_NOCTTY);
+    child = start_watching(1000, console, limit + 1, &count, &error);
+    expect("the same on the console", count == limit && error == ENOSPC);
+    shell_must_answer("everybody watches the terminal");
+    stop(child);
+    close(console);
+
+    // Root can change the limit.
+    char text[32];
+    expect("a new limit", set_watch_limit("600\n") == 0 && watch_limit() == 600);
+    int ends[2];
+    pipe(ends);
+    child = start_watching(1000, ends[0], 1000, &count, &error);
+    expect("it counts at once", count == 600 && error == ENOSPC);
+    stop(child);
+    child = start_watching(1000, ends[0], 600, &count, &error);
+    expect("those that are gone do not", count == 600 && error == 0);
+    stop(child);
+    expect("not a number", set_watch_limit("many") == -1 && errno == EINVAL);
+    expect("less than none", set_watch_limit("-1") == -1 && errno == EINVAL);
+    child = fork();
+    if (child == 0) {
+        setuid(1000);
+        _exit(set_watch_limit("700") == -1 && errno == EACCES ? 0 : 1);
+    }
+    int status = 1;
+    waitpid(child, &status, 0);
+    expect("nobody else can", succeeded(status) && watch_limit() == 600);
+    snprintf(text, sizeof text, "%ld", limit);
+    expect("the old limit", set_watch_limit(text) == 0 && watch_limit() == limit);
+}
+
 // As process 1 (`rdinit=/checks/lowmemory`): a child holds some memory, and init asks for more
 // than what is left. It must get as far as its part of the reserve, wait there, and go on when
 // the child ends.
@@ -804,6 +972,7 @@ int main(void) {
     expect("too many pipes: ENOMEM", succeeded(run(pipe_many)));
     expect("too many full pipes: ENOMEM", succeeded(run(fill_pipes)));
     expect("too many areas: ENOMEM", succeeded(run(map_many)));
+    expect("too many epolls: ENOMEM", succeeded(run(watch_many)));
     expect("too many files: ENOMEM", succeeded(run(create_many)));
     expect("a program starts again", succeeded(run(clean_up)));
 
@@ -815,6 +984,7 @@ int main(void) {
     pause_ms(1000);
     shell_must_answer("a fork bomb is running");
     stop_fork_bomb(bomb);
+    watch_the_terminal();
 
     // Nearly nothing left, and somebody asks for more all the time.
     int ready[2];

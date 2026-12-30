@@ -508,10 +508,10 @@ impl Tty {
             signal::send_to_group(group, signal, signal::from_kernel());
         }
         if effects.readable {
-            self.readable.wake_all();
+            self.readable.wake_for(events::READABLE);
         }
         if effects.output_started {
-            self.output_started.wake_all();
+            self.output_started.wake_for(events::WRITABLE);
         }
         taken
     }
@@ -586,7 +586,7 @@ impl Tty {
             })?;
             if let Some(result) = result {
                 if matches!(result, Ok(count) if count > 0) {
-                    self.room.wake_all();
+                    self.room.wake_for(events::WRITABLE);
                 }
                 return result;
             }
@@ -630,19 +630,14 @@ impl Tty {
         let state = self.state.lock();
         if state.hung_up {
             // Linux's `hung_up_tty_poll`: everything at once, so nobody waits.
-            return events::IN
-                | events::OUT
-                | events::ERR
-                | events::HUP
-                | events::RDNORM
-                | events::WRNORM;
+            return events::READABLE | events::WRITABLE | events::ERR | events::HUP;
         }
         let mut ready = 0;
         if state.input_ready() {
-            ready |= events::IN | events::RDNORM;
+            ready |= events::READABLE;
         }
         if !state.output_stopped && self.driver.writable() {
-            ready |= events::OUT | events::WRNORM;
+            ready |= events::WRITABLE;
         }
         ready
     }
@@ -824,7 +819,7 @@ impl Tty {
                     TCOOFF => self.state.lock().output_stopped = true,
                     TCOON => {
                         self.state.lock().output_stopped = false;
-                        self.output_started.wake_all();
+                        self.output_started.wake_for(events::WRITABLE);
                     }
                     // Asking the other side to stop sending: no flow control here.
                     TCIOFF | TCION => {}
@@ -1003,6 +998,10 @@ impl File for TtyFile {
 
     fn ioctl(&self, request: u64, argument: u64) -> Result<u64, Errno> {
         self.tty.ioctl(request, argument)
+    }
+
+    fn can_poll(&self) -> bool {
+        true
     }
 
     fn poll(&self) -> u32 {

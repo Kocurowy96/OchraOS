@@ -473,6 +473,10 @@ impl File for DeviceNode {
         self.device.ioctl(request, argument)
     }
 
+    fn can_poll(&self) -> bool {
+        self.device.can_poll()
+    }
+
     fn poll(&self) -> u32 {
         self.device.poll()
     }

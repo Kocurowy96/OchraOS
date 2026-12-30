@@ -179,9 +179,13 @@ Checklist (the decisions behind it are in `docs/decisions.md`, 2026-12-23):
 - [x] P3b: threads: `clone3`, robust locks and the rest of `futex` without priorities,
       `exit_group`, `execve` from a thread, a real `vfork`, `sigwait`, `/proc/<pid>/task`; tests
       with several threads, also of memory that several CPUs use and change
-- [ ] P4: `epoll`, `eventfd`, `timerfd`, `pidfd`, of the sockets only `socketpair`; python
-      with threads, asyncio, `multiprocessing` (the `fork` method), sqlite3, and chosen modules
-      of CPython's own tests, with the reason for each test left out
+- [ ] P4: what event loops need, then python:
+  - [x] P4a1: `epoll`, `eventfd`, `timerfd`; wait queues that also tell watches
+        (`docs/events.md`)
+  - [ ] P4a2: `pidfd`, `waitid`, process numbers that are used again; of the sockets only
+        `socketpair`
+  - [ ] P4b: python with threads, asyncio, `multiprocessing` (the `fork` method), sqlite3, file
+        locks, and chosen modules of CPython's own tests, with the reason for each test left out
 - [ ] P5: the OOM killer with `oom_score_adj`, `MADV_FREE`; `switch_root` and `root=UUID=` with
       our BusyBox; the "Done when" test
 

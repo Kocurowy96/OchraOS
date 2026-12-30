@@ -30,6 +30,7 @@ use ochra_frame::sync::IrqMutex;
 
 use super::synthetic::{self, Attributes, Contents, Entry, Listing, Maker, MayOpen};
 use crate::block;
+use crate::epoll;
 use crate::errno::{EACCES, EINVAL, ENOENT, ESRCH, Errno};
 use crate::exec::Strings;
 use crate::file::{File, OpenFile, flags, major_minor};
@@ -605,8 +606,9 @@ impl Listing for Descriptors {
     }
 }
 
-/// What a descriptor's link shows: the file's path, `pipe:[inode]` for a pipe, or the
-/// terminal's node for a terminal opened without a path (init's console).
+/// What a descriptor's link shows: the file's path, `pipe:[inode]` for a pipe, what it is for
+/// one that is nowhere in the tree, or the terminal's node for a terminal opened without a path
+/// (init's console).
 fn describe(file: &dyn File) -> String {
     if let Some(path) = file.path() {
         return path.shown_name();
@@ -614,6 +616,9 @@ fn describe(file: &dyn File) -> String {
     let metadata = file.stat();
     if file.pipe().is_some() {
         return format!("pipe:[{}]", metadata.inode);
+    }
+    if let Some(label) = file.label() {
+        return format!("anon_inode:{label}");
     }
     match major_minor(metadata.rdev) {
         (5, 1) => "/dev/console".to_string(),
@@ -968,8 +973,21 @@ fn uptime() -> Result<String, Errno> {
 }
 
 /// `/proc/sys`: settings of the kernel, as files (`sysctl`).
-const SETTINGS: &[(&str, Maker)] = &[("kernel", || {
-    synthetic::directory(attributes(20, 0o555, (0, 0)), Box::new(KERNEL_SETTINGS))
+const SETTINGS: &[(&str, Maker)] = &[
+    ("fs", || {
+        synthetic::directory(attributes(30, 0o555, (0, 0)), Box::new(FILE_SETTINGS))
+    }),
+    ("kernel", || {
+        synthetic::directory(attributes(20, 0o555, (0, 0)), Box::new(KERNEL_SETTINGS))
+    }),
+];
+
+const FILE_SETTINGS: &[(&str, Maker)] = &[("epoll", || {
+    synthetic::directory(attributes(31, 0o555, (0, 0)), Box::new(EPOLL_SETTINGS))
+})];
+
+const EPOLL_SETTINGS: &[(&str, Maker)] = &[("max_user_watches", || {
+    number_file(32, epoll::max_watches, epoll::set_max_watches)
 })];
 
 const KERNEL_SETTINGS: &[(&str, Maker)] = &[
@@ -983,6 +1001,20 @@ const KERNEL_SETTINGS: &[(&str, Maker)] = &[
     }),
     ("version", || system_file(25, || Ok(format!("{VERSION}\n")))),
 ];
+
+/// A number that root can change.
+fn number_file(inode: u64, get: fn() -> u64, set: fn(u64)) -> InodeRef {
+    synthetic::writable_file(
+        attributes(inode, 0o644, (0, 0)),
+        Box::new(move || Ok(format!("{}\n", get()).into_bytes())),
+        Arc::new(move |text| {
+            let text = core::str::from_utf8(text).map_err(|_| EINVAL)?;
+            let number: i64 = text.trim().parse().map_err(|_| EINVAL)?;
+            set(u64::try_from(number).map_err(|_| EINVAL)?);
+            Ok(())
+        }),
+    )
+}
 
 /// A name of the machine: root can write a new one.
 fn name_file(inode: u64, name: &'static hostname::Name) -> InodeRef {

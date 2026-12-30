@@ -29,7 +29,7 @@
 //! "Blocked" task is off the CPU and out of the queue; waking it puts it back in the queue,
 //! and `task::switch_to` makes the next CPU wait until the old one has really left it.
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -43,7 +43,9 @@ use ochra_frame::sync::{IrqMutex, TryMutex, TryMutexGuard};
 use ochra_frame::task::{self, Differences, Task};
 
 use crate::cpu_time::{Leaving, Reading, Stopwatch};
+use crate::epoll::Watch;
 use crate::errno::{ERESTARTSYS, Errno};
+use crate::file::events;
 use crate::process::Process;
 use crate::thread::Thread;
 
@@ -433,21 +435,37 @@ pub fn exit_current() -> ! {
     task::exit_to(next)
 }
 
-/// Tasks waiting for something (data in a pipe, a child to exit…).
+/// Tasks waiting for something (data in a pipe, a child to exit…), and the watches of epolls
+/// that are to hear of it.
 ///
 /// The waiter checks its condition, marks itself sleeping, registers, and checks again
 /// before it blocks; whoever makes the condition true does so *before* calling
-/// [`WaitQueue::wake_all`]. So a wake-up can never fall between the check and the block,
-/// and a registration is never used up while the task is not yet sleeping (see
-/// [`wait_any`]).
+/// [`WaitQueue::wake_all`]. So a wake-up can never fall between the check and the block
+/// (see [`wait_any`]).
+///
+/// A wake-up may come from an interrupt handler, and from within another one (a file wakes an
+/// epoll, which wakes the epoll that watches it). So it only looks at what is in the queue,
+/// under the queue's lock: it allocates nothing, and it neither takes nor drops a reference to
+/// a task or a watch, whose end may be work (a task's kernel stack is unmapped on every CPU).
+/// Whoever put something into a queue takes it out, and once that is done, no wake-up is using
+/// it any more: `docs/events.md`.
 pub struct WaitQueue {
-    waiters: IrqMutex<Vec<Arc<Task>>>,
+    waiting: IrqMutex<Waiting>,
+}
+
+struct Waiting {
+    tasks: Vec<Arc<Task>>,
+    /// By their addresses: a file can have very many, and each is to be found quickly.
+    watches: BTreeMap<usize, Arc<Watch>>,
 }
 
 impl WaitQueue {
     pub const fn new() -> Self {
         Self {
-            waiters: IrqMutex::new(Vec::new()),
+            waiting: IrqMutex::new(Waiting {
+                tasks: Vec::new(),
+                watches: BTreeMap::new(),
+            }),
         }
     }
 
@@ -461,7 +479,7 @@ impl WaitQueue {
             let current = task::current().expect("only tasks wait");
             // Sleeping *before* registering: see `wait_any`.
             prepare_sleep(&current);
-            self.waiters.lock().push(current.clone());
+            self.register(&current);
             if let Some(value) = ready() {
                 cancel_sleep(&current);
                 self.remove(&current);
@@ -485,24 +503,46 @@ impl WaitQueue {
     }
 
     fn register(&self, task: &Arc<Task>) {
-        self.waiters.lock().push(task.clone());
+        self.waiting.lock().tasks.push(task.clone());
     }
 
-    /// Wakes every waiter.
+    /// Wakes every waiter: anything may have changed.
     pub fn wake_all(&self) {
-        let waiters = core::mem::take(&mut *self.waiters.lock());
-        for waiter in &waiters {
-            wake(waiter);
+        self.wake_for(events::ANY);
+    }
+
+    /// Wakes every waiter because of `events`, as `poll` calls them. The tasks look for
+    /// themselves; a watch hears of it only if it asked for one of these.
+    pub fn wake_for(&self, events: u32) {
+        let waiting = self.waiting.lock();
+        for task in &waiting.tasks {
+            wake(task);
+        }
+        for watch in waiting.watches.values() {
+            watch.notify(events);
         }
     }
 
     fn remove(&self, task: &Arc<Task>) {
-        let mut waiters = self.waiters.lock();
-        waiters.retain(|waiter| !Arc::ptr_eq(waiter, task));
-        if waiters.is_empty() {
-            // As after `wake_all`: an empty queue keeps no memory.
-            *waiters = Vec::new();
+        let mut waiting = self.waiting.lock();
+        waiting.tasks.retain(|waiter| !Arc::ptr_eq(waiter, task));
+        if waiting.tasks.is_empty() {
+            // An empty queue keeps no memory.
+            waiting.tasks = Vec::new();
         }
+    }
+
+    /// From now on `watch` hears of every wake-up, until [`remove_watch`](Self::remove_watch).
+    pub fn add_watch(&self, watch: &Arc<Watch>) {
+        let mut waiting = self.waiting.lock();
+        waiting.watches.insert(watch.address(), watch.clone());
+    }
+
+    /// Takes `watch` out. When this returns, no wake-up is telling it anything, nor will.
+    pub fn remove_watch(&self, watch: &Arc<Watch>) {
+        let removed = self.waiting.lock().watches.remove(&watch.address());
+        // Outside the lock, and never the last one: the caller has one too.
+        drop(removed);
     }
 }
 
@@ -513,12 +553,12 @@ impl WaitQueue {
 /// while the registration goes on is never lost: either `ready` sees it, or the event's
 /// `wake_all` finds the task in its queue and cancels the sleep.
 ///
-/// It is marked sleeping *before* it registers. `wake_all` takes the task out of the queue
-/// whatever its state, and waking a task that is not sleeping does nothing; so a wake-up
-/// that came between registering and `prepare_sleep` (from another CPU, or while the task
-/// was preempted) used the registration up for nothing. Where the condition can be taken
-/// back by someone else before `ready` runs (a lock another task grabs), the task then slept
-/// with no registration left to wake it.
+/// It stays registered until it takes itself out, however often it is woken: where the
+/// condition can be taken back by someone else before `ready` runs (a lock another task
+/// grabs), the next wake-up finds it, too.
+///
+/// `ready` may itself wait for something else (a [`Mutex`]). The task then comes back from it
+/// awake, so it does not block here but looks once more.
 pub fn wait_any<T>(queues: &[&WaitQueue], mut ready: impl FnMut() -> Option<T>) -> T {
     let current = task::current().expect("only tasks wait");
     loop {

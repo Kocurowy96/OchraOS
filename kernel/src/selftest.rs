@@ -27,6 +27,8 @@ compile_error!("the `selftest` feature must never be enabled in a release build"
 #[cfg(feature = "selftest")]
 mod cow;
 #[cfg(feature = "selftest")]
+mod events;
+#[cfg(feature = "selftest")]
 mod ext4;
 #[cfg(feature = "selftest")]
 mod locks;
@@ -617,6 +619,7 @@ pub fn spawn_tasks() {
     spawn_user_program("hello");
     storage::spawn_readers();
     locks::spawn_tasks();
+    events::spawn_tasks();
     cow::spawn_tasks();
 }
 
@@ -670,6 +673,7 @@ pub fn tasks_finished() -> bool {
     return TASKS_DONE.load(core::sync::atomic::Ordering::Acquire) == 2
         && storage::readers_finished()
         && locks::finished()
+        && events::finished()
         && cow::finished()
         && !USER_TESTS_RUNNING.load(core::sync::atomic::Ordering::Acquire);
     #[cfg(not(feature = "selftest"))]

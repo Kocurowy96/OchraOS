@@ -222,6 +222,7 @@ const CASES: &[Case] = &[
             "self-test disk reader 3: 40 reads checked",
             "self-test disk interrupts: ok",
             "self-test lock contention: ok",
+            "self-test epoll: ok",
             // The keys typed on the console came by interrupt.
             "ttyS0: first input interrupt",
             "boot finished, idling",
@@ -425,11 +426,13 @@ const CASES: &[Case] = &[
             "Out of memory: Killed process",
             "lowmemory: a fork bomb is running, shell?",
             "shell answers 42 beside the bomb",
+            "lowmemory: everybody watches the terminal, shell?",
+            "shell answers 45 while watched",
             "lowmemory: memory is short, shell?",
             "shell answers 43 without memory",
             "lowmemory: it is over, shell?",
             "shell answers 44 as before",
-            "lowmemory: all 37 checks passed",
+            "lowmemory: all 50 checks passed",
         ],
         anywhere: &["boot finished, idling"],
     },
@@ -450,9 +453,10 @@ const CASES: &[Case] = &[
             "init: starting a shell",
             "Out of memory: Killed process",
             "shell answers 42 beside the bomb",
+            "shell answers 45 while watched",
             "shell answers 43 without memory",
             "shell answers 44 as before",
-            "lowmemory: all 57 checks passed",
+            "lowmemory: all 70 checks passed",
         ],
         anywhere: &["boot finished, idling"],
     },
@@ -680,6 +684,11 @@ const LOW_MEMORY: &[Keys] = &[
         keys: "echo shell answers $((6 * 7)) beside the bomb; kill -USR1 $check\r",
     },
     Keys {
+        after: "everybody watches the terminal, shell?",
+        delay: NOW,
+        keys: "echo shell answers $((6 * 7 + 3)) while watched; kill -USR1 $check\r",
+    },
+    Keys {
         after: "memory is short, shell?",
         delay: NOW,
         keys: "echo shell answers $((6 * 7 + 1)) without memory; kill -USR1 $check\r",
@@ -802,6 +811,10 @@ const ROOT_WRITTEN: &str = "rootnvme";
 /// Generous, so the test also passes without KVM (CI has it, a contributor's machine may not).
 const BOOT_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// A boot that takes longer gets a warning: tests that are added should not bring it near the
+/// limit without anyone noticing.
+const LONG_BOOT: Duration = Duration::from_secs(60);
+
 /// How long to keep reading after a final line, to catch the rest of a panic message.
 const DRAIN_TIME: Duration = Duration::from_millis(500);
 
@@ -899,7 +912,9 @@ pub fn run(selection: &Selection) -> Result<()> {
             step(&format!("test {}: booting{suffix}", case.name));
             let typing = TYPING.iter().find(|typing| typing.case == case.name);
             disks.refresh()?;
+            let started = Instant::now();
             let (log, qemu_errors) = boot(&image, &disks, case.qemu_args, typing)?;
+            let took = started.elapsed();
             std::fs::write(build_dir()?.join(format!("test-{}.log", case.name)), &log)?;
             kernel_addresses.extend(kernel_virtual_address(&log));
 
@@ -914,7 +929,13 @@ pub fn run(selection: &Selection) -> Result<()> {
             .and_then(|()| disks.check_filesystems(case.command_line.contains(WRITE_CHECKS)));
             match check(case, &log).and(disk.map_err(|problem| format!("disk image: {problem}"))) {
                 Ok(()) => {
-                    eprintln!("    ok");
+                    eprintln!("    ok ({} s)", took.as_secs());
+                    if took > LONG_BOOT {
+                        eprintln!(
+                            "    warning: that is close to the limit of {} s",
+                            BOOT_TIMEOUT.as_secs()
+                        );
+                    }
                     passed += 1;
                 }
                 Err(problem) => {

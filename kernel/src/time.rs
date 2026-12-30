@@ -116,6 +116,11 @@ pub fn realtime() -> u64 {
     WALL_AT_BOOT.load(Ordering::Relaxed) + monotonic()
 }
 
+/// What the wall clock showed when the monotonic clock was at 0.
+pub fn boot_time() -> u64 {
+    WALL_AT_BOOT.load(Ordering::Relaxed)
+}
+
 /// Whether the monotonic clock has nanosecond steps (TSC) rather than ticks.
 pub fn precise() -> bool {
     TSC_AT_BOOT.load(Ordering::Relaxed) != 0

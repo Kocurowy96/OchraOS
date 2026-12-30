@@ -100,7 +100,7 @@ pub fn timer_create(clock: u64, event: u64, id: u64) -> SyscallResult {
     let process = current()?;
     let id_of_clock = clock_id(clock)?;
     let zero = match id_of_clock {
-        ClockId::Real => time::realtime().saturating_sub(time::monotonic()),
+        ClockId::Real => time::boot_time(),
         _ => 0,
     };
     let mut threads = timers::Threads::default();
@@ -154,7 +154,7 @@ pub fn timer_create(clock: u64, event: u64, id: u64) -> SyscallResult {
 }
 
 /// Writes a `struct itimerspec`: the interval, then the time left.
-fn write_setting(address: u64, setting: Setting) -> Result<(), Errno> {
+pub(super) fn write_setting(address: u64, setting: Setting) -> Result<(), Errno> {
     write_user(address, &timespec(setting.interval))?;
     write_user(address + 16, &timespec(setting.first))
 }

@@ -4,6 +4,9 @@ Short record of what was decided and why. Newest first.
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| 2026-12-30 | A wake-up only borrows the tasks and watches in a queue, under the queue's lock: it takes no reference, drops none and does not allocate | wake-ups come from interrupt handlers and from under other locks; whoever drops the last reference has to free the thing, and freeing a task waits for all CPUs (`docs/events.md`) |
+| 2026-12-30 | `epoll` has Linux's limits: five on top of each other, 500, 100, 50 and 10 ways through two to five of them, and `max_user_watches` for each user, whose default is a 25th of the memory but, unlike Linux's, at most 65536 | one event goes all the ways at once with interrupts off; with Linux's default a user of a machine with much memory could make every key on a shared terminal take a very long time |
+| 2026-12-30 | `EPOLLEXCLUSIVE` is accepted, but everyone is woken | Linux promises only that at least one is; waking fewer is an optimisation for servers with many processes on one socket |
 | 2026-12-30 | `clone` and `clone3` make either a thread (which shares everything) or a process (which shares nothing, or only its memory); for other mixtures of flags the answer is `EINVAL`, with a line in the debug log | processes and threads are different records here; C libraries and language runtimes use nothing else, and a program that is told no can take another way, which one that shares less than it believes cannot |
 | 2026-12-30 | Ending, stopping and `execve` are orders that each thread carries out itself on its way back to user mode; nobody ends or stops a thread from outside | a thread may hold locks or be in the middle of a change; at that one place it holds nothing |
 | 2026-12-30 | If the last thread ends with `exit`, its status is that of the process, not the main thread's | new versions of Linux do so (seen on 7.3); older ones took the main thread's, so the tests do not depend on it |

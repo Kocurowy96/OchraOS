@@ -61,6 +61,13 @@ struct PipeState {
     writers_ever: u64,
 }
 
+impl PipeState {
+    /// Whether there is room for every write that must go in whole.
+    fn takes_small_write(&self) -> bool {
+        self.capacity - self.buffer.length >= PIPE_BUF
+    }
+}
+
 /// The bytes in a pipe, in frames of their own rather than on the kernel heap: with many full
 /// pipes they are a lot of memory, which a program must not take from the kernel's reserve.
 #[derive(Default)]
@@ -285,15 +292,15 @@ impl PipeEnd {
         let mut ready = 0;
         if self.reads {
             if state.buffer.length > 0 {
-                ready |= events::IN | events::RDNORM;
+                ready |= events::READABLE;
             }
             if state.writers == 0 && self.expects_after != Some(state.writers_ever) {
                 ready |= events::HUP;
             }
         }
         if self.writes {
-            if state.capacity - state.buffer.length >= PIPE_BUF {
-                ready |= events::OUT | events::WRNORM;
+            if state.takes_small_write() {
+                ready |= events::WRITABLE;
             }
             if state.readers == 0 {
                 ready |= events::ERR;
@@ -312,9 +319,11 @@ impl File for PipeEnd {
             return Ok(0);
         }
         let pipe = &self.pipe;
+        let mut was_full = false;
         let result = pipe.readable.wait_interruptible(|| {
             let mut state = pipe.state.lock();
             if state.buffer.length > 0 {
+                was_full = !state.takes_small_write();
                 Some(Ok(state.buffer.pop(buffer)))
             } else if state.writers == 0 {
                 Some(Ok(0))
@@ -324,8 +333,9 @@ impl File for PipeEnd {
                 None
             }
         })?;
-        if matches!(result, Ok(count) if count > 0) {
-            pipe.writable.wake_all();
+        // Only then does anyone wait for room. An epoll with `EPOLLET` can tell the difference.
+        if was_full {
+            pipe.writable.wake_for(events::WRITABLE);
         }
         result
     }
@@ -366,7 +376,7 @@ impl File for PipeEnd {
             match step.and_then(|step| step) {
                 Ok(count) => {
                     written += count;
-                    pipe.readable.wake_all();
+                    pipe.readable.wake_for(events::READABLE);
                 }
                 // What was written before counts; the error shows on the next call.
                 Err(_) if written > 0 => break,
@@ -393,6 +403,10 @@ impl File for PipeEnd {
         let length = self.pipe.state.lock().buffer.length as u32;
         write_user(argument, &length.to_le_bytes())?;
         Ok(0)
+    }
+
+    fn can_poll(&self) -> bool {
+        true
     }
 
     fn poll(&self) -> u32 {

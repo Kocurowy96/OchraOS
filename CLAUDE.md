@@ -146,6 +146,8 @@ the machine needed a reboot. On the owner's machine:
 - `docs/erofs.md` — EROFS: the format in short, LZ4, what is refused, tests
 - `docs/memory.md` — pages on demand, copy-on-write, running out of memory; OOM killer,
   `ochra-oomd`, ideas from macOS (plan)
+- `docs/events.md` — wait queues, `epoll`, `eventfd`, `timerfd`: who frees a watch, lock order,
+  limits
 - `docs/processes.md` — starting programs, futexes, signals, timers, CPU time, limits
 - `docs/decisions.md` — log of design decisions
 - `CONTRIBUTING.md` — DCO, AI-assisted contributions, code style

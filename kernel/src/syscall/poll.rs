@@ -13,7 +13,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{SyscallResult, current, current_thread, read_user, write_user};
-use crate::errno::{EBADF, EINVAL, ERESTARTNOHAND, Errno};
+use crate::errno::{EBADF, EINTR, EINVAL, ERESTARTNOHAND, Errno};
 use crate::file::{MAX_DESCRIPTORS, OpenFile, events};
 use crate::limits::{self, Resource};
 use crate::pressure;
@@ -22,22 +22,23 @@ use crate::signal;
 use crate::time::{self, NANOSECONDS_PER_SECOND};
 
 /// The size of a signal set (`sigsetsize`).
-const SET_SIZE: u64 = 8;
+pub(super) const SET_SIZE: u64 = 8;
 
 /// When to give up: never (`None`), or at this monotonic time (now, for a zero timeout:
 /// check once).
-type Deadline = Option<u64>;
+pub(super) type Deadline = Option<u64>;
 
-fn deadline_after(nanoseconds: u64) -> Deadline {
+pub(super) fn deadline_after(nanoseconds: u64) -> Deadline {
     Some(time::monotonic().saturating_add(nanoseconds))
 }
 
-/// Waits until `check` counts something ready, the deadline passes (0) or a signal comes
-/// (`ERESTARTNOHAND`). `files` are the files `check` looks at.
-fn wait_for_events(
+/// Waits until `check` counts something ready or fails, the deadline passes (0) or a signal
+/// comes (`interrupted`). `files` are the files `check` looks at.
+pub(super) fn wait_for_events(
     files: &[Arc<OpenFile>],
     deadline: Deadline,
-    mut check: impl FnMut() -> usize,
+    interrupted: Errno,
+    mut check: impl FnMut() -> Result<usize, Errno>,
 ) -> Result<usize, Errno> {
     let mut queues: Vec<&WaitQueue> = Vec::new();
     for file in files {
@@ -47,24 +48,27 @@ fn wait_for_events(
         queues.push(time::ticks_queue());
     }
     sched::wait_any(&queues, || {
-        let count = check();
-        if count > 0 {
-            return Some(Ok(count));
+        let result = check();
+        if result != Ok(0) {
+            return Some(result);
         }
         if deadline.is_some_and(|deadline| time::monotonic() >= deadline) {
             return Some(Ok(0));
         }
         if signal::interrupted() {
-            return Some(Err(ERESTARTNOHAND));
+            return Some(Err(interrupted));
         }
         None
     })
 }
 
-/// Runs `wait` with the signal mask at `mask` (`ppoll`, `pselect6`): `mask` 0 keeps the
-/// current one. If a signal interrupted the wait, the old mask comes back only after its
+/// Runs `wait` with the signal mask at `mask` (`ppoll`, `pselect6`, `epoll_pwait`): `mask` 0
+/// keeps the current one. If a signal interrupted the wait, the old mask comes back only after its
 /// handler (as `rt_sigsuspend`), so a signal unblocked just for the wait is delivered.
-fn with_mask(mask: u64, wait: impl FnOnce() -> Result<usize, Errno>) -> Result<usize, Errno> {
+pub(super) fn with_mask(
+    mask: u64,
+    wait: impl FnOnce() -> Result<usize, Errno>,
+) -> Result<usize, Errno> {
     if mask == 0 {
         return wait();
     }
@@ -75,7 +79,7 @@ fn with_mask(mask: u64, wait: impl FnOnce() -> Result<usize, Errno>) -> Result<u
     thread.signals.lock().set_temporary_mask(mask);
     signal::pass_on(&*current()?, &thread);
     let result = wait();
-    if result != Err(ERESTARTNOHAND) {
+    if !matches!(result, Err(ERESTARTNOHAND | EINTR)) {
         thread.signals.lock().restore_mask();
     }
     result
@@ -84,7 +88,7 @@ fn with_mask(mask: u64, wait: impl FnOnce() -> Result<usize, Errno>) -> Result<u
 /// Reads a `struct timespec` (or a `struct timeval`, with `unit` 1000 for microseconds) as
 /// nanoseconds; `EINVAL` if negative. Out-of-range fractions carry over, as Linux's
 /// `select` does.
-fn read_time(address: u64, unit: u64) -> Result<u64, Errno> {
+pub(super) fn read_time(address: u64, unit: u64) -> Result<u64, Errno> {
     let mut bytes = [0; 16];
     read_user(&mut bytes, address)?;
     let seconds = i64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
@@ -152,7 +156,7 @@ fn do_poll(address: u64, count: u64, deadline: Deadline) -> Result<usize, Errno>
         .collect();
     let open: Vec<Arc<OpenFile>> = files.iter().flatten().cloned().collect();
     let mut answers = vec![0u32; count];
-    let ready = wait_for_events(&open, deadline, || {
+    let ready = wait_for_events(&open, deadline, ERESTARTNOHAND, || {
         let mut ready = 0;
         for (index, (&(fd, wanted), file)) in entries.iter().zip(&files).enumerate() {
             answers[index] = match file {
@@ -165,7 +169,7 @@ fn do_poll(address: u64, count: u64, deadline: Deadline) -> Result<usize, Errno>
                 ready += 1;
             }
         }
-        ready
+        Ok(ready)
     })?;
     for (entry, answer) in bytes
         .as_chunks_mut::<POLLFD_SIZE>()
@@ -265,7 +269,7 @@ fn do_select(count: u64, addresses: [u64; 3], deadline: Deadline) -> Result<usiz
         write: vec![0; words],
         except: vec![0; words],
     };
-    let ready = wait_for_events(&open, deadline, || {
+    let ready = wait_for_events(&open, deadline, ERESTARTNOHAND, || {
         let mut ready = 0;
         for set in [&mut found.read, &mut found.write, &mut found.except] {
             set.fill(0);
@@ -284,7 +288,7 @@ fn do_select(count: u64, addresses: [u64; 3], deadline: Deadline) -> Result<usiz
                 }
             }
         }
-        ready
+        Ok(ready)
     })?;
     write_set(addresses[0], &found.read)?;
     write_set(addresses[1], &found.write)?;

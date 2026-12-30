@@ -5,7 +5,8 @@
 //! Every process has its timers in a [`Timers`] table. Most count real time. Those also stand
 //! in one queue for the whole system, ordered by when they are due, so that a timer tick only
 //! has to compare the clock with one number. When something is due, the tick wakes a kernel
-//! task, and that sends the signals: the interrupt handler itself stays short.
+//! task, and that sends the signals: the interrupt handler itself stays short. The timers
+//! behind descriptors (`crate::timerfd`) wait in the same queue.
 //!
 //! The others count the CPU time of their process, which passes only while it runs. The tick
 //! that interrupts it checks them.
@@ -25,6 +26,7 @@ use crate::sched::{self, WaitQueue};
 use crate::signal::{self, Info, SIGALRM, SIGPROF, SIGVTALRM, Sent};
 use crate::thread::Thread;
 use crate::time;
+use crate::timerfd::TimerFile;
 
 /// What a timer measures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,9 +98,22 @@ pub struct Timers {
     next_id: i32,
 }
 
-/// The timers on real time that are on, the one due first in front: when it is due, the ID of
-/// its process (which only makes the key unique), and which one.
-type Queue = BTreeMap<(u64, u32, Key), Weak<Process>>;
+/// The timers on real time that are on, by when they are due and what makes them unique.
+type Queue = BTreeMap<(u64, Id), Owner>;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Id {
+    /// The process's ID, and which of its timers.
+    Signal(u32, Key),
+    /// The number of a [`TimerFile`].
+    File(u64),
+}
+
+/// Whom to tell.
+enum Owner {
+    Process(Weak<Process>, Key),
+    File(Weak<TimerFile>),
+}
 
 static QUEUE: IrqMutex<Queue> = IrqMutex::new(BTreeMap::new());
 /// When the first in the queue is due, for the tick.
@@ -128,24 +143,33 @@ fn something_due() -> bool {
 fn ring() -> ! {
     loop {
         DUE.wait_until(|| something_due().then_some(()));
-        while let Some((key, process)) = take_due() {
-            if let Some(process) = process.upgrade() {
-                expire(&process, key);
+        while let Some((due, owner)) = take_due() {
+            match owner {
+                Owner::Process(process, key) => {
+                    if let Some(process) = process.upgrade() {
+                        expire(&process, key);
+                    }
+                }
+                Owner::File(timer) => {
+                    if let Some(timer) = timer.upgrade() {
+                        timer.ring(due);
+                    }
+                }
             }
         }
     }
 }
 
-/// Takes the first timer out of the queue, if it is due.
-fn take_due() -> Option<(Key, Weak<Process>)> {
+/// Takes the first timer out of the queue, if it is due; returns since when.
+fn take_due() -> Option<(u64, Owner)> {
     let mut queue = QUEUE.lock();
     let first = queue.first_entry()?;
     if first.key().0 > time::monotonic() {
         return None;
     }
-    let ((_, _, key), process) = first.remove_entry();
+    let ((due, _), owner) = first.remove_entry();
     set_next(&queue);
-    Some((key, process))
+    Some((due, owner))
 }
 
 fn set_next(queue: &Queue) {
@@ -153,17 +177,35 @@ fn set_next(queue: &Queue) {
     NEXT.store(next, Ordering::Relaxed);
 }
 
-/// Puts timer `key` of `process` into the queue, or takes it out.
-fn enqueue(process: &Arc<Process>, key: Key, due: u64) {
+fn insert(due: u64, id: Id, owner: Owner) {
     let mut queue = QUEUE.lock();
-    queue.insert((due, process.id, key), Arc::downgrade(process));
+    queue.insert((due, id), owner);
     set_next(&queue);
 }
 
-fn dequeue(process: &Process, key: Key, due: u64) {
+fn remove(due: u64, id: Id) {
     let mut queue = QUEUE.lock();
-    queue.remove(&(due, process.id, key));
+    queue.remove(&(due, id));
     set_next(&queue);
+}
+
+/// Puts timer `key` of `process` into the queue, or takes it out.
+fn enqueue(process: &Arc<Process>, key: Key, due: u64) {
+    let owner = Owner::Process(Arc::downgrade(process), key);
+    insert(due, Id::Signal(process.id, key), owner);
+}
+
+fn dequeue(process: &Process, key: Key, due: u64) {
+    remove(due, Id::Signal(process.id, key));
+}
+
+/// The same for the timer behind a descriptor with number `id`.
+pub fn enqueue_file(id: u64, due: u64, timer: &Weak<TimerFile>) {
+    insert(due, Id::File(id), Owner::File(timer.clone()));
+}
+
+pub fn dequeue_file(id: u64, due: u64) {
+    remove(due, Id::File(id));
 }
 
 /// Checks the timers of the running process that count its CPU time. In the timer interrupt.

@@ -60,7 +60,7 @@ impl Output {
             count
         };
         if count > 0 {
-            self.readable.wake_all();
+            self.readable.wake_for(events::READABLE);
         }
         count
     }
@@ -83,7 +83,7 @@ impl Driver for SlaveDriver {
             }
             buffer.extend(data);
             drop(buffer);
-            output.readable.wake_all();
+            output.readable.wake_for(events::READABLE);
             return Ok(());
         }
         let mut rest = data;
@@ -197,13 +197,13 @@ impl Master {
         let pty = &self.pty;
         let mut ready = 0;
         if !pty.output.buffer.lock().is_empty() {
-            ready |= events::IN | events::RDNORM;
+            ready |= events::READABLE;
         }
         if pty.slave.all_closed() {
             ready |= events::HUP;
         }
         if pty.slave.has_room() {
-            ready |= events::OUT | events::WRNORM;
+            ready |= events::WRITABLE;
         }
         ready
     }
@@ -291,7 +291,7 @@ impl File for Master {
             }
             nonblocking.then_some(Err(EAGAIN))
         })??;
-        output.room.wake_all();
+        output.room.wake_for(events::WRITABLE);
         Ok(count)
     }
 
@@ -325,6 +325,10 @@ impl File for Master {
 
     fn ioctl(&self, request: u64, argument: u64) -> Result<u64, Errno> {
         Master::ioctl(self, request, argument)
+    }
+
+    fn can_poll(&self) -> bool {
+        true
     }
 
     fn poll(&self) -> u32 {

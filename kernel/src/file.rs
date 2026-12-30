@@ -9,19 +9,25 @@
 //!   `OpenFile`, plus its own "close on exec" flag.
 //!
 //! A file is closed for real when the last descriptor referring to it, in any process, is
-//! closed: then its `Arc` is dropped (a pipe end, for example, then tells the other end).
+//! closed: then its `Arc` is dropped (a pipe end, for example, then tells the other end). The
+//! epolls that watch it forget it then, too.
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use ochra_frame::sync::IrqMutex;
+
+use crate::epoll::{self, Epoll, Watch};
 use crate::errno::{
     EBADF, EINVAL, EMFILE, ENODEV, ENOSPC, ENOTDIR, ENOTTY, EOPNOTSUPP, ESPIPE, Errno,
 };
 use crate::pipe::Pipe;
 use crate::pressure;
 use crate::sched::WaitQueue;
+use crate::timerfd::TimerFile;
 use crate::vfs::{Credentials, InodeRef, Metadata, NewNode, Path, mode};
 
 /// Open flags (`include/uapi/asm-generic/fcntl.h`), in octal as there.
@@ -70,10 +76,15 @@ pub trait File: Send + Sync {
     /// What `poll` would report now (`events::*`). Files that never block (regular files,
     /// `/dev/null`) are always readable and writable.
     fn poll(&self) -> u32 {
-        events::IN | events::RDNORM | events::OUT | events::WRNORM
+        events::READABLE | events::WRITABLE
     }
 
-    /// The queues woken when [`poll`](Self::poll)'s answer may change.
+    /// Whether it makes sense to wait for this file, so that an epoll takes it.
+    fn can_poll(&self) -> bool {
+        false
+    }
+
+    /// The queues woken when [`poll`](Self::poll)'s answer may change: always the same ones.
     fn wait_queues<'a>(&'a self, _queues: &mut Vec<&'a WaitQueue>) {}
 
     /// Whether writes go to the end of the file (`O_APPEND`).
@@ -92,6 +103,22 @@ pub trait File: Send + Sync {
 
     /// For one end of a pipe or FIFO: the pipe.
     fn pipe(&self) -> Option<&Arc<Pipe>> {
+        None
+    }
+
+    /// For an epoll: that.
+    fn epoll(&self) -> Option<&Epoll> {
+        None
+    }
+
+    /// For a timer (`timerfd_create`): that.
+    fn timer(&self) -> Option<&TimerFile> {
+        None
+    }
+
+    /// What it is, for a file that is nowhere in the tree and has no number of its own
+    /// (`anon_inode:[eventfd]` in `/proc/<pid>/fd`).
+    fn label(&self) -> Option<&'static str> {
         None
     }
 
@@ -181,6 +208,13 @@ pub mod events {
     pub const NVAL: u32 = 0x20;
     pub const RDNORM: u32 = 0x40;
     pub const WRNORM: u32 = 0x100;
+
+    /// What a file says of itself when there is something to read, and when there is room to
+    /// write.
+    pub const READABLE: u32 = IN | RDNORM;
+    pub const WRITABLE: u32 = OUT | WRNORM;
+    /// All of them: anything may have changed.
+    pub const ANY: u32 = u32::MAX;
 }
 
 /// The metadata of a file that is not in any filesystem (a pipe, the console before
@@ -196,6 +230,15 @@ pub fn anonymous_metadata(mode: u32, rdev: u64, device: u64, inode: u64) -> Meta
     }
 }
 
+/// The metadata of a file that is not in the tree and has nothing of its own to tell (an epoll, an
+/// eventfd…): they all show the same inode, as on Linux.
+pub fn nameless_metadata() -> Metadata {
+    /// The device number of the internal filesystem of them, as Linux's `anon_inodefs`.
+    const DEVICE: u64 = 0x0e;
+    const INODE: u64 = 1;
+    anonymous_metadata(0o600, 0, DEVICE, INODE)
+}
+
 /// The device a character device node stands for, by its number (Linux's numbers,
 /// `Documentation/admin-guide/devices.txt`), opened with `open_flags`; `ENXIO` for one that
 /// does not exist.
@@ -204,7 +247,7 @@ pub fn open_device(rdev: u64, open_flags: u32) -> Result<Arc<dyn File>, Errno> {
         (1, 3) => Ok(Arc::new(Null)),
         (1, 5) => Ok(Arc::new(Zero { full: false })),
         (1, 7) => Ok(Arc::new(Zero { full: true })),
-        (1, 8 | 9) => Ok(Arc::new(Random)),
+        (1, minor @ (8 | 9)) => Ok(Arc::new(Random { random: minor == 8 })),
         (major, minor) => crate::tty::open_device(major, minor, open_flags),
     }
 }
@@ -255,6 +298,14 @@ pub struct OpenFile {
     status: AtomicU32,
     /// The other flags it was opened with, only to be shown (`F_GETFL`).
     opened_with: u32,
+    /// The epolls' watches on it, by their addresses.
+    pub watches: IrqMutex<BTreeMap<usize, Arc<Watch>>>,
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        epoll::file_closed(self);
+    }
 }
 
 /// A place in the tree and nothing more: a file opened with `O_PATH`.
@@ -289,6 +340,7 @@ impl OpenFile {
             file,
             status: AtomicU32::new(opened_with & O_NONBLOCK),
             opened_with: opened_with & !(FORGOTTEN | ELSEWHERE),
+            watches: IrqMutex::new(BTreeMap::new()),
         })
     }
 
@@ -567,9 +619,18 @@ impl File for Zero {
 /// `/dev/random` and `/dev/urandom`: the kernel's random generator, as `getrandom` (since
 /// Linux 5.6 both never block once the generator is seeded). Writes are taken and ignored:
 /// Linux mixes them in without crediting entropy.
-struct Random;
+struct Random {
+    /// `/dev/random`, not `/dev/urandom`.
+    random: bool,
+}
 
 impl File for Random {
+    /// The generator is ready before any program runs, so there is nothing to wait for; but
+    /// `/dev/random` can be waited for, as on Linux.
+    fn can_poll(&self) -> bool {
+        self.random
+    }
+
     fn stat(&self) -> Metadata {
         anonymous_metadata(mode::CHARACTER_DEVICE | 0o666, device(1, 9), 0, 0)
     }

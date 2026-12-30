@@ -9,6 +9,7 @@
 mod attributes;
 mod clone;
 mod credentials;
+mod events;
 mod files;
 mod futex;
 mod limits;
@@ -183,6 +184,7 @@ mod number {
     pub const TIME: u64 = 201;
     pub const FUTEX: u64 = 202;
     pub const SCHED_GETAFFINITY: u64 = 204;
+    pub const EPOLL_CREATE: u64 = 213;
     pub const GETDENTS64: u64 = 217;
     pub const SET_TID_ADDRESS: u64 = 218;
     pub const RESTART_SYSCALL: u64 = 219;
@@ -196,6 +198,8 @@ mod number {
     pub const CLOCK_GETRES: u64 = 229;
     pub const CLOCK_NANOSLEEP: u64 = 230;
     pub const EXIT_GROUP: u64 = 231;
+    pub const EPOLL_WAIT: u64 = 232;
+    pub const EPOLL_CTL: u64 = 233;
     pub const TGKILL: u64 = 234;
     pub const OPENAT: u64 = 257;
     pub const MKDIRAT: u64 = 258;
@@ -214,7 +218,14 @@ mod number {
     pub const SET_ROBUST_LIST: u64 = 273;
     pub const GET_ROBUST_LIST: u64 = 274;
     pub const UTIMENSAT: u64 = 280;
+    pub const EPOLL_PWAIT: u64 = 281;
+    pub const TIMERFD_CREATE: u64 = 283;
+    pub const EVENTFD: u64 = 284;
     pub const FALLOCATE: u64 = 285;
+    pub const TIMERFD_SETTIME: u64 = 286;
+    pub const TIMERFD_GETTIME: u64 = 287;
+    pub const EVENTFD2: u64 = 290;
+    pub const EPOLL_CREATE1: u64 = 291;
     pub const DUP3: u64 = 292;
     pub const PIPE2: u64 = 293;
     pub const PREADV: u64 = 295;
@@ -230,6 +241,7 @@ mod number {
     pub const CLONE3: u64 = 435;
     pub const CLOSE_RANGE: u64 = 436;
     pub const FACCESSAT2: u64 = 439;
+    pub const EPOLL_PWAIT2: u64 = 441;
     pub const FCHMODAT2: u64 = 452;
 }
 
@@ -335,6 +347,17 @@ fn dispatch(context: &mut UserContext) {
         number::IOCTL => files::ioctl(a0, a1, a2),
         number::PIPE => files::pipe2(a0, 0),
         number::PIPE2 => files::pipe2(a0, a1),
+        number::EVENTFD => events::eventfd2(a0, 0),
+        number::EVENTFD2 => events::eventfd2(a0, a1),
+        number::TIMERFD_CREATE => events::timerfd_create(a0, a1),
+        number::TIMERFD_SETTIME => events::timerfd_settime(a0, a1, a2, a3),
+        number::TIMERFD_GETTIME => events::timerfd_gettime(a0, a1),
+        number::EPOLL_CREATE => events::epoll_create(a0),
+        number::EPOLL_CREATE1 => events::epoll_create1(a0),
+        number::EPOLL_CTL => events::epoll_ctl(a0, a1, a2, a3),
+        number::EPOLL_WAIT => events::epoll_wait(a0, a1, a2, a3),
+        number::EPOLL_PWAIT => events::epoll_pwait(a0, a1, a2, a3, a4, a5),
+        number::EPOLL_PWAIT2 => events::epoll_pwait2(a0, a1, a2, a3, a4, a5),
         number::DUP => files::dup(a0),
         number::DUP2 => files::dup2(a0, a1),
         number::DUP3 => files::dup3(a0, a1, a2),
