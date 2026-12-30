@@ -13,7 +13,7 @@
 
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use ochra_frame::sync::IrqMutex;
 use ochra_frame::task::{self, Task};
@@ -24,7 +24,9 @@ use crate::signal::ThreadSignals;
 use crate::vfs::Credentials;
 
 pub struct Thread {
-    pub id: u32,
+    /// 0 until it joins its process. Changes once at most after that: a thread that calls
+    /// `execve` becomes the main one, and gets the ID of the process.
+    id: AtomicU32,
     /// What `ps` shows, at most 15 bytes.
     name: IrqMutex<String>,
     /// Whose rights it has. Linux keeps them for each thread; that all of a process change
@@ -43,6 +45,17 @@ pub struct Thread {
     pub stopwatch: Stopwatch,
     /// The last answer to "how much CPU time so far": see [`Split::next`].
     time: IrqMutex<Split>,
+    /// Where its ID is to be cleared, and whoever waits there woken, when it ends (`man 2
+    /// set_tid_address`). `pthread_join` waits for that. 0: nowhere.
+    pub clear_at_end: AtomicU64,
+    /// The head of the list of locks to give back if it ends without having done so (`man 2
+    /// set_robust_list`), in the program's memory. 0: none.
+    pub robust_list: AtomicU64,
+    /// It waits for `SIGCONT` along with the rest of its process. Changed only under the lock of
+    /// the process's threads.
+    pub stopped: AtomicBool,
+    /// It runs no more, though the main thread's record stays. Changed under the same lock.
+    pub ended: AtomicBool,
     /// The task that runs it, for signals to wake it.
     task: IrqMutex<Weak<Task>>,
 }
@@ -51,7 +64,7 @@ impl Thread {
     /// A new thread, without a task yet.
     pub fn new(id: u32) -> Self {
         Self {
-            id,
+            id: AtomicU32::new(id),
             name: IrqMutex::new(String::new()),
             credentials: IrqMutex::new(Credentials::root()),
             signals: IrqMutex::new(ThreadSignals::new()),
@@ -60,11 +73,24 @@ impl Thread {
             no_new_privileges: AtomicBool::new(false),
             stopwatch: Stopwatch::default(),
             time: IrqMutex::new(Split::default()),
+            clear_at_end: AtomicU64::new(0),
+            robust_list: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
             task: IrqMutex::new(Weak::new()),
         }
     }
 
-    /// One that starts as a copy of this one: the only thread of a forked process.
+    pub fn id(&self) -> u32 {
+        self.id.load(Ordering::Relaxed)
+    }
+
+    pub fn set_id(&self, id: u32) {
+        self.id.store(id, Ordering::Relaxed);
+    }
+
+    /// One that starts as a copy of this one: the only thread of a forked process, or another
+    /// one of the same.
     pub fn copy(&self, id: u32) -> Self {
         let copy = Self::new(id);
         *copy.name.lock() = self.name();
@@ -96,6 +122,13 @@ impl Thread {
 
     pub fn set_task(&self, task: &Arc<Task>) {
         *self.task.lock() = Arc::downgrade(task);
+    }
+
+    /// Lets it look at once whether there is something to do, if it sleeps.
+    pub fn wake(&self) {
+        if let Some(task) = self.task() {
+            sched::wake(&task);
+        }
     }
 
     /// What the scheduler has measured so far.

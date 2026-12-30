@@ -115,8 +115,9 @@ the tests' 256 MiB). Who may take from it (`frames::Reserve`):
 `open`, `pipe`, creating files, `mount`…) asks first (`pressure::check`), and fails with
 `ENOMEM` before it has allocated anything. It fails a little before the reserve begins (a
 quarter of its size): then programs still get pages, and can deal with the error. The data in
-pipes counts as the kernel's memory too. The number of processes is limited by the reserve,
-8 KiB of it for each (about 700 in the tests); past that, `fork` gives `EAGAIN`, as Linux does.
+pipes counts as the kernel's memory too. The number of processes and threads together is limited
+by the reserve, 8 KiB of it for each (about 700 in the tests); past that, `fork` and `clone` give
+`EAGAIN`, as Linux does.
 
 **A page that a program touches** has no way to fail: there is no call that could return an
 error. So the kernel tries, in this order:

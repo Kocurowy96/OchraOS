@@ -32,6 +32,7 @@ mod remap;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use ochra_frame::mm::FRAME_SIZE;
 use ochra_frame::mm::frames::{self, Reserve};
@@ -162,9 +163,12 @@ pub struct Region {
     pub name: &'static str,
 }
 
-/// An address space: what is mapped where, and the page tables for it. Tasks with the same
-/// memory will share one (`CLONE_VM`, step P3b of stage 4).
+/// An address space: what is mapped where, and the page tables for it. The threads of a process
+/// share one, and so do processes that asked for it (`vfork`, `CLONE_VM`).
 pub struct AddressSpace {
+    /// How many processes run in it. The `Arc` cannot tell: others hold it for a moment too, for
+    /// instance to look at it for `/proc`.
+    users: AtomicU32,
     pub tables: Arc<UserSpace>,
     /// Whoever changes the address space holds this lock; it may be held for long (a page is
     /// copied), so it is one that sleeps. It is never held while waiting for a disk: see
@@ -177,9 +181,31 @@ impl AddressSpace {
     pub fn new(mmap_base: u64) -> Result<Arc<Self>, Errno> {
         let tables = UserSpace::new(Reserve::Keep).ok_or(ENOMEM)?;
         Ok(Arc::new(Self {
+            users: AtomicU32::new(1),
             tables: Arc::new(tables),
             memory: Mutex::new(Memory::new(mmap_base)),
         }))
+    }
+
+    /// The same one for another process.
+    pub fn share(self: &Arc<Self>) -> Arc<Self> {
+        self.users.fetch_add(1, Ordering::Relaxed);
+        self.clone()
+    }
+
+    /// Whether another process runs in it as well.
+    pub fn is_shared(&self) -> bool {
+        self.users.load(Ordering::Relaxed) > 1
+    }
+
+    /// A process runs in it no more. With the last one the files that are mapped go: someone
+    /// may still hold the address space itself for a moment, but the program's file is to be
+    /// free for writing once its end is known.
+    pub fn leave(&self) {
+        if self.users.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let memory = core::mem::replace(&mut *self.memory.lock(), Memory::new(0));
+            drop(memory);
+        }
     }
 
     /// The address space for the child of `fork`: the same areas, and the same pages until
@@ -190,6 +216,7 @@ impl AddressSpace {
         let tables = self.tables.duplicate(reserve).ok_or(ENOMEM)?;
         let copy = memory.duplicate(&tables)?;
         let child = Arc::new(Self {
+            users: AtomicU32::new(1),
             tables: Arc::new(tables),
             memory: Mutex::new(copy),
         });

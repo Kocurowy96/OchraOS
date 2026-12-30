@@ -30,7 +30,7 @@ use ochra_frame::sync::IrqMutex;
 
 use super::synthetic::{self, Attributes, Contents, Entry, Listing, Maker, MayOpen};
 use crate::block;
-use crate::errno::{EACCES, EINVAL, ENOENT, Errno};
+use crate::errno::{EACCES, EINVAL, ENOENT, ESRCH, Errno};
 use crate::exec::Strings;
 use crate::file::{File, OpenFile, flags, major_minor};
 use crate::hostname;
@@ -40,7 +40,7 @@ use crate::process::{self, Process};
 use crate::sched;
 use crate::signal::{self, Masks};
 use crate::syscall::{ABI_TARGET_RELEASE, SYSTEM_NAME, VERSION};
-use crate::thread;
+use crate::thread::{self, Thread};
 use crate::time::{self, NANOSECONDS_PER_SECOND, user_ticks};
 use crate::vfs::{self, InodeRef, Path, anonymous_device, mounts};
 
@@ -96,6 +96,16 @@ const SYSTEM: &[(&str, Maker)] = &[
         )
     }),
     ("partitions", || system_file(9, partitions)),
+    ("thread-self", || {
+        synthetic::symlink(
+            attributes(12, 0o777, (0, 0)),
+            Box::new(|| {
+                let process = process::current().ok_or(ENOENT)?;
+                let thread = thread::current().ok_or(ENOENT)?;
+                Ok(format!("{}/task/{}", process.id, thread.id()))
+            }),
+        )
+    }),
     ("sys", || {
         synthetic::directory(attributes(11, 0o555, (0, 0)), Box::new(SETTINGS))
     }),
@@ -133,7 +143,7 @@ impl Listing for Root {
 /// open files): Linux's `ptrace_may_access` with `PTRACE_MODE_READ_FSCREDS`. Itself, root,
 /// or a caller whose user and group match all of the target's real, effective and saved
 /// ones. Everything runs as root for now; the check is here so it stays when users come.
-fn may_inspect(target: &Process) -> Result<(), Errno> {
+pub fn may_inspect(target: &Process) -> Result<(), Errno> {
     let Some(caller) = process::current() else {
         return Ok(());
     };
@@ -163,13 +173,31 @@ fn may_inspect(target: &Process) -> Result<(), Errno> {
     }
 }
 
-/// The process that a file here tells of. Not only its number, as Linux's `struct pid`: if
-/// numbers are ever given out twice, whoever still has a file of the old process open must not
-/// see into the new one.
+/// The process that a file here tells of, or one of its threads. Not only the number, as Linux's
+/// `struct pid`: if numbers are ever given out twice, whoever still has a file of the old process
+/// open must not see into the new one.
 #[derive(Clone)]
 struct Subject {
     id: u32,
     process: Weak<Process>,
+    /// For the files in `/proc/<pid>/task/<tid>`.
+    thread: Option<Weak<Thread>>,
+}
+
+/// What a [`Subject`] stands for, while it exists.
+struct Seen {
+    process: Arc<Process>,
+    /// The one meant, or the main thread for a process as a whole.
+    thread: Arc<Thread>,
+    whole: bool,
+}
+
+impl core::ops::Deref for Seen {
+    type Target = Process;
+
+    fn deref(&self) -> &Process {
+        &self.process
+    }
 }
 
 impl Subject {
@@ -177,14 +205,45 @@ impl Subject {
         Self {
             id: process.id,
             process: Arc::downgrade(process),
+            thread: None,
         }
     }
 
-    /// The process, while it exists: until its parent has waited for it.
-    fn find(&self) -> Result<Arc<Process>, Errno> {
-        process::find(self.id)
+    /// A process exists until its parent has waited for it, a thread until it ends.
+    fn find(&self) -> Result<Seen, Errno> {
+        let process = process::find(self.id)
             .filter(|process| core::ptr::eq(Arc::as_ptr(process), self.process.as_ptr()))
-            .ok_or(ENOENT)
+            .ok_or(ENOENT)?;
+        let thread = match &self.thread {
+            None => process.main(),
+            Some(thread) => {
+                let thread = thread.upgrade().ok_or(ENOENT)?;
+                let listed = process.thread(thread.id());
+                listed
+                    .filter(|listed| Arc::ptr_eq(listed, &thread))
+                    .ok_or(ENOENT)?
+            }
+        };
+        Ok(Seen {
+            process,
+            thread,
+            whole: self.thread.is_none(),
+        })
+    }
+
+    /// The same for reading a file that is open: its name was found, only the process is gone.
+    fn read(&self) -> Result<Seen, Errno> {
+        self.find().map_err(|_| ESRCH)
+    }
+
+    /// The first of the inode numbers of its files.
+    fn inodes(&self) -> u64 {
+        /// Apart from those of the process, whose ID is also that of its main thread.
+        const OF_THREAD: u64 = 0x800;
+        match self.thread.as_ref().and_then(Weak::upgrade) {
+            Some(thread) => u64::from(thread.id()) << 16 | OF_THREAD,
+            None => u64::from(self.id) << 16,
+        }
     }
 }
 
@@ -204,17 +263,19 @@ enum ProcessKind {
     File {
         permissions: u32,
         inspect: bool,
-        make: fn(&Process) -> Result<String, Errno>,
+        make: fn(&Seen) -> Result<String, Errno>,
     },
     Bytes {
         permissions: u32,
         inspect: bool,
-        make: fn(&Process) -> Result<Vec<u8>, Errno>,
+        make: fn(&Seen) -> Result<Vec<u8>, Errno>,
     },
-    Link(fn(&Process) -> Result<Path, Errno>),
-    /// The process's name, which it may change itself.
+    Link(fn(&Seen) -> Result<Path, Errno>),
+    /// The thread's name, which its process may change.
     Command,
     Descriptors,
+    /// The threads, for a process.
+    Threads,
 }
 
 const PROCESS_FILES: &[ProcessFile] = &[
@@ -306,6 +367,11 @@ const PROCESS_FILES: &[ProcessFile] = &[
         number: 12,
         kind: ProcessKind::Link(|process| Ok(process.root.lock().clone())),
     },
+    ProcessFile {
+        name: "task",
+        number: 13,
+        kind: ProcessKind::Threads,
+    },
 ];
 
 /// The bytes of `strings`, or nothing once the process has exited (a zombie's `cmdline` is
@@ -330,13 +396,21 @@ fn process_directory(process: &Arc<Process>) -> InodeRef {
     )
 }
 
+/// `/proc/<pid>`, or `/proc/<pid>/task/<tid>`, which has nearly the same files.
 struct ProcessDirectory(Subject);
 
 impl ProcessDirectory {
+    fn files(&self) -> impl Iterator<Item = &'static ProcessFile> {
+        let whole = self.0.thread.is_none();
+        PROCESS_FILES
+            .iter()
+            .filter(move |file| whole || !matches!(file.kind, ProcessKind::Threads))
+    }
+
     fn make(&self, file: &ProcessFile) -> Result<InodeRef, Errno> {
         let subject = self.0.clone();
         let target = subject.find()?;
-        let inode = u64::from(subject.id) << 16 | file.number;
+        let inode = subject.inodes() | file.number;
         let owner = owner(&target);
         let may_open = |inspect: bool| -> MayOpen {
             let subject = self.0.clone();
@@ -352,7 +426,7 @@ impl ProcessDirectory {
                 make,
             } => synthetic::guarded_file(
                 attributes(inode, permissions, owner),
-                Box::new(move || make(&*subject.find()?).map(String::into_bytes)),
+                Box::new(move || make(&subject.read()?).map(String::into_bytes)),
                 may_open(inspect),
             ),
             ProcessKind::Bytes {
@@ -361,7 +435,7 @@ impl ProcessDirectory {
                 make,
             } => synthetic::guarded_file(
                 attributes(inode, permissions, owner),
-                Box::new(move || make(&*subject.find()?)),
+                Box::new(move || make(&subject.read()?)),
                 may_open(inspect),
             ),
             ProcessKind::Link(place) => synthetic::link_to_place(
@@ -376,15 +450,20 @@ impl ProcessDirectory {
                 attributes(inode, 0o644, owner),
                 {
                     let subject = subject.clone();
-                    Box::new(move || Ok((subject.find()?.main().name() + "\n").into_bytes()))
+                    Box::new(move || Ok((subject.read()?.thread.name() + "\n").into_bytes()))
                 },
                 Arc::new(move |name| match process::current() {
                     Some(current) if current.id == subject.id => {
-                        current.main().set_name(&String::from_utf8_lossy(name));
+                        let name = String::from_utf8_lossy(name);
+                        subject.find()?.thread.set_name(&name);
                         Ok(())
                     }
                     _ => Err(EINVAL),
                 }),
+            ),
+            ProcessKind::Threads => synthetic::directory(
+                attributes(inode, 0o555, owner),
+                Box::new(ThreadDirectories(subject)),
             ),
             ProcessKind::Descriptors => synthetic::directory(
                 attributes(inode, 0o500, owner),
@@ -396,7 +475,7 @@ impl ProcessDirectory {
 
 /// Something private of a process: only for those who may inspect it, and gone once the
 /// process has exited (as Linux's `exe` and `cwd` of a zombie).
-fn inspected<T>(subject: &Subject, get: impl Fn(&Process) -> Result<T, Errno>) -> Result<T, Errno> {
+fn inspected<T>(subject: &Subject, get: impl Fn(&Seen) -> Result<T, Errno>) -> Result<T, Errno> {
     let target = subject.find()?;
     may_inspect(&target)?;
     let found = get(&target)?;
@@ -408,8 +487,7 @@ fn inspected<T>(subject: &Subject, get: impl Fn(&Process) -> Result<T, Errno>) -
 
 impl Listing for ProcessDirectory {
     fn entries(&self) -> Result<Vec<Entry>, Errno> {
-        PROCESS_FILES
-            .iter()
+        self.files()
             .map(|file| {
                 Ok(Entry {
                     cookie: file.number + 2,
@@ -421,11 +499,45 @@ impl Listing for ProcessDirectory {
     }
 
     fn lookup(&self, name: &str) -> Result<InodeRef, Errno> {
-        let file = PROCESS_FILES
-            .iter()
-            .find(|file| file.name == name)
-            .ok_or(ENOENT)?;
-        self.make(file)
+        let file = self.files().find(|file| file.name == name);
+        self.make(file.ok_or(ENOENT)?)
+    }
+}
+
+/// `/proc/<pid>/task`: a directory per thread.
+struct ThreadDirectories(Subject);
+
+impl ThreadDirectories {
+    fn directory(&self, process: &Process, thread: &Arc<Thread>) -> InodeRef {
+        let subject = Subject {
+            thread: Some(Arc::downgrade(thread)),
+            ..self.0.clone()
+        };
+        synthetic::directory(
+            attributes(subject.inodes(), 0o555, owner(process)),
+            Box::new(ProcessDirectory(subject)),
+        )
+    }
+}
+
+impl Listing for ThreadDirectories {
+    fn entries(&self) -> Result<Vec<Entry>, Errno> {
+        let target = self.0.find()?;
+        let mut entries = Vec::new();
+        target.for_each_thread(|thread| {
+            entries.push(Entry {
+                cookie: 2 + u64::from(thread.id()),
+                name: thread.id().to_string(),
+                inode: self.directory(&target, thread),
+            });
+        });
+        Ok(entries)
+    }
+
+    fn lookup(&self, name: &str) -> Result<InodeRef, Errno> {
+        let target = self.0.find()?;
+        let thread = name.parse().ok().and_then(|id| target.thread(id));
+        Ok(self.directory(&target, &thread.ok_or(ENOENT)?))
     }
 }
 
@@ -444,7 +556,7 @@ impl Descriptors {
             _ => 0o700,
         };
         let subject = self.0.clone();
-        let inode = u64::from(subject.id) << 16 | 0x1000 | fd;
+        let inode = subject.inodes() | 0x1000 | fd;
         // Looked up again when it is followed: the descriptor may be closed by then.
         let open = move || {
             inspected(&subject, |process| {
@@ -513,12 +625,13 @@ fn describe(file: &dyn File) -> String {
 }
 
 /// The state letter and name of `/proc/<pid>/stat` and `status`.
-fn state(process: &Process) -> (char, &'static str) {
-    if process.exit().is_some() {
+fn state(seen: &Seen) -> (char, &'static str) {
+    // The main thread stays, as a zombie, when it ends before the others.
+    if seen.thread.ended.load(Ordering::Relaxed) {
         ('Z', "zombie")
-    } else if process.is_stopped() {
+    } else if seen.thread.stopped.load(Ordering::Relaxed) {
         ('T', "stopped")
-    } else if process::current().is_some_and(|current| current.id == process.id) {
+    } else if thread::current().is_some_and(|current| Arc::ptr_eq(&current, &seen.thread)) {
         ('R', "running")
     } else {
         // Waiting or ready to run: there is no record of which, yet.
@@ -536,7 +649,7 @@ fn memory_size(process: &Process) -> (u64, u64) {
 }
 
 /// `/proc/<pid>/stat`: 52 fields on one line (`man 5 proc_pid_stat`).
-fn stat(process: &Process) -> Result<String, Errno> {
+fn stat(process: &Seen) -> Result<String, Errno> {
     let (state, _) = state(process);
     let terminal = process::controlling_tty(process);
     let tty_nr = terminal.as_ref().map_or(0, |tty| {
@@ -550,19 +663,19 @@ fn stat(process: &Process) -> Result<String, Errno> {
         .map_or(-1, i64::from);
     let start = user_ticks(process.started);
     let (size, resident) = memory_size(process);
-    let main = process.main();
+    let thread = &process.thread;
     let Masks {
         pending,
         blocked,
         ignored,
         caught,
         ..
-    } = signal::masks(process, &main);
+    } = signal::masks(process, thread);
     let exit_code = process.exit().map_or(0, |exit| exit.wait_status());
     let mut line = format!(
         "{} ({}) {} {} {} {} {} {}",
-        process.id,
-        main.name(),
+        thread.id(),
+        thread.name(),
         state,
         process.parent(),
         process.group(),
@@ -571,7 +684,11 @@ fn stat(process: &Process) -> Result<String, Errno> {
         foreground,
     );
     // flags, minflt, cminflt, majflt, cmajflt
-    let (own, children) = (process.usage(), process.children_usage());
+    let own = match process.whole {
+        true => process.usage(),
+        false => process.usage_of_thread(thread),
+    };
+    let children = process.children_usage();
     let _ = write!(line, " 0 {} {} 0 0", own.faults, children.faults);
     // utime, stime, cutime, cstime
     for time in [
@@ -583,7 +700,7 @@ fn stat(process: &Process) -> Result<String, Errno> {
         let _ = write!(line, " {}", user_ticks(time));
     }
     // priority, nice, num_threads, itrealvalue
-    let nice = main.nice.load(Ordering::Relaxed);
+    let nice = thread.nice.load(Ordering::Relaxed);
     let threads = process.with_threads(|threads| threads.len());
     let _ = write!(line, " {} {nice} {threads} 0", 20 + nice);
     let _ = write!(line, " {start} {size} {}", resident / FRAME_SIZE);
@@ -599,18 +716,18 @@ fn stat(process: &Process) -> Result<String, Errno> {
 }
 
 /// `/proc/<pid>/status`: the same, by name.
-fn status(process: &Process) -> Result<String, Errno> {
+fn status(process: &Seen) -> Result<String, Errno> {
     let (letter, state) = state(process);
-    let credentials = process.credentials();
+    let thread = &process.thread;
+    let credentials = thread.credentials.lock().clone();
     let mut text = String::new();
-    let main = process.main();
-    let _ = writeln!(text, "Name:\t{}", main.name());
+    let _ = writeln!(text, "Name:\t{}", thread.name());
     let umask = process.umask.load(Ordering::Relaxed);
     let _ = writeln!(text, "Umask:\t{umask:04o}");
     let _ = writeln!(text, "State:\t{letter} ({state})");
     let _ = writeln!(text, "Tgid:\t{}", process.id);
     text.push_str("Ngid:\t0\n");
-    let _ = writeln!(text, "Pid:\t{}", process.id);
+    let _ = writeln!(text, "Pid:\t{}", thread.id());
     let _ = writeln!(text, "PPid:\t{}", process.parent());
     text.push_str("TracerPid:\t0\n");
     let user = credentials.effective_user;
@@ -645,7 +762,7 @@ fn status(process: &Process) -> Result<String, Errno> {
     }
     let threads = process.with_threads(|threads| threads.len());
     let _ = writeln!(text, "Threads:\t{threads}");
-    let masks = signal::masks(process, &main);
+    let masks = signal::masks(process, thread);
     for (name, mask) in [
         ("SigPnd", masks.pending),
         ("ShdPnd", masks.shared_pending),
@@ -659,7 +776,7 @@ fn status(process: &Process) -> Result<String, Errno> {
 }
 
 /// `/proc/<pid>/maps`: one line per area (see `Memory::regions`).
-fn maps(process: &Process) -> Result<String, Errno> {
+fn maps(process: &Seen) -> Result<String, Errno> {
     /// The longest line without a name, about.
     const LINE: usize = 90;
     // A process that has exited has no memory, but its `maps` can still be read.

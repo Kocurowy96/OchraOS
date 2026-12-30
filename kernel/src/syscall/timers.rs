@@ -3,6 +3,8 @@
 //! Timers that send signals: `alarm`, `setitimer`, `getitimer`, and POSIX timers
 //! (`timer_create` and its relatives). How they work is in `crate::timers`.
 
+use alloc::sync::Arc;
+
 use super::system::{ClockId, clock_id, read_timespec, timespec};
 use super::{SyscallResult, current, read_user, write_user};
 use crate::errno::{EINVAL, EOPNOTSUPP, Errno};
@@ -101,6 +103,7 @@ pub fn timer_create(clock: u64, event: u64, id: u64) -> SyscallResult {
         ClockId::Real => time::realtime().saturating_sub(time::monotonic()),
         _ => 0,
     };
+    let mut threads = timers::Threads::default();
     let clock = match id_of_clock {
         ClockId::Real | ClockId::Monotonic => Clock::Real,
         ClockId::Coarse | ClockId::Raw => return Err(EOPNOTSUPP),
@@ -108,11 +111,14 @@ pub fn timer_create(clock: u64, event: u64, id: u64) -> SyscallResult {
             true => Clock::User,
             false => Clock::Cpu,
         },
-        // The main thread is the only one so far.
-        ClockId::Thread { user_only, .. } => match user_only {
-            true => Clock::User,
-            false => Clock::Cpu,
-        },
+        ClockId::Thread { id, user_only } => {
+            let thread = process.thread(id).ok_or(EINVAL)?;
+            threads.measured = Some(Arc::downgrade(&thread));
+            match user_only {
+                true => Clock::User,
+                false => Clock::Cpu,
+            }
+        }
         // Of another process: allowed on Linux, but nobody needs it so far.
         ClockId::Process { .. } => return Err(EINVAL),
     };
@@ -130,13 +136,16 @@ pub fn timer_create(clock: u64, event: u64, id: u64) -> SyscallResult {
             SIGEV_NONE => None,
             // `SIGEV_SIGNAL` and `SIGEV_THREAD`: the C library makes the thread.
             0 | 2 => Some(signal.ok_or(EINVAL)?),
-            // The only thread there is.
-            SIGEV_THREAD_ID if word(16) == process.id => Some(signal.ok_or(EINVAL)?),
+            SIGEV_THREAD_ID => {
+                let thread = process.thread(word(16)).ok_or(EINVAL)?;
+                threads.receiver = Some(Arc::downgrade(&thread));
+                Some(signal.ok_or(EINVAL)?)
+            }
             _ => return Err(EINVAL),
         };
         (signal, Some(value))
     };
-    let timer = timers::create(&process, clock, zero, signal, value)?;
+    let timer = timers::create(&process, clock, threads, zero, signal, value)?;
     if let Err(error) = write_user(id, &timer.to_le_bytes()) {
         timers::delete(&process, timer)?;
         return Err(error);

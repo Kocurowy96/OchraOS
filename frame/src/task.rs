@@ -217,24 +217,44 @@ pub fn spawn_user(
     )
 }
 
-/// Creates the child of `fork`: a user task in `space` that continues from the current
-/// task's user registers `context`, but sees 0 as the syscall's result. It also inherits the
-/// current task's FS base and x87/SSE registers. Call it from the parent's syscall. `None`
-/// if there is no memory for its kernel stack (as far as `reserve` allows).
+/// What is different for the new task of [`fork_user`]; by default nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Differences {
+    /// Its stack pointer.
+    pub stack: Option<u64>,
+    /// Its FS base (thread pointer), below `USER_END`.
+    pub thread_pointer: Option<u64>,
+}
+
+/// Creates the child of `fork`, or a new thread: a user task in `space` that continues from the
+/// current task's user registers `context`, but sees 0 as the syscall's result. It also inherits
+/// the current task's FS base and x87/SSE registers. `differences` says what it gets of its own.
+/// Call it from the parent's syscall. `None` if there is no memory for its kernel stack (as far
+/// as `reserve` allows).
 pub fn fork_user(
     name: &'static str,
     space: Arc<UserSpace>,
     context: &UserContext,
+    differences: Differences,
     data: Option<TaskData>,
     reserve: Reserve,
 ) -> Option<Arc<Task>> {
     let mut frame = context.frame().clone();
     frame.rax = 0;
+    frame.rsp = differences.stack.unwrap_or(frame.rsp);
+    // As in `set_fs_base`: any other address must never get into the register.
+    assert!(
+        differences
+            .thread_pointer
+            .is_none_or(|address| address < crate::mm::user::USER_END),
+        "the thread pointer is a user address"
+    );
     let start = UserStart::Resume(Box::new(frame));
     let space = Some(space);
     let task = create(name, start_user_task, space, Some(start), data, reserve)?;
     let parent = current().expect("fork runs in a task");
-    task.fs_base.store(parent.fs_base(), Ordering::Relaxed);
+    let thread_pointer = differences.thread_pointer.unwrap_or(parent.fs_base());
+    task.fs_base.store(thread_pointer, Ordering::Relaxed);
     let were_enabled = interrupts::disable();
     // SAFETY: the new task runs nowhere yet, so its FPU state is ours alone; the registers
     // hold the parent's user state, which the kernel never changes.

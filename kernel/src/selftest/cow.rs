@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! Self-test of copy-on-write and TLB shootdowns with several CPUs in one address space.
-//! Programs cannot do that before they have threads (stage 4, P3b), so this test makes the
-//! tasks itself: they run a small loop in ring 3 (`ochra_frame::selftest::user_program`,
-//! "cow"), each with a counter of its own in one shared page, while this side takes the page
-//! away from them in every way the kernel knows.
+//! `userspace/tests/thread_memory.c` does it with the threads of a program; this test makes the
+//! tasks itself, so that it can look at the page tables meanwhile. They run a small loop in
+//! ring 3 (`ochra_frame::selftest::user_program`, "cow"), each with a counter of its own in one
+//! shared page, while this side takes the page away from them in every way the kernel knows.
 //!
 //! What it looks for are races like "Dirty COW" (CVE-2016-5195, a write that went to the
 //! shared page instead of the copy):

@@ -23,12 +23,14 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use ochra_frame::mm::user::USER_END;
 use ochra_frame::sync::IrqMutex;
-use ochra_frame::user_mode::load_from_user;
+use ochra_frame::user_mode::{compare_exchange_user, load_from_user};
 
 use crate::errno::{EAGAIN, EFAULT, EINVAL, ERESTARTSYS, ETIMEDOUT, Errno};
 use crate::memory::AddressSpace;
+use crate::process::Process;
 use crate::sched::{self, WaitQueue};
-use crate::syscall::read_user;
+use crate::syscall::{make_writable, read_user, write_user};
+use crate::thread::Thread;
 use crate::time;
 use crate::vfs::PageCache;
 
@@ -108,7 +110,7 @@ impl Entry {
 }
 
 /// Everyone who waits, by futex, in the order they came.
-static WAITERS: IrqMutex<BTreeMap<Key, VecDeque<Entry>>> = IrqMutex::new(BTreeMap::new());
+static WAITERS: IrqMutex<Waiters> = IrqMutex::new(BTreeMap::new());
 
 /// Matches every waiter and every wake-up.
 pub const ALL_BITS: u32 = u32::MAX;
@@ -204,6 +206,28 @@ fn leave(waiter: &Arc<Waiter>) -> bool {
     entry.is_some()
 }
 
+type Waiters = BTreeMap<Key, VecDeque<Entry>>;
+
+/// Takes at most `most` of those who wait at `key` for one of `bits` off the list, the first ones
+/// first. They are to be woken after the lock.
+fn take(waiters: &mut Waiters, key: Key, most: usize, bits: u32) -> Vec<Entry> {
+    let mut taken = Vec::new();
+    if let Some(list) = waiters.get_mut(&key) {
+        let mut index = 0;
+        while index < list.len() && taken.len() < most {
+            if list[index].waiter.bits & bits == 0 {
+                index += 1;
+            } else {
+                taken.extend(list.remove(index));
+            }
+        }
+        if list.is_empty() {
+            waiters.remove(&key);
+        }
+    }
+    taken
+}
+
 /// Wakes at most `most` of those who wait at `address` for one of `bits`, the first ones first.
 /// Returns how many there were.
 pub fn wake(
@@ -217,20 +241,95 @@ pub fn wake(
         return Err(EINVAL);
     }
     let place = Place::find(space, address, shared)?;
-    let mut woken = Vec::new();
-    let mut waiters = WAITERS.lock();
-    if let Some(list) = waiters.get_mut(&place.key) {
-        let mut index = 0;
-        while index < list.len() && woken.len() < most {
-            if list[index].waiter.bits & bits == 0 {
-                index += 1;
-            } else {
-                woken.extend(list.remove(index));
+    let woken = take(&mut WAITERS.lock(), place.key, most, bits);
+    woken.iter().for_each(Entry::wake);
+    Ok(woken.len())
+}
+
+/// What `FUTEX_WAKE_OP` does to a number, and what it asks about the old one.
+#[derive(Clone, Copy, Debug)]
+pub struct Operation {
+    pub change: Change,
+    pub argument: u32,
+    pub comparison: Comparison,
+    pub compared_with: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Change {
+    Set,
+    Add,
+    Or,
+    AndNot,
+    Xor,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Comparison {
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+impl Operation {
+    fn new_value(&self, old: u32) -> u32 {
+        match self.change {
+            Change::Set => self.argument,
+            Change::Add => old.wrapping_add(self.argument),
+            Change::Or => old | self.argument,
+            Change::AndNot => old & !self.argument,
+            Change::Xor => old ^ self.argument,
+        }
+    }
+
+    fn holds(&self, old: u32) -> bool {
+        let old = old.cast_signed();
+        match self.comparison {
+            Comparison::Equal => old == self.compared_with,
+            Comparison::NotEqual => old != self.compared_with,
+            Comparison::Less => old < self.compared_with,
+            Comparison::LessOrEqual => old <= self.compared_with,
+            Comparison::Greater => old > self.compared_with,
+            Comparison::GreaterOrEqual => old >= self.compared_with,
+        }
+    }
+}
+
+/// `FUTEX_WAKE_OP`: changes the number at `second`, wakes at most `most` of those who wait at
+/// `first`, and, if the old number was as `operation` asks, also at most `most_second` of those at
+/// `second`. All in one step for everyone who waits or wakes. Returns how many it woke.
+pub fn wake_and_change(
+    space: &Arc<AddressSpace>,
+    [first, second]: [u64; 2],
+    shared: bool,
+    [most, most_second]: [usize; 2],
+    operation: Operation,
+) -> Result<usize, Errno> {
+    let first = Place::find(space, first, shared)?;
+    let second_place = Place::find(space, second, shared)?;
+    let (mut waiters, old) = loop {
+        let waiters = WAITERS.lock();
+        let changed = load_from_user(second).and_then(|old| {
+            let new = operation.new_value(old);
+            Ok(compare_exchange_user(second, old, new)?.map(|()| old))
+        });
+        match changed {
+            Ok(Ok(old)) => break (waiters, old),
+            // Another thread changed it in between.
+            Ok(Err(_)) => {}
+            Err(_) => {
+                // The page is not there, or shared since `fork`. Making it ready may sleep.
+                drop(waiters);
+                make_writable(second)?;
             }
         }
-        if list.is_empty() {
-            waiters.remove(&place.key);
-        }
+    };
+    let mut woken = take(&mut waiters, first.key, most, ALL_BITS);
+    if operation.holds(old) {
+        woken.extend(take(&mut waiters, second_place.key, most_second, ALL_BITS));
     }
     drop(waiters);
     woken.iter().for_each(Entry::wake);
@@ -285,4 +384,106 @@ pub fn requeue(
     drop(waiters);
     list.iter().for_each(Entry::wake);
     Ok(count)
+}
+
+/// Bits that the C library and the kernel agree on in the number of a robust or
+/// priority-inheriting lock: somebody waits for it; its owner ended without giving it back; and
+/// the ID of the thread that has it.
+const WAITERS_BIT: u32 = 0x8000_0000;
+const OWNER_DIED_BIT: u32 = 0x4000_0000;
+const OWNER_BITS: u32 = 0x3fff_ffff;
+
+/// What a thread that ends, or starts another program, owes to those who share its memory:
+/// - the locks on its "robust list" that it still has are marked, so that whoever waits for one
+///   gets it, and learns that the data behind it may be half changed (`EOWNERDEAD`);
+/// - the word where it promised to do so is cleared, which tells `pthread_join` that its stack
+///   is no longer in use.
+///
+/// Everything here is in the program's memory and may be nonsense. Errors only end the work.
+pub fn leave_behind(process: &Process, thread: &Thread) {
+    let list = thread.robust_list.swap(0, Ordering::Relaxed);
+    let word = thread.clear_at_end.swap(0, Ordering::Relaxed);
+    let Ok(space) = process.space() else {
+        return;
+    };
+    if list != 0 {
+        let _ = give_back_locks(&space, thread.id(), list);
+    }
+    // With nobody left to look, Linux leaves the word alone as well.
+    if word != 0 && (process.has_others() || space.is_shared()) {
+        let _ = write_user(word, &0u32.to_le_bytes());
+        let _ = wake(&space, word, true, 1, ALL_BITS);
+    }
+}
+
+/// Goes through the robust list at `head` (`struct robust_list_head`): a ring of the locks the
+/// thread has, each with a pointer to the next; how far the number of a lock is from that
+/// pointer; and a lock that it was just taking or giving back when it ended.
+fn give_back_locks(space: &Arc<AddressSpace>, owner: u32, head: u64) -> Result<(), Errno> {
+    /// As in Linux: the ring could be endless.
+    const MOST: usize = 2048;
+    let read = |address: u64| -> Result<u64, Errno> {
+        let mut bytes = [0; 8];
+        read_user(&mut bytes, address)?;
+        Ok(u64::from_le_bytes(bytes))
+    };
+    // The lowest bit of a pointer marks a lock with priority inheritance.
+    let split = |pointer: u64| (pointer & !1, pointer & 1 != 0);
+    let distance = read(head.wrapping_add(8))?;
+    let (unfinished, unfinished_inherits) = split(read(head.wrapping_add(16))?);
+    let (mut entry, mut inherits) = split(read(head)?);
+    for _ in 0..MOST {
+        if entry == head {
+            break;
+        }
+        // First: once a lock is given back, another thread may change the ring.
+        let next = read(entry);
+        if entry != unfinished {
+            give_back(space, owner, entry.wrapping_add(distance), inherits, false)?;
+        }
+        (entry, inherits) = split(next?);
+    }
+    if unfinished != 0 {
+        let number = unfinished.wrapping_add(distance);
+        give_back(space, owner, number, unfinished_inherits, true)?;
+    }
+    Ok(())
+}
+
+/// Marks the lock at `address`, if `owner` has it, and wakes one of those who wait for it.
+fn give_back(
+    space: &Arc<AddressSpace>,
+    owner: u32,
+    address: u64,
+    inherits: bool,
+    unfinished: bool,
+) -> Result<(), Errno> {
+    if !address.is_multiple_of(size_of::<u32>() as u64) {
+        return Err(EINVAL);
+    }
+    let wake_one = || wake(space, address, true, 1, ALL_BITS).map(|_| ());
+    loop {
+        let old = match load_from_user(address) {
+            Ok(old) => old,
+            Err(_) => {
+                read_user(&mut [0; size_of::<u32>()], address)?;
+                continue;
+            }
+        };
+        if unfinished && !inherits && old == 0 {
+            // It had given the lock back, but not woken anyone yet.
+            return wake_one();
+        }
+        if old & OWNER_BITS != owner {
+            return Ok(());
+        }
+        let marked = old & WAITERS_BIT | OWNER_DIED_BIT;
+        match compare_exchange_user(address, old, marked) {
+            Ok(Ok(())) if !inherits && old & WAITERS_BIT != 0 => return wake_one(),
+            Ok(Ok(())) => return Ok(()),
+            // Somebody has just begun to wait for it.
+            Ok(Err(_)) => {}
+            Err(_) => make_writable(address)?,
+        }
+    }
 }

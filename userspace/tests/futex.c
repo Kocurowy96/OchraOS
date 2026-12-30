@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// futex(2) between processes (threads come later): the errors, time limits, waking some of
+// futex(2) between processes (threads.c has them between threads): the errors, time limits, waking some of
 // those who wait, bit sets, moving waiters to another futex, signals, and which addresses mean
 // the same futex: memory shared through fork(2) or a file, but never the private futexes of two
 // processes.
@@ -25,6 +25,7 @@
 #define FUTEX_WAKE 1
 #define FUTEX_REQUEUE 3
 #define FUTEX_CMP_REQUEUE 4
+#define FUTEX_WAKE_OP 5
 #define FUTEX_WAIT_BITSET 9
 #define FUTEX_WAKE_BITSET 10
 #define FUTEX_WAIT_PRIVATE 128
@@ -450,12 +451,69 @@ static void counting(uint32_t *number) {
     report("counted under the lock", *count);
 }
 
+// FUTEX_WAKE_OP changes the second number, wakes those who wait at the first, and if the old
+// second number passes a comparison also those who wait there.
+static long wake_op(uint32_t *number, uint32_t change, int argument, uint32_t comparison,
+                    int compared_with) {
+    uint32_t packed = change << 28 | comparison << 24 | ((uint32_t)argument & 0xfff) << 12 |
+                      ((uint32_t)compared_with & 0xfff);
+    return futex(number, FUTEX_WAKE_OP, 1, (void *)1, number + 1, packed);
+}
+
+static void waking_two(uint32_t *number) {
+    static const char *const changes[] = {"set", "add", "or", "and not", "xor"};
+    number[0] = 0;
+    for (uint32_t i = 0; i < 5; i++) {
+        number[1] = 12;
+        long result = wake_op(number, i, 6, 0, 0);
+        printf("%s 6: %ld, 12 became %u\n", changes[i], result, number[1]);
+    }
+    number[1] = 12;
+    wake_op(number, 1, -5, 0, 0);
+    report("add a negative number", number[1]);
+    number[1] = 0;
+    wake_op(number, 8, 20, 0, 0);
+    report("set bit 20", number[1]);
+    number[1] = 0;
+    wake_op(number, 8, 33, 0, 0);
+    report("set bit 33, which is bit 1", number[1]);
+    report("an unknown change", wake_op(number, 5, 0, 0, 0));
+    number[1] = 0;
+    report("an unknown comparison", wake_op(number, 0, 1, 6, 0));
+    report("an odd address",
+           futex(number, FUTEX_WAKE_OP, 1, (void *)1, (uint32_t *)((char *)number + 5), 0));
+    report("the second at NULL", futex(number, FUTEX_WAKE_OP, 1, (void *)1, NULL, 0));
+
+    // One waits at each. The old number is -3; which comparisons wake the second one?
+    static const char *const comparisons[] = {"==", "!=", "<", "<=", ">", ">="};
+    for (uint32_t i = 0; i < 6; i++) {
+        for (int with = -4; with <= -2; with++) {
+            number[1] = (uint32_t)-3;
+            pid_t first = waiting_child(number, FUTEX_WAIT, 0);
+            pid_t second = waiting_child(number + 1, FUTEX_WAIT, 0);
+            until_there(number, 1);
+            until_there(number + 1, 1);
+            // The old number is compared, not the new one.
+            long woken = wake_op(number, 1, 5, i, with);
+            printf("-3 %s %d: woke %ld\n", comparisons[i], with, woken);
+            fflush(stdout);
+            wake(number, 1);
+            wake(number + 1, 1);
+            int ended = status_of(first) == 0 && status_of(second) == 0;
+            if (!ended) {
+                printf("somebody was not woken\n");
+            }
+        }
+    }
+}
+
 int main(void) {
     uint32_t *number = shared_memory(-1);
     errors(number);
     time_limits(number);
     waking(number);
     moving(number);
+    waking_two(number);
     in_order(number);
     moved_out_of_time(number);
     taking_turns(number);

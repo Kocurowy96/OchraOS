@@ -40,7 +40,7 @@ use ochra_frame::cpu_local;
 use ochra_frame::mm::frames::Reserve;
 use ochra_frame::mm::user::UserSpace;
 use ochra_frame::sync::{IrqMutex, TryMutex, TryMutexGuard};
-use ochra_frame::task::{self, Task};
+use ochra_frame::task::{self, Differences, Task};
 
 use crate::cpu_time::{Leaving, Reading, Stopwatch};
 use crate::errno::{ERESTARTSYS, Errno};
@@ -199,15 +199,16 @@ pub fn user_task(
     task::spawn_user(name, space, entry, stack, Some(Record::new(user)))
 }
 
-/// The same for the task of a forked process (see `task::fork_user`).
+/// The same for a forked process or a new thread (see `task::fork_user`).
 pub fn fork_task(
     space: Arc<UserSpace>,
     context: &ochra_frame::user_mode::UserContext,
+    differences: Differences,
     user: UserThread,
     reserve: Reserve,
 ) -> Option<Arc<Task>> {
     let record = Record::new(Some(user));
-    task::fork_user("user", space, context, Some(record), reserve)
+    task::fork_user("user", space, context, differences, Some(record), reserve)
 }
 
 /// What `stopwatch` shows now.

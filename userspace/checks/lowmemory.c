@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -120,7 +121,8 @@ static unsigned char *must_map(long size, int flags) {
 }
 
 // Runs `program` in a child (the leader of a process group of its own) and returns its wait
-// status. Whatever is left of its group is killed afterwards.
+// status. Whatever is left of its group is killed afterwards, and init has to reap it: until then
+// it still counts, and the next program would find less than there is.
 static int run(void (*program)(void)) {
     pid_t child = fork();
     if (child == 0) {
@@ -134,7 +136,9 @@ static int run(void (*program)(void)) {
     int status = -1;
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
     }
-    kill(-child, SIGKILL);
+    for (int i = 0; i < 2000 && kill(-child, SIGKILL) == 0; i++) {
+        pause_ms(5);
+    }
     return status;
 }
 
@@ -243,6 +247,44 @@ static void look_for_old_data(void) {
 }
 
 // Programs that get an error.
+
+// Several threads that all run out of memory at about the same time. They end together.
+static void *touch_more(void *area) {
+    for (long offset = 0; offset < 1L << 38; offset += PAGE) {
+        memset((char *)area + offset, PATTERN, PAGE);
+    }
+    return NULL;
+}
+
+static void touch_in_threads(void) {
+    unsigned char *area = must_map(1L << 40, MAP_NORESERVE);
+    pthread_t thread;
+    for (long i = 0; i < 3; i++) {
+        pthread_create(&thread, NULL, touch_more, area + (i << 38));
+    }
+    touch_more(area + (3L << 38));
+}
+
+// Threads that do nothing, with small stacks: they count like processes.
+static void *do_nothing(void *argument) {
+    for (;;) {
+        pause();
+    }
+    return argument;
+}
+
+static void start_many_threads(void) {
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, 8192);
+    int count = 0, error;
+    pthread_t thread;
+    while ((error = pthread_create(&thread, &attributes, do_nothing, NULL)) == 0) {
+        count++;
+    }
+    printf("lowmemory: %d idle threads, then errno %d\n", count, error);
+    _exit(error == EAGAIN && count > 100 ? 0 : 1);
+}
 
 // Children that do nothing. The number of processes ends first.
 static void fork_many(void) {
@@ -752,12 +794,12 @@ int main(void) {
     expect("one that copies everything after fork is killed", succeeded(run(copy_everything)));
     expect("two at once are killed", succeeded(run(two_at_once)));
     expect("a new process sees none of their data", succeeded(run(look_for_old_data)));
+    expect("four threads at once are killed", killed(run(touch_in_threads)));
     expect("too large mappings are refused", succeeded(run(too_large)));
 
     expect("too many processes: EAGAIN", succeeded(run(fork_many)));
-    pause_ms(200);
+    expect("too many threads: EAGAIN", succeeded(run(start_many_threads)));
     expect("too many large processes: ENOMEM", succeeded(run(fork_large)));
-    pause_ms(200);
     expect("too many open files: ENOMEM", succeeded(run(open_many)));
     expect("too many pipes: ENOMEM", succeeded(run(pipe_many)));
     expect("too many full pipes: ENOMEM", succeeded(run(fill_pipes)));

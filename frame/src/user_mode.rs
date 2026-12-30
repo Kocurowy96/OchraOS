@@ -353,6 +353,68 @@ pub fn copy_to_user(destination: u64, source: &[u8]) -> Result<(), BadAddress> {
     Ok(())
 }
 
+/// Changes the 32-bit number at user address `address` from `expected` to `new`, in one go for
+/// every thread that looks at it. If it is another number, that one is returned as the inner
+/// error and stays. `address` must be a multiple of 4, and the page must be writable already: as
+/// with [`load_from_user`], nothing is waited for.
+pub fn compare_exchange_user(
+    address: u64,
+    expected: u32,
+    new: u32,
+) -> Result<Result<(), u32>, BadAddress> {
+    check_range(address, size_of::<u32>())?;
+    if !address.is_multiple_of(size_of::<u32>() as u64) {
+        return Err(BadAddress);
+    }
+    let smap = SMAP_ENABLED.load(Ordering::Relaxed);
+    // As in `copy`: no interrupt while SMAP is open.
+    let were_enabled = interrupts::disable();
+    if smap {
+        // SAFETY: `stac` exists because SMAP is on; `clac` follows below on every path.
+        unsafe { asm!("stac", options(nomem, nostack)) };
+    }
+    let found: u32;
+    let failed: u32;
+    // SAFETY: the address is in the user half (checked above), so the write touches no memory of
+    // the kernel, and a fault at label 2 is a page fault that continues at label 3 (fixup
+    // table). `cmpxchg` leaves the number it found in EAX.
+    unsafe {
+        asm!(
+            "2:",
+            "lock cmpxchg dword ptr [{address}], {new:e}",
+            "xor {failed:e}, {failed:e}",
+            "jmp 4f",
+            "3:",
+            "mov {failed:e}, 1",
+            "4:",
+            ".pushsection .ochra_fixup, \"a\"",
+            ".balign 4",
+            ".long 2b - .",
+            ".long 3b - .",
+            ".popsection",
+            new = in(reg) new,
+            failed = lateout(reg) failed,
+            address = in(reg) address,
+            inout("eax") expected => found,
+            options(nostack),
+        );
+    }
+    if smap {
+        // SAFETY: as for `stac`.
+        unsafe { asm!("clac", options(nomem, nostack)) };
+    }
+    if were_enabled {
+        interrupts::enable();
+    }
+    if failed != 0 {
+        Err(BadAddress)
+    } else if found == expected {
+        Ok(Ok(()))
+    } else {
+        Ok(Err(found))
+    }
+}
+
 /// Reads the 32-bit number at user address `address` in one go: a program that changes it with
 /// an atomic instruction at the same time is seen either before or after, never halfway.
 /// `address` must be a multiple of 4. Never waits, so it may be used while interrupts are off.

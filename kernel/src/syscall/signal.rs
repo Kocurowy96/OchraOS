@@ -7,13 +7,15 @@ use alloc::sync::Arc;
 
 use ochra_frame::user_mode::UserContext;
 
+use super::system::read_timespec;
 use super::{SyscallResult, current, current_thread, read_user, write_user};
-use crate::errno::{EINVAL, EPERM, ERESTARTNOHAND, ESRCH, Errno};
+use crate::errno::{EAGAIN, EINTR, EINVAL, EPERM, ERESTARTNOHAND, ESRCH, Errno};
 use crate::process::{self, Process};
-use crate::sched::WaitQueue;
+use crate::sched::{self, UserThread, WaitQueue};
 use crate::signal::{
     self, Action, AlternateStack, Info, MAX_SIGNAL, SIGCONT, SIGKILL, SIGSTOP, UNBLOCKABLE, code,
 };
+use crate::time;
 use crate::vfs::Credentials;
 
 /// The size of the kernel's signal set: 64 bits. The C library passes it to every call.
@@ -110,6 +112,9 @@ pub fn rt_sigprocmask(how: u64, set: u64, old: u64, set_size: u64) -> SyscallRes
     if old != 0 {
         write_user(old, &previous.to_le_bytes())?;
     }
+    if new.is_some() {
+        signal::pass_on(&*current()?, &thread);
+    }
     // A signal unblocked here is delivered on the way back (`signal::on_return`).
     Ok(0)
 }
@@ -177,9 +182,46 @@ pub fn rt_sigsuspend(mask: u64, set_size: u64) -> SyscallResult {
         return Err(EINVAL);
     }
     let mask = read_word(mask)?;
-    current_thread()?.signals.lock().set_temporary_mask(mask);
+    let (process, thread) = (current()?, current_thread()?);
+    thread.signals.lock().set_temporary_mask(mask);
+    signal::pass_on(&process, &thread);
     wait_for_signal();
     Err(ERESTARTNOHAND)
+}
+
+/// `rt_sigtimedwait(set, info, timeout, sigsetsize)`: takes a signal of `set` as soon as there is
+/// one, instead of having a handler called. The program blocks them first, or another thread or
+/// a handler could get them. Returns the signal; `EAGAIN` when the time is up.
+pub fn rt_sigtimedwait(set: u64, info: u64, timeout: u64, set_size: u64) -> SyscallResult {
+    if set_size != SET_SIZE {
+        return Err(EINVAL);
+    }
+    let which = read_word(set)? & !UNBLOCKABLE;
+    let deadline = match timeout {
+        0 => None,
+        address => Some(time::monotonic().saturating_add(read_timespec(address)?)),
+    };
+    let (process, thread) = (current()?, current_thread()?);
+    let queues = [time::ticks_queue()];
+    // Only for those who look at the clock; a signal wakes the task itself.
+    let queues = &queues[..deadline.iter().len()];
+    let result = sched::wait_any(queues, || {
+        if let Some(taken) = signal::await_one(&process, &thread, which) {
+            Some(Ok(taken))
+        } else if deadline.is_some_and(|deadline| time::monotonic() >= deadline) {
+            Some(Err(EAGAIN))
+        } else if signal::interrupted() {
+            Some(Err(EINTR))
+        } else {
+            None
+        }
+    });
+    signal::stop_awaiting(&process, &thread);
+    let (signal, bytes) = result?;
+    if info != 0 {
+        write_user(info, &bytes)?;
+    }
+    Ok(signal.into())
 }
 
 /// `rt_sigreturn()`: see `signal::sigreturn`.
@@ -303,9 +345,14 @@ pub fn tgkill(tgid: i32, tid: i32, number: u64) -> SyscallResult {
 
 fn signal_thread(process: Option<u32>, thread: u32, number: u64) -> SyscallResult {
     let sender = current()?;
-    let target = process::find_thread(thread)
-        .filter(|target| process.is_none_or(|id| target.process.id == id))
-        .ok_or(ESRCH)?;
+    let target = match process {
+        None => process::find_thread(thread),
+        Some(id) => process::find(id).and_then(|process| {
+            let thread = process.thread(thread)?;
+            Some(UserThread { process, thread })
+        }),
+    };
+    let target = target.ok_or(ESRCH)?;
     let signal = match number {
         0 => None,
         number => Some(signal_number(number)?),

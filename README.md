@@ -37,12 +37,12 @@ Wine and Proton.
 | Boot | UEFI through Limine, x86_64; serial console |
 | Memory | own page tables, frame allocator and heap, guard pages, per-process address spaces |
 | CPUs | SMP, local APIC and timer on every CPU, preemptive scheduler |
-| Processes | `fork`, `execve` of static ELF programs (PIE or not), `wait4`, signals, sessions and job control |
+| Processes | `fork`, `vfork`, `execve`, threads and futexes, signals, timers, sessions and job control |
 | Files | VFS with a page cache, tmpfs, procfs, sysfs, initramfs, pipes, terminals with termios; ext2, ext3 and ext4, read and written (`mount`, `umount`; only QEMU's disks are written); EROFS, also compressed with LZ4, read-only; booting from either (`root=`) |
 | Disks | ACPI, PCI, NVMe (MSI-X interrupts) and SATA through AHCI (MSI), reads and writes, GPT partitions, block cache, `/dev/nvme*` and `/dev/sd*` |
-| Userspace | BusyBox shell and tools on musl, with Ctrl-C, Ctrl-Z, `jobs` and `fg` |
+| Userspace | BusyBox shell and tools on musl, with Ctrl-C, Ctrl-Z, `jobs` and `fg`; bash, coreutils and python from Arch Linux (glibc), the first two compared with Linux in CI |
 
-Next: dynamic glibc programs, threads and `epoll` (stage 4).
+Next: `epoll` and its relatives, and all of python (stage 4).
 
 ## How it fits together
 

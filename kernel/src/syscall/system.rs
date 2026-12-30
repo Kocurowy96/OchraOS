@@ -108,7 +108,7 @@ pub(super) fn clock_id(id: u64) -> Result<ClockId, Errno> {
             user_only: false,
         },
         clock::THREAD_CPUTIME => ClockId::Thread {
-            id: current_thread()?.id,
+            id: current_thread()?.id(),
             user_only: false,
         },
         // Any process's or thread's clock, from `clock_getcpuclockid` or
@@ -127,7 +127,7 @@ pub(super) fn clock_id(id: u64) -> Result<ClockId, Errno> {
             let is_thread = id & THREAD != 0;
             let process = current()?;
             let id = match !(id >> 3) {
-                0 if is_thread => current_thread()?.id,
+                0 if is_thread => current_thread()?.id(),
                 0 => process.id,
                 id => u32::try_from(id).map_err(|_| EINVAL)?,
             };

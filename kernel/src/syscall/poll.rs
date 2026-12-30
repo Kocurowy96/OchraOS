@@ -73,6 +73,7 @@ fn with_mask(mask: u64, wait: impl FnOnce() -> Result<usize, Errno>) -> Result<u
     let thread = current_thread()?;
     let mask = u64::from_le_bytes(bytes);
     thread.signals.lock().set_temporary_mask(mask);
+    signal::pass_on(&*current()?, &thread);
     let result = wait();
     if result != Err(ERESTARTNOHAND) {
         thread.signals.lock().restore_mask();

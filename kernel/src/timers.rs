@@ -18,10 +18,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use ochra_frame::sync::IrqMutex;
 
+use crate::cpu_time::Split;
 use crate::errno::{EAGAIN, EINVAL, Errno};
 use crate::process::Process;
 use crate::sched::{self, WaitQueue};
 use crate::signal::{self, Info, SIGALRM, SIGPROF, SIGVTALRM, Sent};
+use crate::thread::Thread;
 use crate::time;
 
 /// What a timer measures.
@@ -36,15 +38,13 @@ pub enum Clock {
     User,
 }
 
-impl Clock {
-    /// What time it is on this clock, in nanoseconds.
-    pub fn now(self, process: &Process) -> u64 {
-        match self {
-            Self::Real => time::monotonic(),
-            Self::Cpu => process.cpu_time().total(),
-            Self::User => process.cpu_time().user,
-        }
-    }
+/// The threads that a POSIX timer is about, if it is not about the process.
+#[derive(Default)]
+pub struct Threads {
+    /// Whose CPU time it measures.
+    pub measured: Option<Weak<Thread>>,
+    /// Who gets the signal.
+    pub receiver: Option<Weak<Thread>>,
 }
 
 /// Which timer of a process.
@@ -62,6 +62,7 @@ pub enum Key {
 
 struct Timer {
     clock: Clock,
+    threads: Threads,
     /// The signal to send; `None` for a timer that is only looked at (`SIGEV_NONE`).
     signal: Option<u8>,
     /// What a POSIX timer's signal carries (`si_value`).
@@ -172,17 +173,14 @@ pub fn check_cpu_timers(process: &Arc<Process>) {
     }
     // One at a time: sending a signal takes other locks.
     loop {
+        // Once for all timers: it goes through all threads, and this is an interrupt handler.
         let time = process.cpu_time();
         let due = process
             .timers
             .lock()
             .timers
             .iter()
-            .find(|(_, timer)| match timer.clock {
-                Clock::Real => false,
-                Clock::Cpu => timer.is_due(time.total()),
-                Clock::User => timer.is_due(time.user),
-            })
+            .find(|(_, timer)| timer.clock != Clock::Real && timer.is_due(timer.now(|| time)))
             .map(|(key, _)| *key);
         match due {
             Some(key) => expire(process, key),
@@ -193,12 +191,12 @@ pub fn check_cpu_timers(process: &Arc<Process>) {
 
 /// Timer `key` of `process` is due: sends its signal, and sets it again if it is periodic.
 fn expire(process: &Arc<Process>, key: Key) {
-    let (signal, info) = {
+    let (signal, info, receiver) = {
         let mut timers = process.timers.lock();
         let Some(timer) = timers.timers.get_mut(&key) else {
             return;
         };
-        let now = timer.clock.now(process);
+        let now = timer.now(|| process.cpu_time());
         // It may have been set to another time since.
         if !timer.is_due(now) {
             return;
@@ -216,12 +214,19 @@ fn expire(process: &Arc<Process>, key: Key) {
             },
             _ => signal::from_kernel(),
         };
-        (timer.signal, info)
+        (timer.signal, info, timer.threads.receiver.clone())
     };
     let Some(signal) = signal else {
         return;
     };
-    if signal::send(process, signal, info) == Sent::AlreadyPending
+    let sent = match receiver {
+        None => signal::send(process, signal, info),
+        Some(thread) => match thread.upgrade() {
+            Some(thread) => signal::send_to_thread(process, &thread, signal, info),
+            None => Sent::Dropped,
+        },
+    };
+    if sent == Sent::AlreadyPending
         && let Some(timer) = process.timers.lock().timers.get_mut(&key)
     {
         timer.missed = timer.missed.saturating_add(1);
@@ -247,6 +252,7 @@ impl Timer {
     fn new(clock: Clock, signal: Option<u8>) -> Self {
         Self {
             clock,
+            threads: Threads::default(),
             signal,
             value: 0,
             zero: 0,
@@ -254,6 +260,25 @@ impl Timer {
             interval: 0,
             missed: 0,
             overrun: 0,
+        }
+    }
+
+    /// What time it is on its clock, in nanoseconds; `of_process` tells how long the process
+    /// ran. A thread that is gone runs no more.
+    fn now(&self, of_process: impl FnOnce() -> Split) -> u64 {
+        if self.clock == Clock::Real {
+            return time::monotonic();
+        }
+        let time = match &self.threads.measured {
+            None => of_process(),
+            Some(thread) => match thread.upgrade() {
+                Some(thread) => thread.cpu_time(),
+                None => return 0,
+            },
+        };
+        match self.clock {
+            Clock::User => time.user,
+            _ => time.total(),
         }
     }
 
@@ -293,7 +318,7 @@ impl Timer {
 pub fn get(process: &Process, key: Key) -> Result<Setting, Errno> {
     let timers = process.timers.lock();
     match timers.timers.get(&key) {
-        Some(timer) => Ok(timer.setting(timer.clock.now(process))),
+        Some(timer) => Ok(timer.setting(timer.now(|| process.cpu_time()))),
         None if matches!(key, Key::Posix(_)) => Err(EINVAL),
         None => Ok(Setting::default()),
     }
@@ -335,7 +360,7 @@ pub fn set(
             Timer::new(clock, Some(signal))
         }),
     };
-    let now = timer.clock.now(process);
+    let now = timer.now(|| process.cpu_time());
     let old = timer.setting(now);
     if timer.clock == Clock::Real && timer.due != 0 {
         dequeue(process, key, timer.due);
@@ -363,6 +388,7 @@ pub fn set(
 pub fn create(
     process: &Process,
     clock: Clock,
+    threads: Threads,
     zero: u64,
     signal: Option<u8>,
     value: Option<u64>,
@@ -375,6 +401,7 @@ pub fn create(
     let id = timers.next_id;
     timers.next_id = id.checked_add(1).ok_or(EAGAIN)?;
     let timer = Timer {
+        threads,
         zero,
         value: value.unwrap_or(id as u64),
         ..Timer::new(clock, signal)

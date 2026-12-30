@@ -17,7 +17,7 @@
 //!   to reclaim, the program is killed ([`handle_fault`]). Never a panic.
 //! - **What syscalls need only while they run** (a path, a list of descriptors) may come from
 //!   the reserve if it is small, or the shell could not even read a key. The number of
-//!   processes is limited so that the reserve has [`RESERVE_PER_PROCESS`] for each
+//!   processes and threads is limited so that the reserve has [`RESERVE_PER_PROCESS`] for each
 //!   ([`process_limit`]).
 //! - **Cached pages of files** take what is left, and give it back first ([`reclaim`]): a clean
 //!   page of a file on a disk can be read again.
@@ -37,8 +37,8 @@ use ochra_frame::sync::IrqMutex;
 
 use crate::errno::{ENOMEM, Errno};
 use crate::memory::{AddressSpace, FaultError, Touch};
-use crate::process::{self, Process};
-use crate::signal::{self, SIGKILL};
+use crate::process::{self, Exit, Process};
+use crate::signal::SIGKILL;
 use crate::{block, fs, thread, time, vfs};
 
 /// Allocations up to this size need no check: they may come from the reserve.
@@ -172,8 +172,9 @@ pub fn reclaim_dirty() -> u64 {
     reclaim()
 }
 
-/// The most processes there can be (Linux's `kernel.threads-max` is also set by the amount
-/// of memory).
+/// The most processes and threads there can be together (Linux's `kernel.threads-max` is also
+/// set by the amount of memory). Each has a kernel stack, and may be in a syscall that needs a
+/// little of the reserve.
 pub fn process_limit() -> usize {
     (frames::stats().reserve * FRAME_SIZE / RESERVE_PER_PROCESS) as usize
 }
@@ -217,16 +218,14 @@ pub fn handle_fault(process: &Process, address: u64, touch: Touch) -> Result<(),
         time::wait_for_tick();
     }
     // As Linux words it. Not a second time, if the kernel goes on copying for it.
-    if !signal::kill_pending(process)
-        && let Some(thread) = thread::current()
-    {
+    if !process.is_ending() {
         warn!(
             "Out of memory: Killed process {} ({}), resident {} kB",
             process.id,
             process.name(),
             space.tables.resident() * FRAME_SIZE / 1024
         );
-        signal::force(process, &thread, SIGKILL, signal::from_kernel());
+        process.end(Exit::Signal(SIGKILL));
     }
     Err(FaultError::NoMemory)
 }

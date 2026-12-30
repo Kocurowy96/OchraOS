@@ -176,8 +176,9 @@ Checklist (the decisions behind it are in `docs/decisions.md`, 2026-12-23):
       their own time limit and memory
 - [x] P3a: a record for each thread, apart from its process: signals (mask, pending ones, the
       alternate stack), user and group IDs, name, CPU time; nothing new for programs yet
-- [ ] P3b: threads: `clone3`, the rest of `futex`, `exit_group`, `execve` from a thread, a real
-      `vfork`; tests with several threads, also of page faults on several CPUs
+- [x] P3b: threads: `clone3`, robust locks and the rest of `futex` without priorities,
+      `exit_group`, `execve` from a thread, a real `vfork`, `sigwait`, `/proc/<pid>/task`; tests
+      with several threads, also of memory that several CPUs use and change
 - [ ] P4: `epoll`, `eventfd`, `timerfd`, `pidfd`, of the sockets only `socketpair`; python
       with threads, asyncio, `multiprocessing` (the `fork` method), sqlite3, and chosen modules
       of CPython's own tests, with the reason for each test left out

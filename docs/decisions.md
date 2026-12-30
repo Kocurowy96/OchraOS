@@ -4,6 +4,10 @@ Short record of what was decided and why. Newest first.
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| 2026-12-30 | `clone` and `clone3` make either a thread (which shares everything) or a process (which shares nothing, or only its memory); for other mixtures of flags the answer is `EINVAL`, with a line in the debug log | processes and threads are different records here; C libraries and language runtimes use nothing else, and a program that is told no can take another way, which one that shares less than it believes cannot |
+| 2026-12-30 | Ending, stopping and `execve` are orders that each thread carries out itself on its way back to user mode; nobody ends or stops a thread from outside | a thread may hold locks or be in the middle of a change; at that one place it holds nothing |
+| 2026-12-30 | If the last thread ends with `exit`, its status is that of the process, not the main thread's | new versions of Linux do so (seen on 7.3); older ones took the main thread's, so the tests do not depend on it |
+| 2026-12-30 | Test programs may run for at most 60 seconds on the host | one CI run stood still for 24 minutes in this step, until the machine was gone, and left no trace of the program it was in |
 | 2026-12-30 | A thread's record (`thread.rs`) is apart from its process's: signal mask, signals sent to it, alternate stack, user and group IDs, name, nice value, CPU time. The change comes as a step of its own (P3a), before programs can start threads (P3b) | the owner's choice of two pitstops: P2 was one commit of almost 10,000 lines; a step that changes nothing for programs can be checked with the tests there are |
 | 2026-12-30 | User and group IDs belong to the thread, as on Linux, not to the process as POSIX says | the ABI is the specification; glibc keeps the threads the same by itself, and programs that change one thread's IDs on purpose (file servers) would otherwise get rights they did not ask for |
 | 2026-12-30 | No `rseq` and no priority-inheriting futexes in stage 4 | glibc works without `rseq`, which needs work at every switch; our scheduler has no priorities to inherit |

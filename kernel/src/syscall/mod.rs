@@ -7,6 +7,7 @@
 //! The functions are grouped by topic: files, memory and processes.
 
 mod attributes;
+mod clone;
 mod credentials;
 mod files;
 mod futex;
@@ -144,6 +145,7 @@ mod number {
     pub const GETPGID: u64 = 121;
     pub const GETSID: u64 = 124;
     pub const RT_SIGPENDING: u64 = 127;
+    pub const RT_SIGTIMEDWAIT: u64 = 128;
     pub const RT_SIGSUSPEND: u64 = 130;
     pub const SIGALTSTACK: u64 = 131;
     pub const MKNOD: u64 = 133;
@@ -209,6 +211,8 @@ mod number {
     pub const FACCESSAT: u64 = 269;
     pub const PSELECT6: u64 = 270;
     pub const PPOLL: u64 = 271;
+    pub const SET_ROBUST_LIST: u64 = 273;
+    pub const GET_ROBUST_LIST: u64 = 274;
     pub const UTIMENSAT: u64 = 280;
     pub const FALLOCATE: u64 = 285;
     pub const DUP3: u64 = 292;
@@ -223,6 +227,7 @@ mod number {
     pub const PREADV2: u64 = 327;
     pub const PWRITEV2: u64 = 328;
     pub const STATX: u64 = 332;
+    pub const CLONE3: u64 = 435;
     pub const CLOSE_RANGE: u64 = 436;
     pub const FACCESSAT2: u64 = 439;
     pub const FCHMODAT2: u64 = 452;
@@ -341,10 +346,15 @@ fn dispatch(context: &mut UserContext) {
         number::MREMAP => memory::mremap(a0, a1, a2, a3, a4),
         number::MSYNC => memory::msync(a0, a1, a2),
         number::MADVISE => memory::madvise(a0, a1, a2),
-        number::FORK | number::VFORK => process::fork(context),
-        number::CLONE => process::clone(context, a0, a1, a3),
+        number::FORK => clone::fork(context),
+        number::VFORK => clone::vfork(context),
+        number::CLONE => clone::clone(context, a0, a1, a2, a3, a4),
+        number::CLONE3 => clone::clone3(context, a0, a1),
+        number::SET_ROBUST_LIST => clone::set_robust_list(a0, a1),
+        number::GET_ROBUST_LIST => clone::get_robust_list(a0, a1, a2),
         number::EXECVE => process::execve(context, a0, a1, a2),
-        number::EXIT | number::EXIT_GROUP => process::exit(a0 as i32),
+        number::EXIT => process::exit(a0 as i32),
+        number::EXIT_GROUP => process::exit_group(a0 as i32),
         number::WAIT4 => process::wait4(a0 as i64, a1, a2, a3),
         number::GETPID => process::getpid(),
         number::GETTID => process::gettid(),
@@ -392,7 +402,7 @@ fn dispatch(context: &mut UserContext) {
         number::TIMER_DELETE => timers::timer_delete(a0),
         number::PRCTL => process::prctl(a0, a1, a2, a3, a4),
         number::ARCH_PRCTL => process::arch_prctl(a0, a1),
-        number::SET_TID_ADDRESS => process::gettid(),
+        number::SET_TID_ADDRESS => process::set_tid_address(a0),
         number::FUTEX => futex::futex(a0, a1, a2, a3, a4, a5),
         number::GETRANDOM => process::getrandom(a0, a1, a2),
         number::RT_SIGACTION => signal::rt_sigaction(a0, a1, a2, a3),
@@ -400,6 +410,7 @@ fn dispatch(context: &mut UserContext) {
         number::RT_SIGRETURN => signal::rt_sigreturn(context),
         number::RT_SIGPENDING => signal::rt_sigpending(a0, a1),
         number::RT_SIGSUSPEND => signal::rt_sigsuspend(a0, a1),
+        number::RT_SIGTIMEDWAIT => signal::rt_sigtimedwait(a0, a1, a2, a3),
         number::PAUSE => signal::pause(),
         number::KILL => signal::kill(a0 as i32, a1),
         number::SIGALTSTACK => signal::sigaltstack(context, a0, a1),
@@ -462,6 +473,13 @@ pub(crate) fn write_user(address: u64, data: &[u8]) -> Result<(), Errno> {
     copy_user(address, data.len(), Touch::Write, |range, address| {
         copy_to_user(address, &data[range])
     })
+}
+
+/// Makes the page at `address` one that the program can write to, if it may: for changes to its
+/// memory that are not copies.
+pub(crate) fn make_writable(address: u64) -> Result<(), Errno> {
+    let process = current().map_err(|_| EFAULT)?;
+    pressure::handle_fault(&process, address, Touch::Write).map_err(|_| EFAULT)
 }
 
 /// Runs `copy(part of the buffer, its user address)` for the whole buffer at once, which is

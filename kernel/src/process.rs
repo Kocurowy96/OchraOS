@@ -19,7 +19,8 @@
 //! and may read from it. A group whose members' parents are all inside it or outside the
 //! session is "orphaned": nobody could continue it, so it may not stay stopped.
 //!
-//! What runs in a process are its threads (`thread.rs`). For now there is only the main one.
+//! What runs in a process are its threads (`thread.rs`); what they do together, such as ending,
+//! is in `process/threads.rs`.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -31,22 +32,29 @@ use log::debug;
 use ochra_frame::mm::FRAME_SIZE;
 use ochra_frame::mm::frames::Reserve;
 use ochra_frame::sync::IrqMutex;
-use ochra_frame::task;
+use ochra_frame::task::{self, Differences};
 use ochra_frame::user_mode::UserContext;
 
 use crate::cpu_time::{Reading, Split};
 use crate::errno::{EACCES, EAGAIN, ECHILD, ENOMEM, EPERM, ESRCH, Errno};
 use crate::exec::{Strings, load_program};
 use crate::file::FdTable;
+use crate::futex;
 use crate::limits::Limits;
-use crate::memory::{AddressSpace, FaultError, Memory, Touch};
+use crate::memory::{AddressSpace, FaultError, Touch};
 use crate::pressure;
 use crate::sched::{self, UserThread, WaitQueue};
 use crate::signal::{self, AlternateStack, SIGCHLD, Signals};
+use crate::syscall::write_user;
 use crate::thread::Thread;
 use crate::timers::{self, Timers};
 use crate::tty::Tty;
 use crate::vfs::{self, Credentials};
+
+mod threads;
+
+use threads::Threads;
+pub use threads::{Order, leave, start_thread};
 
 pub struct Process {
     pub id: u32,
@@ -63,9 +71,9 @@ pub struct Process {
     /// Whether the process has called `execve` (its parent may no longer move it to another
     /// group, `setpgid` gives `EACCES`).
     executed: AtomicBool,
-    /// Stopped by a signal, and what `wait4` has not reported yet.
-    job: IrqMutex<Job>,
-    /// Woken when the process is continued (or killed while stopped).
+    /// That it stopped or continued, if `wait4` has not reported that yet.
+    report: IrqMutex<Option<Report>>,
+    /// Woken when the process is continued. (Whoever ends it wakes the threads themselves.)
     resumed: WaitQueue,
     /// When it started, in monotonic nanoseconds (`/proc/<pid>/stat`).
     pub started: u64,
@@ -95,9 +103,16 @@ pub struct Process {
     orphan: AtomicBool,
     /// Woken when a child exits (`wait4` waits here).
     children_changed: WaitQueue,
-    /// The main thread first, which stays as long as the process does, then the others.
     /// This lock comes before that of `signals`, and that one before the threads' own.
-    threads: IrqMutex<Vec<Arc<Thread>>>,
+    threads: IrqMutex<Threads>,
+    /// Whether the threads have orders: see [`Process::order`].
+    has_orders: AtomicBool,
+    /// Woken when a thread has ended.
+    thread_ended: WaitQueue,
+    /// It no longer runs in the memory it was started with: a parent that lent it its own
+    /// (`vfork`) can go on.
+    memory_left: AtomicBool,
+    left_memory: WaitQueue,
     pub signals: IrqMutex<Signals>,
     /// The alarms it has set, and other timers.
     pub timers: IrqMutex<Timers>,
@@ -146,14 +161,7 @@ struct Accounts {
     children: Usage,
 }
 
-/// Job control state.
-#[derive(Default)]
-struct Job {
-    stopped: bool,
-    /// What the parent's `wait4` has yet to see.
-    report: Option<Report>,
-}
-
+/// What the parent's `wait4` has yet to see.
 #[derive(Clone, Copy)]
 enum Report {
     Stopped(u8),
@@ -203,7 +211,20 @@ impl Process {
 
     /// The main thread, whose ID is that of the process.
     pub fn main(&self) -> Arc<Thread> {
-        self.threads.lock()[0].clone()
+        self.threads.lock().list[0].clone()
+    }
+
+    /// The thread with ID `id`, if it is one of this process.
+    pub fn thread(&self, id: u32) -> Option<Arc<Thread>> {
+        let threads = self.threads.lock();
+        let index = threads.list.binary_search_by_key(&id, |thread| thread.id());
+        Some(threads.list[index.ok()?].clone())
+    }
+
+    /// If it was started with `vfork`, lets the parent go on.
+    fn leave_parents_memory(&self) {
+        self.memory_left.store(true, Ordering::Release);
+        self.left_memory.wake_all();
     }
 
     /// What counts as the process's user and group for others: those of its main thread.
@@ -214,7 +235,7 @@ impl Process {
     /// Calls `look` with all its threads, the main one first (that one is there even after it
     /// has ended). Under a lock, without a copy: signals are also sent when there is no memory.
     pub fn with_threads<T>(&self, look: impl FnOnce(&[Arc<Thread>]) -> T) -> T {
-        look(&self.threads.lock())
+        look(&self.threads.lock().list)
     }
 
     pub fn group(&self) -> u32 {
@@ -223,11 +244,6 @@ impl Process {
 
     pub fn session(&self) -> u32 {
         self.session.load(Ordering::Relaxed)
-    }
-
-    /// Whether the process is stopped (`/proc/<pid>/stat`).
-    pub fn is_stopped(&self) -> bool {
-        self.job.lock().stopped
     }
 
     /// The address space; `ESRCH` once the process has exited (it never runs then).
@@ -247,13 +263,16 @@ impl Process {
     }
 
     fn usage_now(&self) -> Usage {
-        let mut reading = Reading::default();
-        let mut faults = 0;
         // Before the lock below: this takes others.
-        for thread in self.threads.lock().iter() {
-            reading.add(&thread.reading());
-            faults += thread.faults.load(Ordering::Relaxed);
-        }
+        let (reading, faults) = {
+            let threads = self.threads.lock();
+            let (mut reading, mut faults) = (threads.past, threads.past_faults);
+            for thread in &threads.list {
+                reading.add(&thread.reading());
+                faults += thread.faults.load(Ordering::Relaxed);
+            }
+            (reading, faults)
+        };
         let mut accounts = self.accounts.lock();
         if let Some(last) = accounts.last {
             return last;
@@ -303,13 +322,13 @@ impl Process {
         space: Arc<AddressSpace>,
     ) -> Self {
         Self {
-            id: main.id,
+            id: main.id(),
             parent: AtomicU32::new(parent),
             group: AtomicU32::new(group),
             session: AtomicU32::new(session),
             controlling_tty: IrqMutex::new(None),
             executed: AtomicBool::new(false),
-            job: IrqMutex::new(Job::default()),
+            report: IrqMutex::new(None),
             resumed: WaitQueue::new(),
             started: crate::time::monotonic(),
             executable: IrqMutex::new(None),
@@ -325,7 +344,11 @@ impl Process {
             exit: IrqMutex::new(None),
             orphan: AtomicBool::new(false),
             children_changed: WaitQueue::new(),
-            threads: IrqMutex::new(alloc::vec![Arc::new(main)]),
+            threads: IrqMutex::new(Threads::new(main)),
+            has_orders: AtomicBool::new(false),
+            thread_ended: WaitQueue::new(),
+            memory_left: AtomicBool::new(false),
+            left_memory: WaitQueue::new(),
             signals: IrqMutex::new(Signals::new()),
             timers: IrqMutex::new(Timers::default()),
             has_cpu_timers: AtomicBool::new(false),
@@ -415,31 +438,65 @@ pub fn set_init(process: &Process) {
     INIT.store(process.id, Ordering::Relaxed);
 }
 
+/// How many processes and threads there are, zombies too: each may need some of the reserve.
+fn tasks() -> usize {
+    TABLE.lock().len() + threads::others()
+}
+
+/// What `clone` is asked for, apart from the kind of thing it makes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Request {
+    /// The new process runs in the memory of the caller's (`CLONE_VM`).
+    pub share_memory: bool,
+    /// The caller waits until it does so no more (`CLONE_VFORK`).
+    pub wait: bool,
+    /// Signals with a handler get their default action (`CLONE_CLEAR_SIGHAND`).
+    pub reset_handlers: bool,
+    pub differences: Differences,
+    /// Where to write its ID: in the caller's memory, and in its own.
+    pub id_for_parent: Option<u64>,
+    pub id_for_child: Option<u64>,
+    /// See [`Thread::clear_at_end`].
+    pub clear_at_end: Option<u64>,
+}
+
 /// `fork`: a copy of `parent` with one thread, a copy of `caller`, that continues from
-/// `context` with 0 as the result. Returns the child's ID.
+/// `context` with 0 as the result, and otherwise as `request` says. Returns the child's ID.
 ///
 /// `EAGAIN` when there are as many processes as there may be, `ENOMEM` when memory is short,
 /// as on Linux; nothing has changed then.
-///
-/// The child finds its ID at `id_address` in its own memory, if one is given. As on Linux,
-/// nobody is told when it cannot be written there.
 pub fn fork(
     parent: &Arc<Process>,
     caller: &Thread,
     context: &UserContext,
-    id_address: Option<u64>,
+    request: &Request,
 ) -> Result<u32, Errno> {
-    if TABLE.lock().len() >= pressure::process_limit() {
+    if tasks() >= pressure::process_limit() {
         return Err(EAGAIN);
     }
     pressure::check()?;
     let reserve = pressure::reserve_for(Some(parent));
-    let space = parent.space()?.fork(reserve)?;
-    let tables = space.tables.clone();
+    let space = match request.share_memory {
+        true => parent.space()?.share(),
+        false => parent.space()?.fork(reserve)?,
+    };
     let group = parent.group.load(Ordering::Relaxed);
     let session = parent.session.load(Ordering::Relaxed);
     let main = caller.copy(new_id());
-    let child = Process::new(main, parent.id, group, session, parent.name(), space);
+    if request.share_memory && !request.wait {
+        // Both would use it at the same time.
+        main.signals.lock().alternate_stack = AlternateStack::default();
+    }
+    let clear_at_end = request.clear_at_end.unwrap_or(0);
+    main.clear_at_end.store(clear_at_end, Ordering::Relaxed);
+    let child = Process::new(
+        main,
+        parent.id,
+        group,
+        session,
+        parent.name(),
+        space.clone(),
+    );
     *child.controlling_tty.lock() = parent.controlling_tty.lock().clone();
     *child.executable.lock() = parent.executable.lock().clone();
     *child.arguments.lock() = parent.arguments.lock().clone();
@@ -454,17 +511,33 @@ pub fn fork(
     child
         .dumpable
         .store(parent.dumpable.load(Ordering::Relaxed), Ordering::Relaxed);
-    *child.signals.lock() = parent.signals.lock().for_child();
-    if let Some(address) = id_address {
-        let _ = store(&*child.space()?, address, &child.id.to_le_bytes(), reserve);
+    let mut signals = parent.signals.lock().for_child();
+    if request.reset_handlers {
+        signals.reset_handlers();
+    }
+    *child.signals.lock() = signals;
+    // As on Linux, nobody is told when the ID cannot be written there.
+    if let Some(address) = request.id_for_child {
+        let _ = store(&space, address, &child.id.to_le_bytes(), reserve);
     }
     let child = Arc::new(child);
     let user = main_thread_of(child.clone());
-    let Some(task) = sched::fork_task(tables, context, user, reserve) else {
-        release(&*child.space()?);
+    let tables = space.tables.clone();
+    let Some(task) = sched::fork_task(tables, context, request.differences, user, reserve) else {
+        space.leave();
         return Err(ENOMEM);
     };
+    if let Some(address) = request.id_for_parent {
+        let _ = write_user(address, &child.id.to_le_bytes());
+    }
     start(&child, task);
+    if request.wait {
+        // Not for signals, only if this thread is to end: the child uses its stack.
+        child.left_memory.wait_until(|| {
+            let left = child.memory_left.load(Ordering::Acquire);
+            (left || parent.order(caller) == Order::End).then_some(())
+        });
+    }
     Ok(child.id)
 }
 
@@ -491,10 +564,11 @@ fn store(
 }
 
 /// `execve`: replaces the program of the current process, whose running thread is `thread`. On
-/// success the caller's context starts the new program; on failure nothing has changed.
+/// success the caller's context starts the new program, and `thread` is the only one; on failure
+/// nothing has changed.
 pub fn exec(
     process: &Process,
-    thread: &Thread,
+    thread: &Arc<Thread>,
     context: &mut UserContext,
     path: &str,
     arguments: Strings,
@@ -504,7 +578,9 @@ pub fn exec(
     let cwd = process.cwd.lock().clone();
     let credentials = thread.credentials.lock().clone();
     let image = load_program(&cwd, &credentials, path, arguments, environment)?;
+    process.become_only_thread(thread)?;
     // From here on nothing can fail: the old program is gone.
+    futex::leave_behind(process, thread);
     process.note_memory();
     timers::delete_all(process, true);
     process.dumpable.store(true, Ordering::Relaxed);
@@ -518,8 +594,9 @@ pub fn exec(
     process.executed.store(true, Ordering::Relaxed);
     task::replace_space(image.space.tables.clone());
     if let Some(old) = old {
-        release(&old);
+        old.leave();
     }
+    process.leave_parents_memory();
     task::set_fs_base(0).expect("0 is a user address");
     task::reset_fpu();
     let closed = process.files.lock().take_close_on_exec();
@@ -539,21 +616,12 @@ pub fn exec(
     Ok(())
 }
 
-/// Lets go of the files mapped in an address space that nobody runs in any more. Someone going
-/// through the users of a file may still hold the address space itself for a moment; the files
-/// are closed now, so that the program's file can be written to once its end is known.
-fn release(space: &AddressSpace) {
-    let memory = core::mem::replace(&mut *space.memory.lock(), Memory::new(0));
-    drop(memory);
-}
-
-/// Ends the current process: releases its memory and files, hands its children to init,
-/// tells its parent (`SIGCHLD`), and ends the task. The process stays a zombie until reaped,
-/// unless the parent said it will not reap (`SIGCHLD` ignored, or `SA_NOCLDWAIT`).
+/// Ends the current process, with its last thread: releases its memory and files, hands its
+/// children to init, tells its parent (`SIGCHLD`), and ends the task. The process stays a zombie
+/// until reaped, unless the parent said it will not reap (`SIGCHLD` ignored, or `SA_NOCLDWAIT`).
 ///
-/// It takes the caller's `Arc`: this function never returns, so a reference the caller kept
-/// would never be dropped, and the process record would stay on the heap forever.
-pub fn exit(process: Arc<Process>, exit: Exit) -> ! {
+/// It takes the caller's `Arc`: see [`leave`].
+fn exit(process: Arc<Process>, exit: Exit) -> ! {
     let id = process.id;
     if INIT.load(Ordering::Relaxed) == id {
         panic!("init (process {id}) {exit}");
@@ -575,10 +643,10 @@ pub fn exit(process: Arc<Process>, exit: Exit) -> ! {
     process.accounts.lock().last = Some(usage);
     // Before the parent hears of it, as on Linux: it may count on having the memory back.
     let space = process.space.lock().take();
-    task::leave_space();
     if let Some(space) = space {
-        release(&space);
+        space.leave();
     }
+    process.leave_parents_memory();
     leave_filesystems(&process);
     *process.exit.lock() = Some(exit);
 
@@ -711,14 +779,14 @@ pub fn wait(
                 found = Some((child.clone(), exit.wait_status(), true));
                 break;
             }
-            let mut job = child.job.lock();
-            let status = match job.report {
+            let mut report = child.report.lock();
+            let status = match *report {
                 // As the `W*` macros decode it: 0x7f marks "stopped", 0xffff "continued".
                 Some(Report::Stopped(signal)) if also.stopped => u32::from(signal) << 8 | 0x7f,
                 Some(Report::Continued) if also.continued => 0xffff,
                 _ => continue,
             };
-            job.report = None;
+            *report = None;
             found = Some((child.clone(), status, false));
             break;
         }
@@ -737,45 +805,6 @@ pub fn wait(
             None => None,
         }
     })?
-}
-
-/// Stops the current process (a stop signal with the default action) until it is continued
-/// or killed. Its parent hears of it through `SIGCHLD` (unless `SA_NOCLDSTOP`) and `wait4`.
-pub fn stop(process: &Arc<Process>, signal: u8) {
-    {
-        let mut job = process.job.lock();
-        job.stopped = true;
-        job.report = Some(Report::Stopped(signal));
-    }
-    debug!(
-        "process {} ({}) stopped by signal {signal}",
-        process.id,
-        process.name()
-    );
-    notify_parent(process, signal::child_stopped(process, Some(signal)));
-    // Not interruptible: other signals wait until `SIGCONT`; only `SIGKILL` ends a stop.
-    process.resumed.wait_until(|| {
-        let stopped = process.job.lock().stopped;
-        (!stopped || signal::kill_pending(process)).then_some(())
-    });
-}
-
-/// `SIGCONT` was sent: a stopped process runs again, and its parent hears of it.
-pub fn resume(process: &Process) {
-    let was_stopped = {
-        let mut job = process.job.lock();
-        let was_stopped = job.stopped;
-        if was_stopped {
-            job.stopped = false;
-            job.report = Some(Report::Continued);
-        }
-        was_stopped
-    };
-    if was_stopped {
-        debug!("process {} ({}) continued", process.id, process.name());
-        process.resumed.wake_all();
-        notify_parent(process, signal::child_stopped(process, None));
-    }
 }
 
 /// Tells the parent that `process` stopped or continued.
@@ -813,9 +842,9 @@ fn orphaned_in(table: &BTreeMap<u32, Arc<Process>>, group: u32, ignore: Option<u
 }
 
 fn has_stopped_members(table: &BTreeMap<u32, Arc<Process>>, group: u32) -> bool {
-    table.values().any(|member| {
-        member.group() == group && member.exit().is_none() && member.job.lock().stopped
-    })
+    table
+        .values()
+        .any(|member| member.group() == group && member.exit().is_none() && member.is_stopped())
 }
 
 /// The groups that `exiting`'s exit leaves orphaned with stopped members (Linux's
@@ -868,11 +897,9 @@ pub fn find_thread(id: u32) -> Option<UserThread> {
         return Some(main_thread_of(process.clone()));
     }
     table.values().find_map(|process| {
-        let threads = process.threads.lock();
-        let thread = threads.iter().find(|thread| thread.id == id)?;
         Some(UserThread {
             process: process.clone(),
-            thread: thread.clone(),
+            thread: process.thread(id)?,
         })
     })
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Process syscalls: `fork`, `execve`, `exit`, `wait4`, IDs, and per-thread settings.
+//! Process syscalls: `execve`, `exit`, `wait4`, IDs, and per-thread settings. `fork` and its
+//! relatives are in `clone.rs`.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -12,34 +13,12 @@ use ochra_frame::{random, task};
 
 use super::usage::rusage;
 use super::{SyscallResult, current, current_thread, read_string, read_u64, read_user, write_user};
-use crate::errno::{E2BIG, EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOSYS, EPERM, ESRCH, Errno};
+use crate::errno::{E2BIG, EFAULT, EINVAL, ENAMETOOLONG, ENOENT, EPERM, ESRCH, Errno};
 use crate::exec::Strings;
 use crate::memory::STACK_LIMIT;
 use crate::process::{self, Exit, Selector};
 use crate::signal::MAX_SIGNAL;
-
-/// `fork()` (and `vfork()`, which may behave as `fork`: the parent just does not wait).
-pub fn fork(context: &UserContext) -> SyscallResult {
-    process::fork(&current()?, &*current_thread()?, context, None).map(u64::from)
-}
-
-/// `clone(flags, stack, parent_tid, child_tid, tls)`: only the forms that are a `fork` (no
-/// shared memory, no new stack, `SIGCHLD` at exit). Threads come in P3b.
-///
-/// glibc's `fork` asks for its thread ID in the child's memory (`CLONE_CHILD_SETTID`), and to
-/// have it cleared when the child ends (`CLONE_CHILD_CLEARTID`). The latter is for others who
-/// share the memory; as here nobody can, there is nothing to do (nor does Linux do it then).
-pub fn clone(context: &UserContext, flags: u64, stack: u64, child_tid: u64) -> SyscallResult {
-    const SIGCHLD: u64 = 17;
-    const CHILD_CLEARTID: u64 = 0x20_0000;
-    const CHILD_SETTID: u64 = 0x100_0000;
-    if flags & !(CHILD_CLEARTID | CHILD_SETTID) != SIGCHLD || stack != 0 {
-        debug!("clone with flags {flags:#x} is not implemented");
-        return Err(ENOSYS);
-    }
-    let child_tid = (flags & CHILD_SETTID != 0).then_some(child_tid);
-    process::fork(&current()?, &*current_thread()?, context, child_tid).map(u64::from)
-}
+use crate::thread;
 
 /// Longest path `execve` takes, with its NUL (Linux's `PATH_MAX`).
 const PATH_MAX: usize = 4096;
@@ -88,17 +67,28 @@ fn read_strings(array: u64, total: &mut usize) -> Result<Strings, Errno> {
     }
 }
 
-/// `exit(status)` / `exit_group(status)` (the same while processes have one thread).
+/// `exit(status)`: ends the calling thread. If it is the last one, the process ends with that
+/// status.
 pub fn exit(status: i32) -> SyscallResult {
     let exit = Exit::Status(status as u8);
-    match process::current() {
-        Some(process) => process::exit(process, exit),
-        None => {
+    match (process::current(), thread::current()) {
+        (Some(process), Some(thread)) => process::leave(process, thread, exit),
+        _ => {
             let name = task::current().map_or("?", |task| task.name());
             info!("user task {name} {exit}");
             crate::sched::exit_current()
         }
     }
+}
+
+/// `exit_group(status)`: ends the process. The calling thread ends like all the others, on its
+/// way back to the program.
+pub fn exit_group(status: i32) -> SyscallResult {
+    let Some(process) = process::current() else {
+        return exit(status);
+    };
+    process.end(Exit::Status(status as u8));
+    Ok(0)
 }
 
 /// `wait4(pid, wstatus, options, rusage)`.
@@ -107,7 +97,8 @@ pub fn wait4(pid: i64, status: u64, options: u64, usage: u64) -> SyscallResult {
     /// Also report children that stopped, and that continued.
     const WUNTRACED: u64 = 2;
     const WCONTINUED: u64 = 8;
-    // Thread-related, meaningless while processes have one thread.
+    // Which children count: those of the calling thread only; and those that end without
+    // `SIGCHLD`, which there are none of. All children are those of the process here.
     const WNOTHREAD: u64 = 0x2000_0000;
     const WALL: u64 = 0x4000_0000;
     const WCLONE: u64 = 0x8000_0000;
@@ -144,10 +135,17 @@ pub fn getpid() -> SyscallResult {
     Ok(u64::from(current()?.id))
 }
 
-/// `gettid()`; also `set_tid_address()`, which returns the same. Its pointer only matters for
-/// threads.
+/// `gettid()`.
 pub fn gettid() -> SyscallResult {
-    Ok(u64::from(current_thread()?.id))
+    Ok(u64::from(current_thread()?.id()))
+}
+
+/// `set_tid_address(tidptr)`: where to clear the thread's ID, and wake whoever waits there, when
+/// it ends. Returns the ID.
+pub fn set_tid_address(address: u64) -> SyscallResult {
+    let thread = current_thread()?;
+    thread.clear_at_end.store(address, Ordering::Relaxed);
+    Ok(u64::from(thread.id()))
 }
 
 /// `getppid()`: 0 for a process the kernel started (init too, as in Linux).
