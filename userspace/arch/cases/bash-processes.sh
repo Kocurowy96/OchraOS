@@ -17,7 +17,9 @@ exec 6<> five; read -r -u 6 line; echo "$line"; exec 6<&-
 echo again >> five; wc -l < five
 set -o noclobber; (echo no > five); echo yes >| five; set +o noclobber; cat five
 comm -3 <(seq 3) <(seq 4)
-paste <(seq 3) <(seq 4 6) > >(tac > reversed); wait $!; cat reversed
+# `$!` is not the one that reads here: bash starts that in the child that becomes `paste`.
+mkfifo done; paste <(seq 3) <(seq 4 6) > >(tac > reversed; echo > done); read -r < done; cat reversed
+: <(exit 4); wait $!; echo "substitution $?"
 coproc { while read -r line; do echo "got $line"; done; }
 echo hello >&"${COPROC[1]}"; read -r answer <&"${COPROC[0]}"; echo "$answer"
 eval "exec ${COPROC[1]}>&-"; wait

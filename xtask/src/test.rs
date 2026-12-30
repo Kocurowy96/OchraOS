@@ -21,7 +21,8 @@
 //! output and exit status must be exactly what the same binaries give on the host Linux.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -1004,9 +1005,13 @@ pub fn run(selection: &Selection) -> Result<()> {
         .collect();
     let mut on_host = Vec::new();
     if !logs_of("usertests").is_empty() {
+        step("running the test programs on the host");
+        let mut log = HostLog::create()?;
         for program in &tests {
-            on_host.push(host_result(program)?);
+            log.note(&program.path)?;
+            on_host.push(host_result(program, &mut log)?);
         }
+        log.note("all done")?;
     }
     across(
         "linux abi: user programs give the same results as on the host",
@@ -1136,10 +1141,13 @@ impl Outcome {
 /// or `OCHRA_ROOT_ON_HOST=sudo`, as CI sets, for `sudo -n`), it runs, and the file must
 /// match: a file that went out of date fails here, with the host's output in
 /// `build/<name>.host-output`.
-fn host_result(program: &userspace::Program) -> Result<std::result::Result<Outcome, String>> {
+fn host_result(
+    program: &userspace::Program,
+    log: &mut HostLog,
+) -> Result<std::result::Result<Outcome, String>> {
     let name = &program.path[program.path.rfind('/').map_or(0, |slash| slash + 1)..];
     if !name.ends_with("_root") {
-        return run_on_host(program, false).map(Ok);
+        return run_on_host(program, false, log).map(Ok);
     }
     let file = crate::root().join(format!("userspace/tests/{name}.expected"));
     let text =
@@ -1170,7 +1178,7 @@ fn host_result(program: &userspace::Program) -> Result<std::result::Result<Outco
         Err(_) if host_is_root()? => false,
         Err(_) => return Ok(Ok(expected)),
     };
-    let on_host = run_on_host(program, use_sudo)?;
+    let on_host = run_on_host(program, use_sudo, log)?;
     if on_host == expected {
         return Ok(Ok(expected));
     }
@@ -1199,8 +1207,60 @@ fn host_is_root() -> Result<bool> {
 /// one; without a limit, one that hangs there would keep CI busy for hours and say nothing.
 const HOST_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// What the test programs do on the host, line by line, in `build/test-host.log`. In CI the whole
+/// machine sometimes stands still in this step, and then what xtask prints is lost with it; this
+/// file is among the logs that are kept.
+struct HostLog {
+    file: File,
+    started: Instant,
+}
+
+impl HostLog {
+    fn create() -> Result<Self> {
+        let mut log = Self {
+            file: File::create(build_dir()?.join("test-host.log"))?,
+            started: Instant::now(),
+        };
+        log.note_machine(None)?;
+        Ok(log)
+    }
+
+    fn note(&mut self, text: &str) -> Result<()> {
+        let seconds = self.started.elapsed().as_secs_f64();
+        writeln!(self.file, "[{seconds:9.3}] {text}")?;
+        Ok(())
+    }
+
+    /// What the machine is busy with: data that has yet to go to the disk, how long tasks had to
+    /// wait for the CPU, the disk or memory, and where `child` is in the kernel.
+    fn note_machine(&mut self, child: Option<&Child>) -> Result<()> {
+        // A host may lack some of these files: then they are not worth an error.
+        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+        let memory = read("/proc/meminfo");
+        let wanted = ["MemAvailable:", "Dirty:", "Writeback:"];
+        for line in memory.lines() {
+            if wanted.iter().any(|name| line.starts_with(name)) {
+                self.note(&format!("    {line}"))?;
+            }
+        }
+        for what in ["cpu", "io", "memory"] {
+            for line in read(&format!("/proc/pressure/{what}")).lines() {
+                self.note(&format!("    {what}: {line}"))?;
+            }
+        }
+        if let Some(child) = child {
+            let id = child.id();
+            let status = read(&format!("/proc/{id}/status"));
+            let state = status.lines().find(|line| line.starts_with("State:"));
+            let place = read(&format!("/proc/{id}/wchan"));
+            self.note(&format!("    {} in {place}", state.unwrap_or("State: ?")))?;
+        }
+        Ok(())
+    }
+}
+
 /// Runs `program` on the host (as root through `sudo -n` if `sudo`).
-fn run_on_host(program: &userspace::Program, sudo: bool) -> Result<Outcome> {
+fn run_on_host(program: &userspace::Program, sudo: bool, log: &mut HostLog) -> Result<Outcome> {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     let mut command = if sudo {
@@ -1229,14 +1289,26 @@ fn run_on_host(program: &userspace::Program, sudo: bool) -> Result<Outcome> {
             }
         }
     });
+    /// How long to wait before a look at the clock, and at the machine.
+    const TICK: Duration = Duration::from_secs(5);
     let deadline = Instant::now() + HOST_TIMEOUT;
     let mut output = Vec::new();
     loop {
-        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let asked = Instant::now();
+        let wait = deadline.saturating_duration_since(asked).min(TICK);
+        match receiver.recv_timeout(wait) {
             Ok(bytes) => output.extend(bytes),
             // The program and all it started have ended, or at least closed their output.
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                let late = asked.elapsed().saturating_sub(wait);
+                if late > Duration::from_secs(1) {
+                    log.note(&format!("    xtask itself did not run for {late:.1?}"))?;
+                }
+                log.note_machine(Some(&child))?;
+                if Instant::now() < deadline {
+                    continue;
+                }
                 // With `sudo` this may fail, and what the program started goes on either way:
                 // the error is what matters.
                 let _ = child.kill();
