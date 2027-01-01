@@ -33,6 +33,8 @@ mod ext4;
 #[cfg(feature = "selftest")]
 mod locks;
 #[cfg(feature = "selftest")]
+mod logged;
+#[cfg(feature = "selftest")]
 mod mapped;
 #[cfg(feature = "selftest")]
 mod quota;
@@ -309,6 +311,7 @@ pub fn run_checks() {
     check_timer();
     check_user_space();
     check_terminal();
+    logged::check_log();
     crate::process::number::check();
     storage::check_acpi();
     storage::check_pci();

@@ -61,6 +61,11 @@ const PAIRS_IN_LOG: &str = "user 4005 is at the limit for pipes and sockets, 160
 const MESSAGES_IN_LOG: &str = "user 4006 is at the limit for pipes and sockets, 1516 kB: \
      /checks/sockets has the most, 1516 kB (process ";
 
+/// What the kernel says of `/checks/logname`, a program whose path holds a whole line of this log and
+/// more. (The lines here are without the sequences for colours, so a real ESC would be missing.)
+const FORGED_IN_LOG: &str =
+    r"(/tmp/a\n[INFO  cpu0] kernel: a lie\u{1b}[2K\u{9b}2K\u{202e}\\): Page fault at 0x8";
+
 /// Lines that must appear in every boot, before the kernel does anything case-specific.
 const BOOT: &[&str] = &[
     r"/\_____/\",
@@ -132,6 +137,7 @@ const BOOT: &[&str] = &[
     "self-test timer: ok",
     "self-test user space: ok",
     "self-test terminal: ok",
+    r"self-test log: ok, forgotten: \n\u{1b}[2K\u{9b}2K",
     "self-test numbers: ok",
     "self-test acpi: ok",
     "self-test pci: ok",
@@ -172,6 +178,8 @@ const CASES: &[Case] = &[
             PAIRS_IN_LOG,
             MESSAGES_IN_LOG,
             "sockets: all 94 checks passed",
+            FORGED_IN_LOG,
+            "logname: a program with a forged path was killed",
             // The disks: /proc/partitions as Linux formats it, the block device files, and
             // the pattern partitions read whole (their checksums: `check_partition_sums`).
             "major minor  #blocks  name",
@@ -476,6 +484,8 @@ const CASES: &[Case] = &[
             PAIRS_IN_LOG,
             MESSAGES_IN_LOG,
             "sockets: all 94 checks passed",
+            FORGED_IN_LOG,
+            "logname: a program with a forged path was killed",
             "blockdev: all 180 checks passed",
             "ext4: all checks passed (",
             "erofs: all checks passed (",

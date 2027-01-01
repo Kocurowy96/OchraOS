@@ -69,6 +69,9 @@ Stage 4, full userspace (in progress).
   programs of others. Now a user has a limit for it, as on Linux (`pipe-user-pages-soft` and
   `pipe-user-pages-hard` in `/proc/sys/fs`), and the second one is on from the start. The log says
   which program has the most.
+- A program could add lines to the kernel's log that looked like the kernel's own, or hide some of
+  it, with special characters in its path. They are shown as text now, such as `\n`. Nor can a
+  program's name add lines to `/proc/<pid>/status` any more.
 
 ## Stage 3: files and disks — 2026-12-23
 

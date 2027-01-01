@@ -41,6 +41,7 @@ use crate::exec::{Strings, load_program};
 use crate::file::{Descriptor, FdTable, OpenFile};
 use crate::futex;
 use crate::limits::Limits;
+use crate::logger::Foreign;
 use crate::memory::{AddressSpace, FaultError, Touch};
 use crate::pidfd::{Life, ProcessFile, Stage};
 use crate::pressure;
@@ -239,18 +240,6 @@ impl Process {
 
     pub fn name(&self) -> String {
         self.name.lock().clone()
-    }
-
-    /// The name for a line in the log. It is the path of the program, so whoever started it has
-    /// chosen it: it must not end the line and begin one that looks like the kernel's, or change
-    /// the colours of the terminal.
-    pub fn name_for_log(&self) -> String {
-        const MOST: usize = 100;
-        let name = self.name();
-        name.chars()
-            .take(MOST)
-            .flat_map(char::escape_debug)
-            .collect()
     }
 
     /// The main thread, whose ID is that of the process.
@@ -742,7 +731,7 @@ fn exit(process: Arc<Process>, exit: Exit) -> ! {
     }
     // In debug builds only: Linux logs no process's end either, and on the console it would
     // come between a program's output and the shell's prompt.
-    debug!("process {id} ({}) {exit}", process.name());
+    debug!("process {id} ({}) {exit}", Foreign(&process.name()));
     // A session leader's exit hangs up its controlling terminal (`man 2 _exit`).
     if process.session() == id
         && let Some(tty) = controlling_tty(&process)

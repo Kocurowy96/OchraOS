@@ -9,6 +9,14 @@
 //! ```text
 //! [INFO  cpu0] kernel::boot: message
 //! ```
+//!
+//! Some of the text in it is not the kernel's own: the path of a program, what a disk says its
+//! name is. Whoever chose it must not be able to end the line and begin one that looks like the
+//! kernel's, nor to send the terminal of whoever reads the log a sequence that hides or replaces
+//! what is there. So such text goes through [`Foreign`]; and because that can be forgotten, the
+//! logger itself lets no control character through, whoever wrote it.
+
+use core::fmt::{self, Write};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
@@ -67,9 +75,62 @@ impl Log for SerialLogger {
             record.level(),
             ochra_frame::cpu_local::cpu_index(),
             record.target(),
-            record.args()
+            Message(record.args())
         );
     }
 
     fn flush(&self) {}
+}
+
+/// Text from outside the kernel, for a line of the log or the message of a panic: a name or a path
+/// that a user, a device or the command line has chosen. At most 100 characters of it.
+///
+/// What cannot be seen is written as in a Rust string, `\n` or `\u{1b}`, and so is the backslash:
+/// then nothing else can look like it.
+pub struct Foreign<'a>(pub &'a str);
+
+impl fmt::Display for Foreign<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MOST: usize = 100;
+        let mut characters = self.0.chars();
+        for character in characters.by_ref().take(MOST) {
+            match character {
+                '\\' => f.write_str("\\\\")?,
+                _ => write_visibly(f, character)?,
+            }
+        }
+        match characters.next() {
+            Some(_) => f.write_char('…'),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A whole message, without the control characters that somebody forgot in it. Backslashes stay:
+/// they may come from [`Foreign`].
+pub struct Message<'a>(pub &'a fmt::Arguments<'a>);
+
+impl fmt::Display for Message<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Filter<'a, 'b>(&'a mut fmt::Formatter<'b>);
+        impl Write for Filter<'_, '_> {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                text.chars()
+                    .try_for_each(|character| write_visibly(self.0, character))
+            }
+        }
+        Filter(f).write_fmt(*self.0)
+    }
+}
+
+/// Writes `character`, or its number if it cannot be seen. That is more than the control
+/// characters: others turn the direction of the text around, or take no room.
+fn write_visibly(out: &mut impl Write, character: char) -> fmt::Result {
+    match character {
+        // These would get a backslash, as they end a string.
+        '"' | '\'' | '\\' => out.write_char(character),
+        _ => character
+            .escape_debug()
+            .try_for_each(|part| out.write_char(part)),
+    }
 }

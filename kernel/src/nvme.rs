@@ -30,6 +30,7 @@ use ochra_frame::mm::{FRAME_SIZE, PhysAddr};
 
 use crate::block::{self, BlockDevice, DmaBuffer};
 use crate::errno::{EIO, ENOMEM, EPERM, Errno};
+use crate::logger::Foreign;
 use crate::pci::{BarKind, Device};
 use crate::sched;
 
@@ -557,8 +558,10 @@ fn set_up(
     };
     let namespace_count = identify.read_u32(516 / 4);
     info!(
-        "{name}: {model} (serial {serial}, firmware {firmware}), NVMe {}.{}, \
-         up to {} KiB per command",
+        "{name}: {} (serial {}, firmware {}), NVMe {}.{}, up to {} KiB per command",
+        Foreign(&model),
+        Foreign(&serial),
+        Foreign(&firmware),
         version >> 16,
         (version >> 8) & 0xff,
         controller.max_transfer / 1024

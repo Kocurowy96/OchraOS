@@ -23,6 +23,7 @@ pub use buffer::DmaBuffer;
 use cache::Cache;
 
 use crate::errno::{EINVAL, EIO, Errno};
+use crate::logger::Foreign;
 
 pub trait BlockDevice: Send + Sync {
     /// The name in `/dev` (`nvme0n1`, `nvme0n1p1`…).
@@ -307,7 +308,7 @@ pub fn add_disk(disk: Arc<dyn BlockDevice>, numbering: Numbering) {
         names.push(alloc::format!(
             "{} \"{}\" {} KiB",
             partition.name,
-            partition.label,
+            Foreign(&partition.label),
             partition.size() / 1024
         ));
         let start = partition.start * u64::from(disk.block_size());

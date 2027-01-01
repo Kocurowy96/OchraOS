@@ -114,6 +114,9 @@ cd /
 # What a user may keep in sockets. (The same: it leaves the limits as they were.)
 /checks/sockets
 
+# What a program that wants to be taken for the kernel looks like in the log.
+/checks/logname
+
 # Disks, when the test disks of `cargo xtask` are there: the partitions the kernel found, the
 # block device files (/checks/blockdev checks its own results), the ext4 and EROFS
 # filesystems on them mounted (/checks/ext4 and /checks/erofs, the same), and the pattern partition of every test disk (NVMe and

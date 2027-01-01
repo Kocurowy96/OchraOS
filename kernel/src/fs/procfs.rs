@@ -734,7 +734,9 @@ fn status(process: &Seen) -> Result<String, Errno> {
     let thread = &process.thread;
     let credentials = thread.credentials.lock().clone();
     let mut text = String::new();
-    let _ = writeln!(text, "Name:\t{}", thread.name());
+    // As on Linux, or a program could give itself a name that holds the other lines as well.
+    let name = thread.name().replace('\\', "\\\\").replace('\n', "\\n");
+    let _ = writeln!(text, "Name:\t{name}");
     let umask = process.umask.load(Ordering::Relaxed);
     let _ = writeln!(text, "Umask:\t{umask:04o}");
     let _ = writeln!(text, "State:\t{letter} ({state})");

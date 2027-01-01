@@ -65,6 +65,8 @@ use ochra_frame::boot::MemoryKind;
 use ochra_frame::mm::{FRAME_SIZE, frames, heap, paging};
 use ochra_frame::smp::{self, CpuInfo};
 
+use crate::logger::Foreign;
+
 ochra_frame::entry!(main);
 
 /// Called by `ochra-frame` once the serial port works and the boot protocol is checked.
@@ -192,7 +194,7 @@ fn start_init(command_line: &str) {
     if vfs::is_executable(ramdisk) {
         match run_init(ramdisk) {
             Ok(()) => return,
-            Err(errno) => log::error!("Failed to execute {ramdisk} (error -{errno})"),
+            Err(errno) => log::error!("Failed to execute {} (error -{errno})", Foreign(ramdisk)),
         }
     } else {
         fs::root::mount_root(&fs::root::options(command_line));
@@ -200,7 +202,7 @@ fn start_init(command_line: &str) {
     if let Some(init) = argument("init=") {
         match run_init(init) {
             Ok(()) => return,
-            Err(errno) => panic!("Requested init {init} failed (error -{errno})."),
+            Err(errno) => panic!("Requested init {} failed (error -{errno}).", Foreign(init)),
         }
     }
     for path in ["/sbin/init", "/etc/init", "/bin/init", "/bin/sh"] {
@@ -231,7 +233,7 @@ fn run_init(path: &str) -> Result<(), errno::Errno> {
     let environment: [&[u8]; 2] = [b"HOME=/", b"TERM=linux"];
     let process = process::spawn(path, &[path.as_bytes()], &environment, files)?;
     process::set_init(&process);
-    info!("started {path} as process {}", process.id);
+    info!("started {} as process {}", Foreign(path), process.id);
     Ok(())
 }
 

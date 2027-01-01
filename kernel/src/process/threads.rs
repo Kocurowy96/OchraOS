@@ -29,6 +29,7 @@ use ochra_frame::user_mode::UserContext;
 use super::{Change, Exit, Process, Request, exit, notify_parent, number, store, tasks};
 use crate::cpu_time::Reading;
 use crate::errno::{EAGAIN, ENOMEM, ERESTARTNOINTR, Errno};
+use crate::logger::Foreign;
 use crate::sched::{self, UserThread};
 use crate::signal;
 use crate::syscall::write_user;
@@ -312,7 +313,7 @@ impl Process {
         debug!(
             "process {} ({}) stopped by signal {signal}",
             self.id,
-            self.name()
+            Foreign(&self.name())
         );
         notify_parent(self, signal::child_info(self, Change::Stopped(signal)));
     }
@@ -332,7 +333,7 @@ impl Process {
         });
         self.resumed.wake_all();
         if was_stopped {
-            debug!("process {} ({}) continued", self.id, self.name());
+            debug!("process {} ({}) continued", self.id, Foreign(&self.name()));
             notify_parent(self, signal::child_info(self, Change::Continued));
         }
     }

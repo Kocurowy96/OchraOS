@@ -34,6 +34,22 @@ static void name(void) {
     report("a bad address", prctl(PR_SET_NAME, 8));
 }
 
+// A name with the end of a line in it must not add lines to the files that hold it.
+static void name_of_two_lines(void) {
+    prctl(PR_SET_NAME, "a\nUid:\t0\\\x1b[2K");
+    char text[256] = "";
+    int fd = open("/proc/self/status", O_RDONLY);
+    read(fd, text, sizeof text - 1);
+    close(fd);
+    *strstr(text, "Umask:") = 0;
+    printf("status: ");
+    // The shell that shows this would obey ESC.
+    for (char *c = text; *c; c++) {
+        printf(*c < ' ' ? "<%d>" : "%c", *c);
+    }
+    printf("\n");
+}
+
 static int ends[2];
 
 static void parent_death(void) {
@@ -148,6 +164,7 @@ static void attributes(void) {
 
 int main(void) {
     name();
+    name_of_two_lines();
     parent_death();
     rights();
     niceness();

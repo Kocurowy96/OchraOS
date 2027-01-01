@@ -36,6 +36,7 @@ use ochra_frame::mm::{FRAME_SIZE, heap};
 use ochra_frame::sync::IrqMutex;
 
 use crate::errno::{ENOMEM, Errno};
+use crate::logger::Foreign;
 use crate::memory::{AddressSpace, FaultError, Touch};
 use crate::process::{self, Exit, Process};
 use crate::signal::SIGKILL;
@@ -222,7 +223,7 @@ pub fn handle_fault(process: &Process, address: u64, touch: Touch) -> Result<(),
         warn!(
             "Out of memory: Killed process {} ({}), resident {} kB",
             process.id,
-            process.name(),
+            Foreign(&process.name()),
             space.tables.resident() * FRAME_SIZE / 1024
         );
         /// Less than this (1 MiB) is not the reason.

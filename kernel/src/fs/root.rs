@@ -36,6 +36,7 @@ use log::{info, warn};
 use crate::block::{self, PartitionInfo};
 use crate::errno::{EACCES, EINVAL, ENODEV, ENXIO, Errno};
 use crate::fs::{self, DISK_FILESYSTEMS};
+use crate::logger::Foreign;
 use crate::vfs::{self, NewMount};
 
 /// What the kernel command line says about the root.
@@ -131,7 +132,8 @@ fn by_partuuid(text: &str, devices: &[Candidate]) -> Result<(u32, u32), Errno> {
     if count > 1 {
         // Linux takes the first one too, but says nothing.
         warn!(
-            "root=PARTUUID={uuid}: {count} partitions match; using the first, {}",
+            "root=PARTUUID={}: {count} partitions match; using the first, {}",
+            Foreign(uuid),
             found.name
         );
     }
@@ -221,7 +223,7 @@ pub fn mount_root(options: &Options) {
                     // Opening the device failed (or the type is unknown): no use trying more.
                     warn!(
                         "VFS: Cannot open root device \"{}\" or {block}: error -{error}",
-                        options.root
+                        Foreign(options.root)
                     );
                     if options.root.starts_with("UUID=") {
                         warn!(
@@ -253,7 +255,7 @@ pub fn mount_root(options: &Options) {
     warn!("No filesystem could mount root, tried: {tried}");
     panic!(
         "VFS: Unable to mount root fs on \"{}\" or {block}",
-        options.root
+        Foreign(options.root)
     );
 }
 

@@ -8,6 +8,8 @@ use alloc::vec::Vec;
 use log::{info, warn};
 use ochra_frame::BootInfo;
 
+use crate::logger::Foreign;
+
 /// Reads the tables and logs them. Returns whether there are any.
 pub fn init(boot: &BootInfo) -> bool {
     match ochra_frame::acpi::init(boot) {
@@ -20,12 +22,14 @@ pub fn init(boot: &BootInfo) -> bool {
             info!(
                 "acpi: revision {}, OEM \"{}\", {} lists {} tables: {}",
                 report.revision,
-                core::str::from_utf8(&report.oem_id)
-                    .unwrap_or("?")
-                    .trim_end(),
+                Foreign(
+                    core::str::from_utf8(&report.oem_id)
+                        .unwrap_or("?")
+                        .trim_end()
+                ),
                 core::str::from_utf8(&report.root).unwrap_or("?"),
                 tables.len(),
-                names.join(" ")
+                Foreign(&names.join(" "))
             );
             for table in tables.iter().filter(|table| !table.checksum_ok) {
                 warn!(

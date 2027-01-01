@@ -35,6 +35,7 @@ use ochra_frame::mm::{FRAME_SIZE, PhysAddr};
 
 use crate::block::{self, BlockDevice, DmaBuffer};
 use crate::errno::{EIO, EPERM, Errno};
+use crate::logger::Foreign;
 use crate::pci::{BarKind, Device};
 use crate::sched;
 
@@ -712,7 +713,11 @@ fn identify(port: Port) -> Result<Disk, String> {
             let name = block::scsi_disk_name(index);
             info!(
                 "{name}: {} (serial {}, firmware {}) on {} port {}",
-                identity.model, identity.serial, identity.firmware, port.hba.name, port.number
+                Foreign(&identity.model),
+                Foreign(&identity.serial),
+                Foreign(&identity.firmware),
+                port.hba.name,
+                port.number
             );
             Ok(Disk {
                 port,

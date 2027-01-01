@@ -47,6 +47,7 @@ use crate::errno::{
     EFAULT, ENOSYS, ERESTART_RESTARTBLOCK, ERESTARTNOHAND, ERESTARTNOINTR, ERESTARTSYS, Errno,
 };
 use crate::hostname;
+use crate::logger::Foreign;
 use crate::memory::{FaultError, Touch};
 use crate::pressure;
 use crate::process::Process;
@@ -618,7 +619,11 @@ fn on_fault(_context: &mut UserContext, fault: UserFault) {
     let (signal, info) = crate::signal::for_fault(&fault, reason);
     match (process, crate::thread::current()) {
         (Some(process), Some(thread)) => {
-            info!("process {} ({}): {fault}", process.id, process.name());
+            info!(
+                "process {} ({}): {fault}",
+                process.id,
+                Foreign(&process.name())
+            );
             crate::signal::force(&process, &thread, signal, info);
         }
         _ => {

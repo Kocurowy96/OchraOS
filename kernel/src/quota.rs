@@ -37,6 +37,7 @@ use ochra_frame::sync::IrqMutex;
 
 use crate::errno::Errno;
 use crate::file::{OpenFile, events};
+use crate::logger::Foreign;
 use crate::process::{self, Process};
 use crate::sched::WaitQueue;
 use crate::time::{self, NANOSECONDS_PER_SECOND};
@@ -320,7 +321,7 @@ pub fn tell_limit(user: u32) {
         Some((pages, process)) if pages > 0 => warn!(
             "user {user} is at the limit for pipes and sockets, {all} kB: {} has the most, {} kB \
              (process {})",
-            process.name_for_log(),
+            Foreign(&process.name()),
             kilobytes(pages),
             process.id,
         ),
