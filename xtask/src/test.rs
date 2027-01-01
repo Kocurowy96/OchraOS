@@ -892,6 +892,7 @@ pub fn run(selection: &Selection) -> Result<()> {
     let mut failed: Vec<String> = Vec::new();
     let mut passed = 0;
     let mut kernel_addresses = Vec::new();
+    let mut debug_boots = 0;
     // The logs the checks across boots look at, by case name.
     let mut logs: Vec<(&str, String)> = Vec::new();
     for round in 1..=selection.repeat {
@@ -921,6 +922,7 @@ pub fn run(selection: &Selection) -> Result<()> {
             let took = started.elapsed();
             std::fs::write(build_dir()?.join(format!("test-{}.log", case.name)), &log)?;
             kernel_addresses.extend(kernel_virtual_address(&log));
+            debug_boots += usize::from(case.profile == Profile::Debug);
 
             // What the kernel wrote must be on the disk, and nothing else may have changed.
             // After a boot that did not ask `/init` for `/checks/write` the filesystems it writes
@@ -1007,6 +1009,12 @@ pub fn run(selection: &Selection) -> Result<()> {
         .iter()
         .filter(|program| program.path.strip_prefix("/tests/").is_some_and(chosen))
         .collect();
+    if let Some(names) = &selection.programs {
+        let known = |name: &&str| tests.iter().any(|test| test.path[7..] == **name);
+        if let Some(unknown) = names.split(',').find(|name| !known(name)) {
+            return Err(format!("there is no test program {unknown:?}").into());
+        }
+    }
     let mut on_host = Vec::new();
     if !logs_of("usertests").is_empty() {
         let host = Host::new()?;
@@ -1036,6 +1044,11 @@ pub fn run(selection: &Selection) -> Result<()> {
                         continue;
                     }
                 };
+                // Two that say nothing are not the same result: neither has tried anything.
+                if on_host.output.is_empty() {
+                    differences.push(format!("{name}: it prints nothing on the host"));
+                    continue;
+                }
                 match result_in_log(log, name) {
                     Some(in_ochra) if in_ochra == *on_host => {}
                     Some(in_ochra) => differences.push(format!(
@@ -1057,13 +1070,17 @@ pub fn run(selection: &Selection) -> Result<()> {
     // KASLR: Limine picks a new random address at every boot. The chance that all boots land
     // on the same one by accident is negligible (the offset is chosen in 4 KiB steps).
     // (A release kernel does not say where it is.)
-    if kernel_addresses.len() >= 2 {
+    if debug_boots >= 2 {
         step("test kaslr: comparing the kernel addresses of all boots");
+        let known = kernel_addresses.len();
         kernel_addresses.sort();
         kernel_addresses.dedup();
         if kernel_addresses.len() >= 2 {
             eprintln!("    ok ({} different addresses)", kernel_addresses.len());
             passed += 1;
+        } else if known < 2 {
+            eprintln!("    FAILED: only {known} of {debug_boots} boots say where the kernel is");
+            failed.push(String::from("kaslr"));
         } else {
             eprintln!("    FAILED: the kernel was loaded at the same address every time");
             failed.push(String::from("kaslr"));

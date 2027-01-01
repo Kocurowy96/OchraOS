@@ -45,6 +45,16 @@ sudo pacman -S --needed qemu-system-x86 edk2-ovmf gcc make nasm mtools curl util
 - Every `unsafe` block has a `// SAFETY:` comment.
 - SPDX licence header at the top of every source file.
 
+## Tests
+
+- **A test that has tried nothing has failed.** "No mistakes found" proves something only
+  together with the number of attempts. So every loop that ends by time, by an error or with
+  a list that can be empty counts what it did, and zero is a failure. Two empty outputs are
+  not "the same result" either, and a check that is skipped because it does not find what it
+  looks for has failed, too.
+- To see that a test can fail, break the code on purpose, and look at the reason it gives. A
+  time limit that runs out is no such reason.
+
 ## Developer Certificate of Origin (DCO)
 
 Every commit must be signed off by a human (`git commit -s`):

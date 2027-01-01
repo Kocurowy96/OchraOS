@@ -82,8 +82,10 @@ fn race() -> ! {
             // `fork`: from here on the child's page is nobody's to write. The tasks go on in a
             // copy of their own.
             let child = space.fork(Reserve::Keep).expect("out of memory");
+            let mut looks = 0;
             if let Some(page) = child.tables.frame(COUNTERS) {
                 watch(space, COUNTERS, page, tasks, "after fork");
+                looks += 1;
             }
             // Dropped before the next step, or there would be more and more owners.
             drop(child);
@@ -96,7 +98,9 @@ fn race() -> ! {
                 .expect("the page is mapped");
             if let Some(page) = page {
                 watch(space, SCRATCH, page, tasks, "after madvise");
+                looks += 1;
             }
+            looks
         },
     );
     log::info!("self-test copy-on-write: ok ({rounds} rounds against {tasks} tasks)");
@@ -106,12 +110,13 @@ fn race() -> ! {
 }
 
 /// Starts the tasks in a new address space, in which `map` maps the two pages they write to,
-/// and calls `round(space, number of tasks)` again and again meanwhile. Then stops them, and
-/// panics if one of them found a mistake. Returns how many rounds and tasks there were.
+/// and calls `round(space, number of tasks)` again and again meanwhile, which returns how often
+/// it could look at a page. Then stops them, and panics if one of them found a mistake, or if
+/// there never was a page to look at. Returns how many rounds and tasks there were.
 pub(super) fn against_tasks(
     test: &str,
     map: impl FnOnce(&Arc<AddressSpace>),
-    mut round: impl FnMut(&Arc<AddressSpace>, usize),
+    mut round: impl FnMut(&Arc<AddressSpace>, usize) -> u32,
 ) -> (u32, usize) {
     let (space, tasks) = start_tasks(map);
     while !all_ran(&space, tasks.len()) {
@@ -119,10 +124,12 @@ pub(super) fn against_tasks(
     }
     let started = time::monotonic();
     let mut rounds = 0;
+    let mut looks = 0;
     while rounds < ROUNDS && time::monotonic() - started < TIME {
-        round(&space, tasks.len());
+        looks += round(&space, tasks.len());
         rounds += 1;
     }
+    assert!(looks > 0, "self-test {test}: nothing was looked at");
 
     // Everyone ends at the next look at the control page.
     let memory = space.memory.lock();

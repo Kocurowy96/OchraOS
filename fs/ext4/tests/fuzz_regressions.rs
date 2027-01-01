@@ -19,9 +19,16 @@ fn crashes_found_by_the_fuzzer_stay_fixed() {
         .filter(|path| path.extension().is_some_and(|extension| extension == "txt"))
         .collect();
     files.sort();
+    // As long as nothing was found there are no files. An empty image makes sure that the
+    // replay itself works, and that this test never passes without having tried anything.
+    let mut texts = vec![(String::from("zeros"), String::from("size 65536\n"))];
     for file in files {
-        let image = walk::from_text(&std::fs::read_to_string(&file).unwrap());
-        eprintln!("replaying {}", file.display());
+        let text = std::fs::read_to_string(&file).unwrap();
+        texts.push((file.display().to_string(), text));
+    }
+    for (name, text) in texts {
+        let image = walk::from_text(&text);
+        eprintln!("replaying {name}");
         walk::exercise(&image);
         // Every image also goes through the changes: a crash found by reading can hide
         // one in writing.

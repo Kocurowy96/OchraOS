@@ -250,13 +250,13 @@ fn closed_while_told() {
     );
 }
 
-/// Runs `round` with 1, 2, 3… for `milliseconds`, and returns how often. A number of rounds
-/// instead would take very long on a machine with one CPU, where the two sides wait for each
-/// other's time slices.
+/// Runs `round` with 1, 2, 3… for `milliseconds`, and returns how often: at least 12 times, as
+/// the kinds of rounds take turns, six at most. Only a number of rounds instead would take very
+/// long on a machine with one CPU, where the two sides wait for each other's time slices.
 fn repeat(milliseconds: u64, mut round: impl FnMut(u32)) -> u32 {
     let end = time::monotonic() + milliseconds * 1_000_000;
     let mut count = 0;
-    while time::monotonic() < end {
+    while count < 12 || time::monotonic() < end {
         count += 1;
         round(count);
     }

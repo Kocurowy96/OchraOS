@@ -355,7 +355,8 @@ static void shared_work(void) {
             }
             left = atomic_load(&taken) != given;
         }
-    } while (now_ms() < end && !left);
+        // Not before it has looked once, however slow the machine is.
+    } while ((now_ms() < end || given < 16) && !left);
     printf("shared work: %s\n", left ? "some was left" : "all done every time");
     fflush(stdout);
     atomic_store(&finished, 1);

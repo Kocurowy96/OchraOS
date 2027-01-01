@@ -106,7 +106,8 @@ pub fn run(arguments: &[String]) -> Result<()> {
 /// Whether the script `name` printed the same on both systems; shows the difference if not.
 fn same(name: &str, expected: &Path, output: &Path) -> bool {
     let read = |path: &Path| std::fs::read(path).ok();
-    if read(expected).is_some() && read(expected) == read(output) {
+    // Nothing on either side is not the same result: the script has tried nothing.
+    if read(expected).is_some_and(|text| !text.is_empty()) && read(expected) == read(output) {
         eprintln!("    ok   {name}");
         return true;
     }

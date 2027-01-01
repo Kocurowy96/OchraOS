@@ -16,8 +16,9 @@
 mod erofs;
 mod ext4;
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::{Result, build_dir, root, step};
 
@@ -231,7 +232,18 @@ fn fuzz(
         String::from("-print_final_stats=1"),
         format!("-artifact_prefix={}/", artifacts.display()),
     ]);
-    let status = command.status()?;
+    // It reports on stderr, which goes on to the terminal, but for one number.
+    let mut child = command.stderr(Stdio::piped()).spawn()?;
+    let mut runs: u64 = 0;
+    for line in BufReader::new(child.stderr.take().ok_or("no stderr")?).split(b'\n') {
+        let line = line?;
+        let line = String::from_utf8_lossy(&line);
+        if let Some(count) = line.strip_prefix("stat::number_of_executed_units:") {
+            runs = count.trim().parse()?;
+        }
+        eprintln!("{line}");
+    }
+    let status = child.wait()?;
     if !status.success() {
         return Err(format!(
             "the fuzzer found a problem ({status}); the input is in {}. Make it a regression \
@@ -240,6 +252,10 @@ fn fuzz(
         )
         .into());
     }
+    if runs == 0 {
+        return Err(format!("the fuzzer has tried nothing for {name}, `{target}`").into());
+    }
+    eprintln!("    ok ({runs} inputs)");
     Ok(())
 }
 

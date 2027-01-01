@@ -274,6 +274,9 @@ struct Run<'a> {
     model: Model,
     random: Random,
     step: usize,
+    /// How often each kind of change was really made: many steps find nothing to change, or no
+    /// room for it.
+    done: BTreeMap<&'static str, u32>,
     /// The owner new files get: whoever runs the test, so `debugfs rdump` may give them
     /// to them.
     owner: (u32, u32),
@@ -296,6 +299,7 @@ fn random_changes(variant: &Variant) {
         model,
         random: Random(0x9e37_79b9_7f4a_7c15 ^ variant.seed),
         step: 0,
+        done: BTreeMap::new(),
         owner,
     };
     run.check();
@@ -309,10 +313,35 @@ fn random_changes(variant: &Variant) {
         run.filesystem.release(number, run.context()).unwrap();
     }
     run.check();
+    for kind in KINDS {
+        assert!(run.done.contains_key(kind), "no step did this: {kind}");
+    }
     run.finish();
 }
 
+/// What the random steps change, as they count it in `Run::done`.
+const KINDS: [&str; 14] = [
+    "create",
+    "mkdir",
+    "symlink",
+    "special file",
+    "write",
+    "write back",
+    "truncate",
+    "link",
+    "unlink",
+    "rmdir",
+    "rename",
+    "change an open file",
+    "change an indexed directory",
+    "release an open file",
+];
+
 impl Run<'_> {
+    fn did(&mut self, kind: &'static str) {
+        *self.done.entry(kind).or_default() += 1;
+    }
+
     fn context(&self) -> Context {
         Context {
             now: time(self.step),
@@ -362,6 +391,7 @@ impl Run<'_> {
         let path = self.new_path();
         let result = self.create(&path, FileType::Regular, b"");
         if self.expect_create(&path, result.map(|_| ())) {
+            self.did("create");
             let id = self.model.next_id;
             self.model.next_id += 1;
             self.model.data.insert(id, Vec::new());
@@ -378,6 +408,7 @@ impl Run<'_> {
         let path = self.new_path();
         let result = self.create(&path, FileType::Directory, b"");
         if self.expect_create(&path, result.map(|_| ())) {
+            self.did("mkdir");
             self.model.tree.insert(path, Node::Directory);
         }
     }
@@ -392,6 +423,7 @@ impl Run<'_> {
         let target: Vec<u8> = (0..length).map(|index| b'a' + (index % 26) as u8).collect();
         let result = self.create(&path, FileType::Symlink, &target);
         if self.expect_create(&path, result.map(|_| ())) {
+            self.did("symlink");
             self.model.tree.insert(path, Node::Symlink(target));
         }
     }
@@ -420,6 +452,7 @@ impl Run<'_> {
             self.context(),
         );
         if self.expect_create(&path, result.map(|_| ())) {
+            self.did("special file");
             self.model.tree.insert(path, Node::Special(kind, device));
         }
     }
@@ -471,6 +504,7 @@ impl Run<'_> {
             return;
         }
         let data = self.random.bytes(length);
+        self.did("write");
         self.write_at(&path, offset, &data);
     }
 
@@ -514,6 +548,7 @@ impl Run<'_> {
             .reserve(number, offset, length, self.context())
             .unwrap_or_else(|error| panic!("reserve {path}: {error}"));
         assert_eq!(reserved, length, "{path}: a short reservation");
+        self.did("write back");
         let data = self.random.bytes(length as usize);
         {
             let content = self.model.data.get_mut(&id).unwrap();
@@ -571,6 +606,7 @@ impl Run<'_> {
             .truncate(number, new_size, self.context())
             .unwrap();
         assert_eq!(inode.size, new_size);
+        self.did("truncate");
         let Node::File(id) = self.model.tree[&path] else {
             return;
         };
@@ -592,6 +628,7 @@ impl Run<'_> {
             self.filesystem
                 .link(number, parent, name_of(&path).as_bytes(), self.context());
         if self.expect_create(&path, result.map(|_| ())) {
+            self.did("link");
             let node = self.model.tree[&source].clone();
             self.model.tree.insert(path, node);
         }
@@ -608,6 +645,7 @@ impl Run<'_> {
         let Some(path) = self.random.pick(&candidates) else {
             return;
         };
+        self.did("unlink");
         self.unlink(&path);
     }
 
@@ -649,6 +687,15 @@ impl Run<'_> {
             .into_iter()
             .filter(|path| !path.is_empty() && path != "lost+found")
             .collect();
+        // Most directories have something in them, which is refused. So half of the time one of
+        // the empty ones, if there are any.
+        let empty: Vec<String> = candidates
+            .iter()
+            .filter(|path| self.model.children(path).is_empty())
+            .cloned()
+            .collect();
+        let choose_empty = self.random.below(2) == 0 && !empty.is_empty();
+        let candidates = if choose_empty { empty } else { candidates };
         let Some(path) = self.random.pick(&candidates) else {
             return;
         };
@@ -662,6 +709,7 @@ impl Run<'_> {
         }
         let removed = result.unwrap_or_else(|error| panic!("rmdir {path}: {error}"));
         assert_eq!(removed.inode.links, 0);
+        self.did("rmdir");
         self.filesystem
             .release(removed.inode.number, self.context())
             .unwrap();
@@ -704,6 +752,7 @@ impl Run<'_> {
                 assert!(renamed.replaced.is_none());
             }
             Ok(true) => {
+                self.did("rename");
                 let renamed =
                     result.unwrap_or_else(|error| panic!("rename {old} → {new}: {error}"));
                 let replaced = self.model.tree.remove(&new);
@@ -804,6 +853,7 @@ impl Run<'_> {
         }
         let inode = self.read_any(number);
         assert_eq!(inode.links, 0);
+        self.did("change an open file");
         assert_eq!(inode.size, self.model.data[&id].len() as u64);
     }
 
@@ -815,6 +865,7 @@ impl Run<'_> {
         let (number, id) = self.model.open.remove(index);
         self.filesystem.release(number, self.context()).unwrap();
         self.model.data.remove(&id);
+        self.did("release an open file");
     }
 
     /// Adds to or removes from `many/`, which mke2fs and e2fsck indexed: an addition drops
@@ -823,6 +874,7 @@ impl Run<'_> {
         if !self.model.tree.contains_key("many") {
             return;
         }
+        self.did("change an indexed directory");
         let children = self.model.children("many");
         if self.random.below(2) == 0
             && let Some(path) = self.random.pick(&children)

@@ -411,6 +411,7 @@ fn race() -> (u32, usize, usize) {
         |space, tasks| {
             // As long as the lock is held, every task that wants to write has to wait for it.
             let writes = write_back(&file);
+            let mut looks = 0;
             for index in 0..2 {
                 let mut cached = vec![0; PAGE];
                 for look in ["at once", "a moment later"] {
@@ -422,6 +423,7 @@ fn race() -> (u32, usize, usize) {
                         file.disk.lock()[start..start + PAGE] == cached[..],
                         "self-test mapped files: page {index} changed after writeback, {look}"
                     );
+                    looks += 1;
                     drop(page);
                     sched::schedule();
                 }
@@ -437,7 +439,9 @@ fn race() -> (u32, usize, usize) {
             drop(writes);
             if let Some(page) = page {
                 watch(space, SCRATCH, page, tasks, "after truncate");
+                looks += 1;
             }
+            looks
         },
     );
     assert!(evicted > 0, "self-test mapped files: nothing was evicted");

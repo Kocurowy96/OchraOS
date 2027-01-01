@@ -95,6 +95,8 @@ the machine needed a reboot. On the owner's machine:
   memory).
 - Tests never read a large file whole: they read and compare it piece by piece.
 
+A test that has tried nothing has failed (`CONTRIBUTING.md`, "Tests"): count the attempts.
+
 ## Hard rules
 
 1. **One stage at a time.** A stage is done only when its "Done when" check passes in CI.
