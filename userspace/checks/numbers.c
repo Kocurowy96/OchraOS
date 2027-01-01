@@ -484,28 +484,30 @@ static void descriptors(void) {
     close(another);
 }
 
-// Thousands of processes that are gone, each with a descriptor that is still open.
+// Thousands of descriptors of processes that are gone: ten for each of 300, with three free numbers.
+// More processes would prove nothing more, and starting one is what takes the time here.
 static void many_descriptors(void) {
-    enum { MANY = 3000 };
+    enum { CHILDREN = 300, EACH = 10, MANY = CHILDREN * EACH };
     struct rlimit limit = {MANY + 100, MANY + 100};
     expect("so many descriptors", setrlimit(RLIMIT_NOFILE, &limit) == 0);
     static int all[MANY];
     int opened = 0, gone = 0;
-    for (int i = 0; i < MANY; i++) {
-        // No memory is copied for it, so this takes a fraction of the time of fork.
+    for (int i = 0; i < CHILDREN; i++) {
         pid_t child = vfork();
         if (child == 0) {
             _exit(0);
         }
-        all[i] = child > 0 ? open_process(child) : -1;
-        opened += all[i] >= 0;
+        for (int j = i * EACH; j < (i + 1) * EACH; j++) {
+            all[j] = child > 0 ? open_process(child) : -1;
+            opened += all[j] >= 0;
+        }
         waitpid(child, NULL, 0);
     }
     for (int i = 0; i < MANY; i++) {
         gone += is_hung_up(all[i]) && send(all[i], 0) == -1 && errno == ESRCH;
     }
-    expect("a descriptor of each", opened == MANY);
-    expect("all of them are gone", gone == MANY);
+    expect("3000 descriptors", opened == MANY);
+    expect("of processes that are gone", gone == MANY);
     pid_t child = idle_child();
     expect("and there is a number for the next one", child > 0);
     end_child(child);

@@ -158,14 +158,29 @@ static void waiting(void) {
     report("the other one", waitid(P_ALL, 0, NULL, WEXITED));
 }
 
+// All of the CPU time, in microseconds.
+static long long total(const struct rusage *usage) {
+    return (usage->ru_utime.tv_sec + usage->ru_stime.tv_sec) * 1000000LL +
+           usage->ru_utime.tv_usec + usage->ru_stime.tv_usec;
+}
+
+static long long own_time(void) {
+    struct rusage own;
+    getrusage(RUSAGE_SELF, &own);
+    return total(&own);
+}
+
+// Uses 30 ms and ends. Between the two looks at it nothing may change, but for one thing: on
+// Linux the child is still on its way out, which counts as well. In 67650 tries, also with far
+// more processes than CPUs, that was never less than nothing, and never more than 25
+// microseconds. CI's machine is slower, so 100 are allowed.
 static void usage(void) {
+    const long long used = 30000, much = 1000000, on_its_way_out = 100;
     pid_t child = fork();
     if (child == 0) {
         long long end = now_ms() + 2000;
-        struct rusage own;
-        do {
-            getrusage(RUSAGE_SELF, &own);
-        } while (own.ru_utime.tv_usec + own.ru_stime.tv_usec < 30000 && now_ms() < end);
+        while (own_time() < used && now_ms() < end) {
+        }
         _exit(0);
     }
     struct rusage first, second, children;
@@ -173,14 +188,13 @@ static void usage(void) {
     memset(&second, 0, sizeof second);
     syscall(SYS_waitid, P_PID, child, NULL, WEXITED | WNOWAIT, &first);
     getrusage(RUSAGE_CHILDREN, &children);
-    long before = children.ru_utime.tv_usec + children.ru_stime.tv_usec;
+    long long before = total(&children);
     syscall(SYS_waitid, P_PID, child, NULL, WEXITED, &second);
     getrusage(RUSAGE_CHILDREN, &children);
-    long after = children.ru_utime.tv_usec + children.ru_stime.tv_usec;
-    check("what it used", first.ru_utime.tv_usec + first.ru_stime.tv_usec >= 30000);
-    check("the same after taking it", first.ru_utime.tv_usec == second.ru_utime.tv_usec &&
-                                          first.ru_stime.tv_usec == second.ru_stime.tv_usec);
-    check("counted for the parent only when taken", after - before >= 30000);
+    long long counted = total(&children) - before, more = total(&second) - total(&first);
+    check("what it used", total(&first) >= used && total(&first) < much);
+    check("the same after taking it", more >= 0 && more <= on_its_way_out);
+    check("counted for the parent only when taken", counted >= used && counted < much);
 }
 
 int main(void) {

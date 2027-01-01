@@ -351,11 +351,13 @@ static void fork_large(void) {
     _exit(error == ENOMEM && count > 100 ? 0 : 1);
 }
 
-// Leaves about 3 MiB for the caller to use up through the kernel.
+// What `leave_little` leaves for the caller to use up through the kernel.
+static long little = 3 * MIB;
+
 static void leave_little(void) {
     const long piece = MIB / 4;
     // Not all at once: page tables take some too.
-    while (meminfo("MemAvailable:") > 3 * MIB) {
+    while (meminfo("MemAvailable:") > little) {
         memset(must_map(piece, 0), PATTERN, piece);
     }
 }
@@ -372,7 +374,8 @@ static void until_no_memory(const char *what, int (*use_one)(void)) {
         }
         if (errno == ENOMEM) {
             printf("lowmemory: ENOMEM after %d %s in %d processes\n", total, what, processes);
-            _exit(0);
+            // None at all would mean that there was no room to try anything.
+            _exit(total > 0 ? 0 : 1);
         }
         if (errno != EMFILE) {
             break;
@@ -484,6 +487,8 @@ static void watch_many(void) {
 }
 
 static void leave_children(void) {
+    // Each of them takes only some hundred bytes, and much more time than an open file.
+    little = 2 * MIB;
     until_no_memory("children that left a descriptor", child_one);
 }
 
