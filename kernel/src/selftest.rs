@@ -302,6 +302,7 @@ pub fn run_checks() {
     check_timer();
     check_user_space();
     check_terminal();
+    crate::process::number::check();
     storage::check_acpi();
     storage::check_pci();
     storage::check_block_layer();

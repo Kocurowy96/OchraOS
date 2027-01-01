@@ -278,8 +278,9 @@ pub fn max_watches() -> u64 {
     }
 }
 
-pub fn set_max_watches(count: u64) {
+pub fn set_max_watches(count: u64) -> Result<(), Errno> {
     MAX_WATCHES.store(count, Ordering::Relaxed);
+    Ok(())
 }
 
 /// How many watches `user` has.

@@ -159,6 +159,30 @@ static void between_processes(void) {
     munmap(shared, 4096);
 }
 
+static void *hold_and_start_again(void *lock) {
+    pthread_mutex_lock(lock);
+    execl("/proc/self/exe", "robust", "again", NULL);
+    return NULL;
+}
+
+// A thread that is not the main one gets the number of the process with execve, before the kernel
+// looks at its locks. They have its old number, so they stay locked, for ever.
+static void execve_from_a_thread(void) {
+    pthread_mutex_t *lock =
+        mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    make(lock, 1);
+    pid_t child = fork();
+    if (child == 0) {
+        pthread_t thread;
+        pthread_create(&thread, NULL, hold_and_start_again, lock);
+        pthread_join(thread, NULL);
+        _exit(1);
+    }
+    waitpid(child, NULL, 0);
+    tell("execve from a thread: the lock is", pthread_mutex_trylock(lock));
+    munmap(lock, 4096);
+}
+
 // The list itself, without the library. An entry is in front of its lock, 8 bytes here.
 struct entry {
     struct entry *next;
@@ -263,6 +287,7 @@ int main(int argc, char **argv) {
     }
     between_threads();
     between_processes();
+    execve_from_a_thread();
     by_hand();
     return 0;
 }

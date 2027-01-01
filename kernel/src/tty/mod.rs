@@ -34,8 +34,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use log::debug;
 use ochra_frame::sync::IrqMutex;
 
-use crate::errno::{EAGAIN, EBUSY, EINVAL, EIO, ENOTTY, ENXIO, EPERM, ERESTARTSYS, ESRCH, Errno};
+use crate::errno::{EAGAIN, EBUSY, EINVAL, EIO, ENOTTY, ENXIO, EPERM, ERESTARTSYS, Errno};
 use crate::file::{self, File, events, flags};
+use crate::process::number::Identity;
 use crate::process::{self, Process};
 use crate::sched::{self, WaitQueue};
 use crate::signal::{self, SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGWINCH};
@@ -143,8 +144,8 @@ struct State {
     /// When the last byte arrived (monotonic), for `VTIME` between bytes.
     last_input: u64,
     /// The session this is the controlling terminal of, and its foreground group.
-    session: Option<u32>,
-    foreground: Option<u32>,
+    session: Option<Identity>,
+    foreground: Option<Identity>,
     /// The other side went away (a pseudo-terminal's master closed): reads and writes fail.
     hung_up: bool,
     /// `TIOCEXCL`: only root may open it again.
@@ -158,7 +159,7 @@ struct State {
 struct Effects {
     echo: Vec<u8>,
     /// Signals for the foreground group.
-    signals: Vec<(u8, u32)>,
+    signals: Vec<(u8, Identity)>,
     readable: bool,
     output_started: bool,
 }
@@ -487,12 +488,12 @@ impl Tty {
     }
 
     /// The session this is the controlling terminal of.
-    pub fn session(&self) -> Option<u32> {
+    pub fn session(&self) -> Option<Identity> {
         self.state.lock().session
     }
 
     /// The foreground process group.
-    pub fn foreground(&self) -> Option<u32> {
+    pub fn foreground(&self) -> Option<Identity> {
         self.state.lock().foreground
     }
 
@@ -533,7 +534,7 @@ impl Tty {
         if !process::controlling_tty(&process).is_some_and(|tty| Arc::ptr_eq(&tty, self)) {
             return Ok(());
         }
-        let group = process.group();
+        let group = process.group_identity();
         match self.foreground() {
             Some(foreground) if foreground != group => {}
             _ => return Ok(()),
@@ -541,7 +542,7 @@ impl Tty {
         if signal::blocks_or_ignores(&process, &thread, signal) {
             return if signal == SIGTTIN { Err(EIO) } else { Ok(()) };
         }
-        if process::is_orphaned_group(group, None) {
+        if process::is_orphaned_group(group.number(), None) {
             return Err(EIO);
         }
         signal::send_to_group(group, signal, signal::from_kernel());
@@ -659,7 +660,7 @@ impl Tty {
         self.readable.wake_all();
         self.room.wake_all();
         self.output_started.wake_all();
-        if let Some(leader) = session.and_then(process::find) {
+        if let Some(leader) = session.and_then(process::find_again) {
             signal::send(&leader, SIGHUP, signal::from_kernel());
             signal::send(&leader, SIGCONT, signal::from_kernel());
         }
@@ -687,8 +688,8 @@ impl Tty {
 
     /// Makes this the controlling terminal of `process`'s session.
     fn become_controlling(self: &Arc<Self>, state: &mut State, process: &Process) {
-        state.session = Some(process.session());
-        state.foreground = Some(process.group());
+        state.session = Some(process.session_identity());
+        state.foreground = Some(process.group_identity());
         *process.controlling_tty.lock() = Some(self.clone());
     }
 
@@ -766,14 +767,14 @@ impl Tty {
             TIOCGPGRP => {
                 self.check_controlling()?;
                 let group = self.foreground().ok_or(ENOTTY)?;
-                write_user(argument, &group.to_le_bytes())?;
+                write_user(argument, &group.number().to_le_bytes())?;
                 Ok(0)
             }
             TIOCSPGRP => self.set_foreground(argument),
             TIOCGSID => {
                 self.check_controlling()?;
                 let session = self.session().ok_or(ENOTTY)?;
-                write_user(argument, &session.to_le_bytes())?;
+                write_user(argument, &session.number().to_le_bytes())?;
                 Ok(0)
             }
             TIOCSCTTY => self.make_controlling(argument),
@@ -886,14 +887,9 @@ impl Tty {
             return Err(EINVAL);
         }
         let process = process::current().ok_or(ENOTTY)?;
-        match process::group_in_session(group as u32, process.session()) {
-            None => Err(ESRCH),
-            Some(false) => Err(EPERM),
-            Some(true) => {
-                self.state.lock().foreground = Some(group as u32);
-                Ok(0)
-            }
-        }
+        let group = process::group_in_session(group as u32, process.session())?;
+        self.state.lock().foreground = Some(group);
+        Ok(0)
     }
 
     /// `TIOCSCTTY`: the caller, a session leader without a controlling terminal, takes this
@@ -901,7 +897,7 @@ impl Tty {
     fn make_controlling(self: &Arc<Self>, argument: u64) -> Result<u64, Errno> {
         let process = process::current().ok_or(EPERM)?;
         let mut state = self.state.lock();
-        if process.session() == process.id && state.session == Some(process.session()) {
+        if process.session() == process.id && state.session == Some(process.session_identity()) {
             return Ok(0);
         }
         if process.session() != process.id || process::controlling_tty(&process).is_some() {

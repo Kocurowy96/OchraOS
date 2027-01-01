@@ -26,7 +26,7 @@ use log::debug;
 use ochra_frame::task;
 use ochra_frame::user_mode::UserContext;
 
-use super::{Exit, Process, Report, Request, exit, new_id, notify_parent, store, tasks};
+use super::{Exit, Process, Report, Request, exit, notify_parent, number, store, tasks};
 use crate::cpu_time::Reading;
 use crate::errno::{EAGAIN, ENOMEM, ERESTARTNOINTR, Errno};
 use crate::sched::{self, UserThread};
@@ -44,9 +44,12 @@ pub(super) fn others() -> usize {
 
 /// The threads of one process, and the orders they were given.
 pub(super) struct Threads {
-    /// In the order of their IDs. The main thread, the first one, stays here as long as the
-    /// process does, even after it has ended; the others go when they end.
+    /// In the order in which they joined ([`Thread::place`]). The main thread, the first one,
+    /// stays here as long as the process does, even after it has ended; the others go when they
+    /// end.
     pub list: Vec<Arc<Thread>>,
+    /// The place of the last one that joined.
+    last_place: u64,
     /// How many have not ended.
     live: usize,
     /// All are to end, and this is what the parent will hear.
@@ -76,6 +79,7 @@ impl Threads {
     pub fn new(main: Thread) -> Self {
         Self {
             list: alloc::vec![Arc::new(main)],
+            last_place: 0,
             live: 1,
             ending: None,
             alone: None,
@@ -162,15 +166,17 @@ impl Process {
     /// Calls `visit` for every thread, without holding a lock meanwhile. One that starts or ends
     /// while this goes on may be left out, but none of the others.
     pub fn for_each_thread(&self, mut visit: impl FnMut(&Arc<Thread>)) {
-        let mut last = 0;
+        let place = |thread: &Arc<Thread>| thread.place.load(Ordering::Relaxed);
+        // Those with a lower place have been visited, or are gone.
+        let mut from = 0;
         loop {
             let next = {
                 let threads = self.threads.lock();
-                let index = threads.list.partition_point(|thread| thread.id() <= last);
+                let index = threads.list.partition_point(|thread| place(thread) < from);
                 threads.list.get(index).cloned()
             };
             let Some(thread) = next else { return };
-            last = thread.id();
+            from = place(&thread) + 1;
             visit(&thread);
         }
     }
@@ -197,6 +203,7 @@ impl Process {
             if !Arc::ptr_eq(&threads.list[0], thread) {
                 threads.remember(thread);
                 threads.list.retain(|other| !Arc::ptr_eq(other, thread));
+                thread.number.give_up();
                 OTHERS.fetch_sub(1, Ordering::Relaxed);
             } else if threads.live > 0 {
                 threads.outlived_main = true;
@@ -244,7 +251,12 @@ impl Process {
             threads.outlived_main = false;
             threads.remember(&former);
             OTHERS.fetch_sub(1, Ordering::Relaxed);
-            thread.set_id(self.id);
+            // The number of the process goes from one to the other, and the one that `thread` had
+            // is free.
+            former.number.give_up();
+            if let Some(number) = self.own.role() {
+                thread.number.change(number);
+            }
             Some(former)
         });
         drop(former);
@@ -340,8 +352,7 @@ pub fn start_thread(
     pressure::check()?;
     let reserve = pressure::reserve_for(Some(process));
     let space = process.space()?;
-    // It gets its ID when it joins the process.
-    let thread = caller.copy(0);
+    let thread = caller.copy(number::allocate()?);
     thread.signals.lock().alternate_stack = signal::AlternateStack::default();
     let clear_at_end = request.clear_at_end.unwrap_or(0);
     thread.clear_at_end.store(clear_at_end, Ordering::Relaxed);
@@ -354,25 +365,25 @@ pub fn start_thread(
     let task = sched::fork_task(tables, context, request.differences, user, reserve);
     let task = task.ok_or(ENOMEM)?;
     thread.set_task(&task);
-    let id = {
+    let id = thread.id();
+    let joined = {
         let mut threads = process.threads.lock();
         // An order that comes later reaches the new thread too. For one that is there already
         // it might be too late, so the caller carries it out first and then tries again.
         let ordered =
             threads.ending.is_some() || threads.alone.is_some() || threads.stopping.is_some();
-        if ordered {
-            None
-        } else {
-            // Under the lock, so that the list is in the order of the IDs.
-            let id = new_id();
-            thread.set_id(id);
+        if !ordered {
+            threads.last_place += 1;
+            thread.place.store(threads.last_place, Ordering::Relaxed);
             threads.list.push(thread);
             threads.live += 1;
             OTHERS.fetch_add(1, Ordering::Relaxed);
-            Some(id)
         }
+        !ordered
     };
-    let id = id.ok_or(ERESTARTNOINTR)?;
+    if !joined {
+        return Err(ERESTARTNOINTR);
+    }
     // As on Linux, nobody is told when it cannot be written there.
     if let Some(address) = request.id_for_parent {
         let _ = write_user(address, &id.to_le_bytes());

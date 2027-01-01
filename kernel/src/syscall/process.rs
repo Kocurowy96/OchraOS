@@ -108,9 +108,9 @@ pub fn wait4(pid: i64, status: u64, options: u64, usage: u64) -> SyscallResult {
     let process = current()?;
     let selector = match pid {
         -1 => Selector::Any,
-        0 => Selector::Group(process::group(&process)),
-        pid if pid < -1 => Selector::Group(pid.unsigned_abs() as u32),
-        pid => Selector::Process(pid as u32),
+        0 => Selector::Group(process.group_identity()),
+        pid if pid < -1 => Selector::group(pid.unsigned_abs() as u32)?,
+        pid => Selector::process(pid as u32)?,
     };
     let also = process::WaitFor {
         stopped: options & WUNTRACED != 0,
@@ -217,7 +217,7 @@ pub fn getsid(pid: u64) -> SyscallResult {
 /// `getpgrp()`.
 pub fn getpgrp() -> SyscallResult {
     let process = current()?;
-    Ok(u64::from(process::group(&process)))
+    Ok(u64::from(process.group()))
 }
 
 /// `arch_prctl(code, addr)`: the thread pointer, which the C library sets up for

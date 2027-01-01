@@ -24,6 +24,51 @@ Each thread has user and group IDs of its own, as on Linux: `setuid` changes onl
 and the C library has every thread call it. For others (`kill`, `/proc`) those of the main thread
 count.
 
+### Numbers
+
+The number of a process (its PID) is used again some time after the process is gone. So a number
+is a poor name: who remembers one and comes back later may find somebody else. The kernel keeps
+two things apart (`kernel/src/process/number.rs`):
+
+- A **role** has the number: a thread, a process, a process group, a session. When the last role
+  under a number is over, the number is free. A process has its role until its parent has waited
+  for it, and a group or session until its last member is gone, which may be long after the
+  process that it is named after.
+- An **identity** remembers who had it: the number, and a serial number that never repeats. It
+  keeps nothing from being used again; otherwise a program could use up the numbers with what it
+  remembers of dead processes. Whoever has one can always tell whether the process or group that
+  has the number now is still the same.
+
+Linux has one object for both, `struct pid`, which can outlive its number.
+
+Who keeps a number for longer than one look at the process table, and how:
+
+| Who | What it keeps |
+| --- | --- |
+| a process: itself, its group, its session | roles |
+| a thread | a role; at `execve` it takes over that of the main thread and gives up its own |
+| a terminal: session, foreground group | identities, so Ctrl-C never reaches a later group with that number |
+| `wait4` for one child or a group, while it sleeps | an identity, looked up once at the start |
+| groups that an exit leaves stopped and orphaned | identities; they get their signals after the table is unlocked |
+| the parent's number | only the number: children get a new parent before it is free |
+| a file or directory of `/proc/<pid>` that is open | a weak reference to the process, and to the thread |
+| a timer that signals one thread | a weak reference to the thread |
+| the sender in `siginfo` | only the number, as on Linux: it says who it was |
+
+Everything else (`kill`, `tgkill`, `prlimit`, `setpriority`, the CPU-time clocks) looks a process
+up once and then works with its record: what `kill` has checked the rights for is what gets the
+signal.
+
+Numbers are given out in a circle, as on Linux, not the lowest free one first, so it takes long
+until one comes back. After the first time around those below 300 are left alone. They are below
+`/proc/sys/kernel/pid_max`, which root can set to between 301 and 4194304. If none is free, `fork`
+and `clone` fail with `EAGAIN`.
+
+Which ones are in use is a bitmap of 512 KiB, with a second one that says which words of the
+first are full. Giving a number back frees no memory and waits for nothing, as it may happen in an
+interrupt handler or under any other lock. The search goes on under the lock: with all but one of
+the 4 million in use it takes 6 microseconds (self-test, in the kernel compiled for debugging).
+
 ### Starting one
 
 `clone3`, `clone`, `fork` and `vfork` (`kernel/src/syscall/clone.rs`) all lead to one of two
@@ -56,7 +101,7 @@ that sleep in a syscall give it up.
   and the files, and only then the parent hears of it. `exit` ends just one thread. If the last
   one ends that way, its status is that of the process, as on new versions of Linux.
 - **`execve`:** all other threads end first. The one that called it becomes the main thread and
-  takes over its ID, which is the process's.
+  takes over its ID, which is the process's; its own is free.
 - **`SIGSTOP` and its relatives:** all threads wait for `SIGCONT`, and the parent hears of it
   when the last one does. A thread waits for a mark of its own to go away. If the order were what
   counts, then a second stop right after `SIGCONT` would find a thread that has not woken up yet:
@@ -65,7 +110,7 @@ that sleep in a syscall give it up.
 ### Locks
 
 Locks are taken in this order: the process table, a process's list of threads, its signals, a
-thread's own signals. Sending a signal allocates nothing, as it may happen in an interrupt or
+thread's own signals. That of the numbers in use comes after all others. Sending a signal allocates nothing, as it may happen in an interrupt or
 when there is no memory left.
 
 ## Starting a program
@@ -98,7 +143,8 @@ Every lock of a C library is built on it; a lock nobody waits for never enters t
   has. When it ends, however that happens, the kernel goes through the list, marks each lock and
   wakes one who waits for it; that one then learns that the data may be half changed. The list is
   the program's, so it may be nonsense: the kernel follows at most 2048 entries, and changes a
-  number only if the thread's ID is in it.
+  number only if the thread's ID is in it. After an `execve` from a thread that is not the main
+  one its locks stay locked, as on Linux: it has the number of the process by then.
 
 ## Signals
 

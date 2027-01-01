@@ -13,20 +13,24 @@
 
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use ochra_frame::sync::IrqMutex;
 use ochra_frame::task::{self, Task};
 
 use crate::cpu_time::{Reading, Split, Stopwatch};
+use crate::process::number::{Name, Role};
 use crate::sched;
 use crate::signal::ThreadSignals;
 use crate::vfs::Credentials;
 
 pub struct Thread {
-    /// 0 until it joins its process. Changes once at most after that: a thread that calls
-    /// `execve` becomes the main one, and gets the ID of the process.
-    id: AtomicU32,
+    /// Changes once at most: a thread that calls `execve` becomes the main one, and gets the
+    /// number of the process.
+    pub number: Name,
+    /// Its place in the list of its process, which is in the order in which the threads joined: a
+    /// number that never repeats, as that of the thread may.
+    pub place: AtomicU64,
     /// What `ps` shows, at most 15 bytes.
     name: IrqMutex<String>,
     /// Whose rights it has. Linux keeps them for each thread; that all of a process change
@@ -62,9 +66,10 @@ pub struct Thread {
 
 impl Thread {
     /// A new thread, without a task yet.
-    pub fn new(id: u32) -> Self {
+    pub fn new(number: Role) -> Self {
         Self {
-            id: AtomicU32::new(id),
+            number: Name::new(number),
+            place: AtomicU64::new(0),
             name: IrqMutex::new(String::new()),
             credentials: IrqMutex::new(Credentials::root()),
             signals: IrqMutex::new(ThreadSignals::new()),
@@ -82,17 +87,13 @@ impl Thread {
     }
 
     pub fn id(&self) -> u32 {
-        self.id.load(Ordering::Relaxed)
-    }
-
-    pub fn set_id(&self, id: u32) {
-        self.id.store(id, Ordering::Relaxed);
+        self.number.number()
     }
 
     /// One that starts as a copy of this one: the only thread of a forked process, or another
     /// one of the same.
-    pub fn copy(&self, id: u32) -> Self {
-        let copy = Self::new(id);
+    pub fn copy(&self, number: Role) -> Self {
+        let copy = Self::new(number);
         *copy.name.lock() = self.name();
         *copy.credentials.lock() = self.credentials.lock().clone();
         *copy.signals.lock() = self.signals.lock().for_child();

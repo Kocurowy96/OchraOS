@@ -51,6 +51,7 @@ use crate::errno::{
 };
 use crate::futex;
 use crate::memory::FaultError;
+use crate::process::number::Identity;
 use crate::process::{self, Exit, Order, Process};
 use crate::syscall::{read_user, write_user};
 use crate::thread::{self, Thread};
@@ -646,9 +647,10 @@ fn is_stop(signal: u8) -> bool {
     matches!(signal, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU)
 }
 
-/// Sends `signal` to every process in process group `group`; whether there was one.
-pub fn send_to_group(group: u32, signal: u8, info: Info) -> bool {
-    let members = process::matching(|target| process::group(target) == group);
+/// Sends `signal` to every process in `group`; whether there was one. Those who have kept the group
+/// for a while send nothing to another one that has its number now.
+pub fn send_to_group(group: Identity, signal: u8, info: Info) -> bool {
+    let members = process::matching(|target| target.group_identity() == group);
     for member in &members {
         send(member, signal, info);
     }
@@ -819,7 +821,7 @@ fn deliver(context: &mut UserContext, process: &Arc<Process>, thread: &Thread) -
                 Default::Stop => {
                     // Stopping a group nobody outside it can continue would leave it stuck,
                     // so only `SIGSTOP` stops an orphaned group (POSIX).
-                    let group = process::group(process);
+                    let group = process.group();
                     if signal == SIGSTOP || !process::is_orphaned_group(group, None) {
                         process.stop(thread, signal);
                     }

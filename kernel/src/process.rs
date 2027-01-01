@@ -51,20 +51,26 @@ use crate::timers::{self, Timers};
 use crate::tty::Tty;
 use crate::vfs::{self, Credentials};
 
+pub mod number;
 mod threads;
 
+use number::{Identity, Name, Role};
 use threads::Threads;
 pub use threads::{Order, leave, start_thread};
 
 pub struct Process {
+    /// Its number. Another process may get it once this one is gone and waited for: whoever comes
+    /// back to a process later keeps [`Process::identity`], or a reference to it.
     pub id: u32,
+    own: Name,
     /// The parent's ID; 0 if the kernel started the process (or it was orphaned without
-    /// an init to take it).
+    /// an init to take it). Only a number, but never an old one: a process that ends gives its
+    /// children another parent before it gives up its number.
     parent: AtomicU32,
     /// The process group: inherited, changed by `setpgid` and `setsid`.
-    group: AtomicU32,
+    group: Name,
     /// The session: inherited, changed by `setsid`.
-    session: AtomicU32,
+    session: Name,
     /// The controlling terminal (inherited). It counts only while the terminal still belongs
     /// to this process's session: see [`controlling_tty`].
     pub controlling_tty: IrqMutex<Option<Arc<Tty>>>,
@@ -217,8 +223,11 @@ impl Process {
     /// The thread with ID `id`, if it is one of this process.
     pub fn thread(&self, id: u32) -> Option<Arc<Thread>> {
         let threads = self.threads.lock();
-        let index = threads.list.binary_search_by_key(&id, |thread| thread.id());
-        Some(threads.list[index.ok()?].clone())
+        threads
+            .list
+            .iter()
+            .find(|thread| thread.id() == id)
+            .cloned()
     }
 
     /// If it was started with `vfork`, lets the parent go on.
@@ -238,12 +247,37 @@ impl Process {
         look(&self.threads.lock().list)
     }
 
+    pub fn identity(&self) -> Identity {
+        self.own.identity()
+    }
+
+    /// The numbers of its group and its session. As long as it is in the table they belong to
+    /// nobody else, so two processes there with the same number are in the same group.
     pub fn group(&self) -> u32 {
-        self.group.load(Ordering::Relaxed)
+        self.group.number()
     }
 
     pub fn session(&self) -> u32 {
-        self.session.load(Ordering::Relaxed)
+        self.session.number()
+    }
+
+    /// The same for those who keep them for longer.
+    pub fn group_identity(&self) -> Identity {
+        self.group.identity()
+    }
+
+    pub fn session_identity(&self) -> Identity {
+        self.session.identity()
+    }
+
+    /// Gives up its numbers, after it was taken out of the table: at once, and not when the
+    /// last reference to the record goes. Its parent may be at the limit, and be waiting for
+    /// this to start another one.
+    fn give_up_numbers(&self) {
+        self.group.give_up();
+        self.session.give_up();
+        self.main().number.give_up();
+        self.own.give_up();
     }
 
     /// The address space; `ESRCH` once the process has exited (it never runs then).
@@ -315,17 +349,19 @@ impl Process {
     /// A new process record with its main thread, not yet in the table.
     fn new(
         main: Thread,
+        number: Role,
         parent: u32,
-        group: u32,
-        session: u32,
+        group: Role,
+        session: Role,
         name: String,
         space: Arc<AddressSpace>,
     ) -> Self {
         Self {
-            id: main.id(),
+            id: number.identity().number(),
+            own: Name::new(number),
             parent: AtomicU32::new(parent),
-            group: AtomicU32::new(group),
-            session: AtomicU32::new(session),
+            group: Name::new(group),
+            session: Name::new(session),
             controlling_tty: IrqMutex::new(None),
             executed: AtomicBool::new(false),
             report: IrqMutex::new(None),
@@ -366,11 +402,13 @@ static TABLE: IrqMutex<BTreeMap<u32, Arc<Process>>> = IrqMutex::new(BTreeMap::ne
 static INIT: AtomicU32 = AtomicU32::new(0);
 /// Woken when a process the kernel started (parent 0) exits.
 static KERNEL_CHILDREN: WaitQueue = WaitQueue::new();
-/// The next ID of a process or a thread: they share the numbers.
-static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
-fn new_id() -> u32 {
-    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+/// Takes a process out of the table: nobody can find it any more, and its number is free.
+fn forget(table: &mut BTreeMap<u32, Arc<Process>>, id: u32) {
+    // First out, then the number: nobody may get it while the old process can still be found.
+    if let Some(process) = table.remove(&id) {
+        process.give_up_numbers();
+    }
 }
 
 /// The process of the running task, if it is a user task with one.
@@ -395,17 +433,18 @@ pub fn spawn(
         Strings::new(arguments)?,
         Strings::new(environment)?,
     )?;
-    let main = Thread::new(new_id());
+    let number = number::allocate()?;
+    let main = Thread::new(number.clone());
     main.set_name(file_name(path));
-    let process = Process::new(main, 0, 0, 0, String::from(path), image.space.clone());
+    // A process started by the kernel leads its own session and group, as init does.
+    let (group, session) = (number.clone(), number.clone());
+    let space = image.space.clone();
+    let process = Process::new(main, number, 0, group, session, String::from(path), space);
     *process.files.lock() = files;
     *process.executable.lock() = image.executable;
     *process.arguments.lock() = image.arguments;
     *process.environment.lock() = image.environment;
     process.executed.store(true, Ordering::Relaxed);
-    // A process started by the kernel leads its own session and group, as init does.
-    process.group.store(process.id, Ordering::Relaxed);
-    process.session.store(process.id, Ordering::Relaxed);
     let user = main_thread_of(Arc::new(process));
     let process = user.process.clone();
     let (entry, stack) = (image.entry, image.stack_pointer);
@@ -429,7 +468,8 @@ fn main_thread_of(process: Arc<Process>) -> UserThread {
 /// finds the process can already send it signals.
 fn start(process: &Arc<Process>, task: Arc<task::Task>) {
     process.main().set_task(&task);
-    TABLE.lock().insert(process.id, process.clone());
+    let old = TABLE.lock().insert(process.id, process.clone());
+    debug_assert!(old.is_none(), "two processes have number {}", process.id);
     sched::enqueue(task);
 }
 
@@ -475,14 +515,16 @@ pub fn fork(
         return Err(EAGAIN);
     }
     pressure::check()?;
+    let number = number::allocate()?;
     let reserve = pressure::reserve_for(Some(parent));
     let space = match request.share_memory {
         true => parent.space()?.share(),
         false => parent.space()?.fork(reserve)?,
     };
-    let group = parent.group.load(Ordering::Relaxed);
-    let session = parent.session.load(Ordering::Relaxed);
-    let main = caller.copy(new_id());
+    // From here on nobody else can get these numbers, whatever happens to the parent.
+    let group = parent.group.role().ok_or(ESRCH)?;
+    let session = parent.session.role().ok_or(ESRCH)?;
+    let main = caller.copy(number.clone());
     if request.share_memory && !request.wait {
         // Both would use it at the same time.
         main.signals.lock().alternate_stack = AlternateStack::default();
@@ -491,6 +533,7 @@ pub fn fork(
     main.clear_at_end.store(clear_at_end, Ordering::Relaxed);
     let child = Process::new(
         main,
+        number,
         parent.id,
         group,
         session,
@@ -678,7 +721,7 @@ fn exit(process: Arc<Process>, exit: Exit) -> ! {
             }
         }
         for child_id in reaped {
-            table.remove(&child_id);
+            forget(&mut table, child_id);
         }
         if orphans_exited && let Some(init) = table.get(&init) {
             init.children_changed.wake_all();
@@ -692,7 +735,7 @@ fn exit(process: Arc<Process>, exit: Exit) -> ! {
             process.orphan.store(true, Ordering::Relaxed);
         }
         if process.orphan.load(Ordering::Relaxed) {
-            table.remove(&id);
+            forget(&mut table, id);
         }
         parent
     };
@@ -732,12 +775,29 @@ fn leave_filesystems(process: &Process) {
     drop((program, cwd, own_root));
 }
 
-/// Which children `wait4` waits for.
+/// Which children `wait4` waits for. Not by number: while it sleeps, another thread may wait for
+/// the same child, and a new one get its number.
 #[derive(Clone, Copy)]
 pub enum Selector {
     Any,
-    Process(u32),
-    Group(u32),
+    Process(Identity),
+    Group(Identity),
+}
+
+impl Selector {
+    /// The process that has number `id` now. `ECHILD` if there is none.
+    pub fn process(id: u32) -> Result<Self, Errno> {
+        let table = TABLE.lock();
+        let process = table.get(&id).ok_or(ECHILD)?;
+        Ok(Self::Process(process.identity()))
+    }
+
+    /// The same for the group that has number `id`.
+    pub fn group(id: u32) -> Result<Self, Errno> {
+        let table = TABLE.lock();
+        let member = table.values().find(|process| process.group() == id);
+        Ok(Self::Group(member.ok_or(ECHILD)?.group_identity()))
+    }
 }
 
 /// What `wait4` reports besides exits (`WUNTRACED`, `WCONTINUED`).
@@ -764,8 +824,8 @@ pub fn wait(
             child.parent() == process.id
                 && match selector {
                     Selector::Any => true,
-                    Selector::Process(id) => child.id == id,
-                    Selector::Group(group) => child.group.load(Ordering::Relaxed) == group,
+                    Selector::Process(process) => child.identity() == process,
+                    Selector::Group(group) => child.group_identity() == group,
                 }
         };
         let mut any = false;
@@ -795,7 +855,7 @@ pub fn wait(
                 let mut usage = child.usage();
                 usage.add(&child.children_usage());
                 if exited {
-                    table.remove(&child.id);
+                    forget(&mut table, child.id);
                     process.accounts.lock().children.add(&usage);
                 }
                 Some(Ok(Some((child.id, status, usage))))
@@ -849,12 +909,13 @@ fn has_stopped_members(table: &BTreeMap<u32, Arc<Process>>, group: u32) -> bool 
 
 /// The groups that `exiting`'s exit leaves orphaned with stopped members (Linux's
 /// `kill_orphaned_pgrp`): its own group, if its parent was that group's link to the
-/// session, and the groups of its children (already given to their new parent).
+/// session, and the groups of its children (already given to their new parent). Not their numbers:
+/// the signals are sent when the table is free again.
 fn hang_up_orphans(
     table: &BTreeMap<u32, Arc<Process>>,
     exiting: &Process,
     children: &[u32],
-    groups: &mut Vec<u32>,
+    groups: &mut Vec<Identity>,
 ) {
     let mut candidates = Vec::new();
     if let Some(parent) = table.get(&exiting.parent())
@@ -862,18 +923,18 @@ fn hang_up_orphans(
         && parent.session() == exiting.session()
         && orphaned_in(table, exiting.group(), Some(exiting.id))
     {
-        candidates.push(exiting.group());
+        candidates.push(exiting.group_identity());
     }
     for child in children.iter().filter_map(|id| table.get(id)) {
         if child.group() != exiting.group()
             && child.session() == exiting.session()
             && orphaned_in(table, child.group(), None)
         {
-            candidates.push(child.group());
+            candidates.push(child.group_identity());
         }
     }
     for group in candidates {
-        if !groups.contains(&group) && has_stopped_members(table, group) {
+        if !groups.contains(&group) && has_stopped_members(table, group.number()) {
             groups.push(group);
         }
     }
@@ -882,12 +943,17 @@ fn hang_up_orphans(
 /// The controlling terminal of `process`, if it has one that still belongs to its session.
 pub fn controlling_tty(process: &Process) -> Option<Arc<Tty>> {
     let tty = process.controlling_tty.lock().clone()?;
-    (tty.session() == Some(process.session())).then_some(tty)
+    (tty.session() == Some(process.session_identity())).then_some(tty)
 }
 
 /// The process with ID `id` (zombies too).
 pub fn find(id: u32) -> Option<Arc<Process>> {
     TABLE.lock().get(&id).cloned()
+}
+
+/// The process that `identity` was taken from, if it still exists.
+pub fn find_again(identity: Identity) -> Option<Arc<Process>> {
+    find(identity.number()).filter(|process| process.identity() == identity)
 }
 
 /// The thread with ID `id`, and its process.
@@ -912,8 +978,9 @@ pub fn new_session(process: &Process) -> Result<u32, Errno> {
     if table.values().any(|other| other.group() == process.id) {
         return Err(EPERM);
     }
-    process.group.store(process.id, Ordering::Relaxed);
-    process.session.store(process.id, Ordering::Relaxed);
+    let own = || process.own.role().ok_or(ESRCH);
+    process.group.change(own()?);
+    process.session.change(own()?);
     *process.controlling_tty.lock() = None;
     Ok(process.id)
 }
@@ -938,28 +1005,28 @@ pub fn set_group(caller: &Process, target: u32, group: u32) -> Result<(), Errno>
     if process.session() == process.id {
         return Err(EPERM);
     }
-    if group != process.id
-        && !table
+    let role = if group == process.id {
+        process.own.role()
+    } else {
+        table
             .values()
-            .any(|other| other.group() == group && other.session() == caller.session())
-    {
-        return Err(EPERM);
-    }
-    process.group.store(group, Ordering::Relaxed);
+            .find(|other| other.group() == group && other.session() == caller.session())
+            .and_then(|member| member.group.role())
+    };
+    process.group.change(role.ok_or(EPERM)?);
     Ok(())
 }
 
-/// Whether any process in session `session` leads or belongs to group `group`.
-pub fn group_in_session(group: u32, session: u32) -> Option<bool> {
+/// The group with number `group`, if it is one of session `session`: `ESRCH` if there is no such
+/// group, `EPERM` if it is in another session. (All members of a group are in the same one.)
+pub fn group_in_session(group: u32, session: u32) -> Result<Identity, Errno> {
     let table = TABLE.lock();
-    let mut members = table.values().filter(|other| other.group() == group);
-    let first = members.next()?;
-    Some(first.session() == session || members.any(|other| other.session() == session))
-}
-
-/// The process group of `process`, for `wait4(0, …)`.
-pub fn group(process: &Process) -> u32 {
-    process.group.load(Ordering::Relaxed)
+    let member = table.values().find(|other| other.group() == group);
+    let member = member.ok_or(ESRCH)?;
+    match member.session() == session {
+        true => Ok(member.group_identity()),
+        false => Err(EPERM),
+    }
 }
 
 /// Whether `process` is init.
@@ -987,6 +1054,6 @@ pub fn matching(filter: impl Fn(&Process) -> bool) -> Vec<Arc<Process>> {
 )]
 pub fn wait_kernel_child(process: &Process) -> Exit {
     let exit = KERNEL_CHILDREN.wait_until(|| process.exit());
-    TABLE.lock().remove(&process.id);
+    forget(&mut TABLE.lock(), process.id);
     exit
 }

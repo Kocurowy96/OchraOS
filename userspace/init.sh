@@ -108,6 +108,9 @@ rm -r tree
 echo "init: /tmp holds $(ls -a /tmp | wc -l) entries again"
 cd /
 
+# Numbers of processes that are used again. (It checks its own results, and leaves pid_max as it was.)
+/checks/numbers
+
 # Disks, when the test disks of `cargo xtask` are there: the partitions the kernel found, the
 # block device files (/checks/blockdev checks its own results), the ext4 and EROFS
 # filesystems on them mounted (/checks/ext4 and /checks/erofs, the same), and the pattern partition of every test disk (NVMe and

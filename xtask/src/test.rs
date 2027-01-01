@@ -120,6 +120,7 @@ const BOOT: &[&str] = &[
     "self-test timer: ok",
     "self-test user space: ok",
     "self-test terminal: ok",
+    "self-test numbers: ok",
     "self-test acpi: ok",
     "self-test pci: ok",
     "self-test block layer: ok",
@@ -155,6 +156,7 @@ const CASES: &[Case] = &[
             "init: here-document with 42",
             "init: files ochra tree/branch tree/link note",
             "init: /tmp holds 2 entries again",
+            "numbers: all 70 checks passed",
             // The disks: /proc/partitions as Linux formats it, the block device files, and
             // the pattern partitions read whole (their checksums: `check_partition_sums`).
             "major minor  #blocks  name",
@@ -445,6 +447,7 @@ const CASES: &[Case] = &[
         initramfs: true,
         profile: Profile::Release,
         expected: &[
+            "numbers: all 70 checks passed",
             "blockdev: all 180 checks passed",
             "ext4: all checks passed (",
             "erofs: all checks passed (",

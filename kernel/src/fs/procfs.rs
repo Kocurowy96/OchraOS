@@ -37,6 +37,7 @@ use crate::file::{File, OpenFile, flags, major_minor};
 use crate::hostname;
 use crate::memory::MappedFile;
 use crate::pressure;
+use crate::process::number::{self, Identity};
 use crate::process::{self, Process};
 use crate::sched;
 use crate::signal::{self, Masks};
@@ -174,9 +175,8 @@ pub fn may_inspect(target: &Process) -> Result<(), Errno> {
     }
 }
 
-/// The process that a file here tells of, or one of its threads. Not only the number, as Linux's
-/// `struct pid`: if numbers are ever given out twice, whoever still has a file of the old process
-/// open must not see into the new one.
+/// The process that a file here tells of, or one of its threads. Not only the number: whoever still
+/// has a file of an old process open must not see into the one that has its number now.
 #[derive(Clone)]
 struct Subject {
     id: u32,
@@ -527,7 +527,8 @@ impl Listing for ThreadDirectories {
         let mut entries = Vec::new();
         target.for_each_thread(|thread| {
             entries.push(Entry {
-                cookie: 2 + u64::from(thread.id()),
+                // After `.` and `..`, in the order of the list, which that of the numbers need not be.
+                cookie: 3 + thread.place.load(Ordering::Relaxed),
                 name: thread.id().to_string(),
                 inode: self.directory(&target, thread),
             });
@@ -667,6 +668,7 @@ fn stat(process: &Seen) -> Result<String, Errno> {
     let foreground = terminal
         .as_ref()
         .and_then(|tty| tty.foreground())
+        .map(Identity::number)
         .map_or(-1, i64::from);
     let start = user_ticks(process.started);
     let (size, resident) = memory_size(process);
@@ -995,6 +997,9 @@ const EPOLL_SETTINGS: &[(&str, Maker)] = &[("max_user_watches", || {
 const KERNEL_SETTINGS: &[(&str, Maker)] = &[
     ("domainname", || name_file(21, &hostname::DOMAIN)),
     ("hostname", || name_file(22, &hostname::HOST)),
+    ("pid_max", || {
+        number_file(26, || u64::from(number::max()), number::set_max)
+    }),
     ("osrelease", || {
         system_file(23, || Ok(format!("{ABI_TARGET_RELEASE}\n")))
     }),
@@ -1005,15 +1010,14 @@ const KERNEL_SETTINGS: &[(&str, Maker)] = &[
 ];
 
 /// A number that root can change.
-fn number_file(inode: u64, get: fn() -> u64, set: fn(u64)) -> InodeRef {
+fn number_file(inode: u64, get: fn() -> u64, set: fn(u64) -> Result<(), Errno>) -> InodeRef {
     synthetic::writable_file(
         attributes(inode, 0o644, (0, 0)),
         Box::new(move || Ok(format!("{}\n", get()).into_bytes())),
         Arc::new(move |text| {
             let text = core::str::from_utf8(text).map_err(|_| EINVAL)?;
             let number: i64 = text.trim().parse().map_err(|_| EINVAL)?;
-            set(u64::try_from(number).map_err(|_| EINVAL)?);
-            Ok(())
+            set(u64::try_from(number).map_err(|_| EINVAL)?)
         }),
     )
 }

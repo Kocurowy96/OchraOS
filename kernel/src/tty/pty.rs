@@ -26,6 +26,7 @@ use super::{Driver, Tty, request};
 use crate::errno::{EAGAIN, EINVAL, EIO, ENOSPC, ENOTTY, Errno};
 use crate::file::{File, device, events, flags};
 use crate::fs::synthetic::{self, Attributes, Entry, Listing};
+use crate::process::number::Identity;
 use crate::sched::WaitQueue;
 use crate::syscall::{read_user, write_user};
 use crate::thread;
@@ -237,8 +238,8 @@ impl Master {
             }
             // The master asks about the slave's session without being in it; no foreground
             // group reads as 0 (Linux's `pid_vnr(NULL)`).
-            TIOCGPGRP => put(pty.slave.foreground().unwrap_or(0)),
-            TIOCGSID => put(pty.slave.session().ok_or(ENOTTY)?),
+            TIOCGPGRP => put(pty.slave.foreground().map_or(0, Identity::number)),
+            TIOCGSID => put(pty.slave.session().ok_or(ENOTTY)?.number()),
             FIONREAD => put(pty.output.buffer.lock().len() as u32),
             TIOCOUTQ => put(0),
             // The settings are the slave's: Linux's `tty_mode_ioctl` works on the other side

@@ -34,6 +34,7 @@ Stage 4, full userspace (in progress).
 - Timers (`alarm`, `setitimer`, `timer_create`), resource limits (`ulimit`), CPU time of
   programs (`time`, `getrusage`), signal handlers on a stack of their own (`sigaltstack`).
 - The machine's name can be set (`hostname`).
+- The numbers of processes are used again, as on Linux, up to `/proc/sys/kernel/pid_max`.
 - `debug` on the kernel's command line shows its detailed messages, as on Linux.
 
 ### Changed

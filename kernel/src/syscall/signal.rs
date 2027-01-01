@@ -309,12 +309,12 @@ pub fn kill(pid: i32, number: u64) -> SyscallResult {
         return Err(EINVAL);
     }
     let process = current()?;
-    let own_group = process::group(&process);
+    let own_group = process.group();
     let targets = match pid {
-        0 => process::matching(|target| process::group(target) == own_group),
+        0 => process::matching(|target| target.group() == own_group),
         -1 => process::matching(|target| target.id != process.id && !process::is_init(target)),
         i32::MIN => return Err(ESRCH),
-        pid if pid < 0 => process::matching(|target| process::group(target) == pid.unsigned_abs()),
+        pid if pid < 0 => process::matching(|target| target.group() == pid.unsigned_abs()),
         pid => process::matching(|target| target.id == pid as u32),
     };
     let reach = match pid {
