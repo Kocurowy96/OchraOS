@@ -21,14 +21,14 @@
 //! output and exit status must be exactly what the same binaries give on the host Linux.
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::disk::{self, Disks};
+use crate::host::Host;
 use crate::{Profile, Result, build_dir, build_kernel, image, limine, qemu, step, userspace};
 
 struct Case {
@@ -955,6 +955,7 @@ pub fn run(selection: &Selection) -> Result<()> {
             .map(|(_, log)| log)
             .collect()
     };
+    let boots_passed = failed.is_empty();
     // Runs `test` once per log of case `name` (none if that case was not booted).
     let mut across =
         |title: &str,
@@ -1005,13 +1006,18 @@ pub fn run(selection: &Selection) -> Result<()> {
         .collect();
     let mut on_host = Vec::new();
     if !logs_of("usertests").is_empty() {
-        step("running the test programs on the host");
-        let mut log = HostLog::create()?;
-        for program in &tests {
-            log.note(&program.path)?;
-            on_host.push(host_result(program, &mut log)?);
+        let host = Host::new()?;
+        if boots_passed {
+            // Nobody needs to look into them, and what is not on the disk yet never has to go.
+            disks.remove_copies()?;
+            std::fs::remove_file(&image)?;
         }
-        log.note("all done")?;
+        step("writing what the boots have left to the disk");
+        eprintln!("    ok ({:.1} s)", host.sync()?.as_secs_f64());
+        step("running the test programs on the host");
+        for program in &tests {
+            on_host.push(host_result(program, &host)?);
+        }
     }
     across(
         "linux abi: user programs give the same results as on the host",
@@ -1115,10 +1121,10 @@ fn check_partition_sums(log: &str, expected: &str) -> std::result::Result<(), St
 
 /// How a test program ended and what it wrote to stdout.
 #[derive(PartialEq, Eq)]
-struct Outcome {
+pub struct Outcome {
     /// `exit <status>` or `signal <number>`, as the kernel logs it.
-    ending: String,
-    output: Vec<u8>,
+    pub ending: String,
+    pub output: Vec<u8>,
 }
 
 impl Outcome {
@@ -1143,11 +1149,11 @@ impl Outcome {
 /// `build/<name>.host-output`.
 fn host_result(
     program: &userspace::Program,
-    log: &mut HostLog,
+    host: &Host,
 ) -> Result<std::result::Result<Outcome, String>> {
     let name = &program.path[program.path.rfind('/').map_or(0, |slash| slash + 1)..];
     if !name.ends_with("_root") {
-        return run_on_host(program, false, log).map(Ok);
+        return host.run(program, false).map(Ok);
     }
     let file = crate::root().join(format!("userspace/tests/{name}.expected"));
     let text =
@@ -1178,7 +1184,7 @@ fn host_result(
         Err(_) if host_is_root()? => false,
         Err(_) => return Ok(Ok(expected)),
     };
-    let on_host = run_on_host(program, use_sudo, log)?;
+    let on_host = host.run(program, use_sudo)?;
     if on_host == expected {
         return Ok(Ok(expected));
     }
@@ -1201,133 +1207,6 @@ fn host_is_root() -> Result<bool> {
         .and_then(|ids| ids.split_whitespace().nth(1))
         .ok_or("no Uid: line in /proc/self/status")?;
     Ok(effective == "0")
-}
-
-/// How long a test program may take on the host. All are done in a few seconds, even on a slow
-/// one; without a limit, one that hangs there would keep CI busy for hours and say nothing.
-const HOST_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// What the test programs do on the host, line by line, in `build/test-host.log`. In CI the whole
-/// machine sometimes stands still in this step, and then what xtask prints is lost with it; this
-/// file is among the logs that are kept.
-struct HostLog {
-    file: File,
-    started: Instant,
-}
-
-impl HostLog {
-    fn create() -> Result<Self> {
-        let mut log = Self {
-            file: File::create(build_dir()?.join("test-host.log"))?,
-            started: Instant::now(),
-        };
-        log.note_machine(None)?;
-        Ok(log)
-    }
-
-    fn note(&mut self, text: &str) -> Result<()> {
-        let seconds = self.started.elapsed().as_secs_f64();
-        writeln!(self.file, "[{seconds:9.3}] {text}")?;
-        Ok(())
-    }
-
-    /// What the machine is busy with: data that has yet to go to the disk, how long tasks had to
-    /// wait for the CPU, the disk or memory, and where `child` is in the kernel.
-    fn note_machine(&mut self, child: Option<&Child>) -> Result<()> {
-        // A host may lack some of these files: then they are not worth an error.
-        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-        let memory = read("/proc/meminfo");
-        let wanted = ["MemAvailable:", "Dirty:", "Writeback:"];
-        for line in memory.lines() {
-            if wanted.iter().any(|name| line.starts_with(name)) {
-                self.note(&format!("    {line}"))?;
-            }
-        }
-        for what in ["cpu", "io", "memory"] {
-            for line in read(&format!("/proc/pressure/{what}")).lines() {
-                self.note(&format!("    {what}: {line}"))?;
-            }
-        }
-        if let Some(child) = child {
-            let id = child.id();
-            let status = read(&format!("/proc/{id}/status"));
-            let state = status.lines().find(|line| line.starts_with("State:"));
-            let place = read(&format!("/proc/{id}/wchan"));
-            self.note(&format!("    {} in {place}", state.unwrap_or("State: ?")))?;
-        }
-        Ok(())
-    }
-}
-
-/// Runs `program` on the host (as root through `sudo -n` if `sudo`).
-fn run_on_host(program: &userspace::Program, sudo: bool, log: &mut HostLog) -> Result<Outcome> {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
-
-    let mut command = if sudo {
-        // `env -i`: an empty environment for the program, whatever sudo sets.
-        let mut command = Command::new("sudo");
-        command.args(["-n", "--", "env", "-i"]).arg(&program.file);
-        command
-    } else {
-        let mut command = Command::new(&program.file);
-        command.arg0(&program.path).env_clear();
-        command
-    };
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    // Read on a thread of its own, so that this one can wait with a time limit.
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buffer = [0; 4096];
-        while let Ok(count @ 1..) = stdout.read(&mut buffer) {
-            if sender.send(buffer[..count].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
-    /// How long to wait before a look at the clock, and at the machine.
-    const TICK: Duration = Duration::from_secs(5);
-    let deadline = Instant::now() + HOST_TIMEOUT;
-    let mut output = Vec::new();
-    loop {
-        let asked = Instant::now();
-        let wait = deadline.saturating_duration_since(asked).min(TICK);
-        match receiver.recv_timeout(wait) {
-            Ok(bytes) => output.extend(bytes),
-            // The program and all it started have ended, or at least closed their output.
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let late = asked.elapsed().saturating_sub(wait);
-                if late > Duration::from_secs(1) {
-                    log.note(&format!("    xtask itself did not run for {late:.1?}"))?;
-                }
-                log.note_machine(Some(&child))?;
-                if Instant::now() < deadline {
-                    continue;
-                }
-                // With `sudo` this may fail, and what the program started goes on either way:
-                // the error is what matters.
-                let _ = child.kill();
-                return Err(format!(
-                    "{} hangs on the host, after it wrote {:?}",
-                    program.path,
-                    String::from_utf8_lossy(&output)
-                )
-                .into());
-            }
-        }
-    }
-    let status = child.wait()?;
-    let ending = match (status.code(), status.signal()) {
-        (Some(code), _) => format!("exit {code}"),
-        (None, Some(signal)) => format!("signal {signal}"),
-        (None, None) => return Err(format!("{}: no exit status", program.path).into()),
-    };
-    Ok(Outcome { ending, output })
 }
 
 /// Finds `user test <name>: <ending>, output <hex>` in the log.

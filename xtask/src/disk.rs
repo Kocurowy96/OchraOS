@@ -139,7 +139,14 @@ impl Disks {
     /// Replaces the boot disk with a fresh copy of the template, so boots do not depend on
     /// each other.
     pub fn refresh(&self) -> Result<()> {
-        for copy in [
+        for copy in self.copies() {
+            copy.refresh()?;
+        }
+        Ok(())
+    }
+
+    fn copies(&self) -> [&DiskCopy; 7] {
+        [
             &self.boot,
             &self.sata,
             &self.sata_foreign,
@@ -147,8 +154,17 @@ impl Disks {
             &self.write_ext2,
             &self.marked,
             &self.erofs,
-        ] {
-            copy.refresh()?;
+        ]
+    }
+
+    /// Removes the copies that the last boot used. [`Disks::refresh`] makes them anew.
+    pub fn remove_copies(&self) -> Result<()> {
+        let build = crate::build_dir()?;
+        for copy in self.copies() {
+            if !copy.disk.starts_with(&build) {
+                return Err(format!("{} is not in build/", copy.disk.display()).into());
+            }
+            std::fs::remove_file(&copy.disk)?;
         }
         Ok(())
     }

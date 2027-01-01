@@ -13,6 +13,7 @@ mod erofs;
 mod ext4;
 mod fuzz;
 mod git;
+mod host;
 mod image;
 mod limine;
 mod musl;
@@ -72,13 +73,7 @@ fn main() -> ExitCode {
             Some("test-arch") => arch::test::run(&arguments[1..]),
             _ => fuzz::parse(&arguments[1..]).and_then(|request| fuzz::run(&request)),
         };
-        return match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("xtask: error: {error}");
-                ExitCode::FAILURE
-            }
-        };
+        return finish(result);
     }
     // `demo` is what `record` has asciinema run: not for people.
     if command == Some("demo") {
@@ -128,12 +123,21 @@ fn main() -> ExitCode {
     finish(result)
 }
 
-/// The exit code for `result`, with the error printed.
+/// The exit code for `result`, with the error printed. Also into `build/test-error.log`: CI has
+/// lost the output of a step before, but keeps that file.
 fn finish(result: Result<()>) -> ExitCode {
+    let kept = build_dir().map(|build| build.join("test-error.log"));
+    if let Ok(kept) = &kept {
+        // The one of the last run. Usually there is none.
+        let _ = std::fs::remove_file(kept);
+    }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("xtask: error: {error}");
+            if let Ok(kept) = kept {
+                let _ = std::fs::write(kept, format!("{error}\n"));
+            }
             ExitCode::FAILURE
         }
     }

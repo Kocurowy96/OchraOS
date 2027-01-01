@@ -67,6 +67,7 @@ jobs:
   test:
     name: build and boot test
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # e2fsprogs makes the test disks' ext4 filesystem (mkfs.ext4, debugfs) and checks it
@@ -109,9 +110,17 @@ jobs:
       - run: cargo xtask build
       # Test programs that must start as root (userspace/tests/*_root.c) also run on the
       # host through sudo, to check that their .expected files match Linux.
+      # It takes 6 to 7 minutes. Its limit is shorter than the one of the job, so that there is
+      # time left to keep the logs.
       - run: cargo xtask test
+        timeout-minutes: 20
         env:
           OCHRA_ROOT_ON_HOST: sudo
+      # Once more, in a step of its own: the machine has stood still in the step above, and then
+      # what that had printed was lost (journal/2026-12-30.md).
+      - name: Why it failed, and what ran on the host
+        if: failure()
+        run: tail -n 200 build/test-error.log build/test-host.log || true
       - name: Upload the logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
