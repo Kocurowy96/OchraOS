@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: (MIT OR Apache-2.0) AND CC-BY-SA-4.0 -->
+<!-- SPDX-FileCopyrightText: 2026 Kocurowy96 -->
+<!-- Prototype for docs/prototypes/. Mascots are inlined from art/mascots/ (CC-BY-SA-4.0). -->
+<html lang="en"><head><meta charset="utf-8">
+<title>OchraOS installer prototype</title>
+<meta name="claude:search" content="Clickable prototype of the OchraOS installer, in English and Polish. Walk through language, keyboard, purpose, updates, disk, encryption, account, summary, a simulated installation and the first boot. Nothing is installed. Green panel with a ginger cat, Material 3 Expressive look. Also known as: fake installer, setup wizard mockup.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f4fbf7,#0e1713);--card:light-dark(#fff,#17241e);--ink:light-dark(#10201a,#e6f2ec);--mute:light-dark(#3f5049,#a9beb4);--line:light-dark(#c3d3cb,#3a4d44);--pri:light-dark(#047857,#5fd3a8);--on:light-dark(#fff,#06281c);--tone:light-dark(#d5efe3,#1d4a38);--ochre:#cc7722;--warnbg:light-dark(#fbe7d2,#46290d);--warn:light-dark(#5a2e05,#ffd9b0);--bad:light-dark(#a3261b,#ffb0a4)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+:root.hc{--mute:var(--ink);--line:var(--ink)}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Roboto Flex",Roboto,system-ui,sans-serif;overflow-x:clip}
+.big body{font-size:20px}
+.calm *,.calm *::before{animation:none!important;transition:none!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+button,input,select,textarea{font:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--ochre);outline-offset:2px}
+[hidden]{display:none!important}
+</style></head><body>
+<style>
+#app{height:100%;display:grid;grid-template:minmax(0,1fr) auto/minmax(280px,34%) minmax(0,1fr)}
+aside{background:#047857;color:#fff;padding:32px 32px 0;display:flex;flex-direction:column;overflow:hidden;position:relative}
+aside b{font-size:1.5em;font-weight:750;letter-spacing:-.02em}
+aside ol{list-style:none;margin:22px 0 0;padding:0;z-index:1}
+aside li{padding:3px 0 3px 22px;position:relative;color:#c9eadc}
+aside li::before{content:"";position:absolute;left:2px;top:.72em;width:8px;height:8px;border-radius:9px;background:#5fb596}
+aside li.done::before{background:#fff}
+aside li.now{color:#fff;font-weight:700}
+aside li.now::before{background:#ffc07a;width:14px;left:-1px;transition:width .3s}
+#cat{margin:auto -10px -14px auto;width:min(270px,82%,38vh);position:relative;flex:none}
+#cat svg{display:block;width:100%;height:auto}
+#cat .blob{position:absolute;inset:4% -12% auto;width:124%;color:#036548}
+#cat .pic{position:relative}
+section{display:flex;flex-direction:column;height:100%;overflow:hidden}
+main{flex:1;overflow-y:auto;padding:clamp(20px,5vh,52px) clamp(18px,5vw,64px) 24px}
+main>*{max-width:660px}
+h1{font-size:clamp(28px,3.6vw,42px);line-height:1.08;font-weight:750;letter-spacing:-.02em;margin:0 0 10px;text-wrap:balance}h1:focus-visible{outline:0}
+h2{font-size:1.06em;margin:26px 0 8px}
+p{margin:0 0 14px;max-width:62ch}
+.m{color:var(--mute)}
+footer{display:flex;gap:12px;align-items:center;padding:14px clamp(18px,5vw,64px);border-top:1px solid var(--line)}
+#err{flex:1;color:var(--bad);font-weight:600;line-height:1.3}
+.b{min-height:48px;padding:8px 24px;border:0;border-radius:99px;background:var(--tone);font-weight:650;cursor:pointer;transition:border-radius .2s}
+.b:active{border-radius:14px}
+.b.p{background:var(--pri);color:var(--on)}
+.b.t{background:none;color:var(--pri);padding-inline:14px}
+.b.d{background:var(--bad);color:light-dark(#fff,#3a0803)}
+.opts{display:grid;gap:10px;margin:14px 0}
+.o{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:4px 14px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:22px;padding:14px 18px;cursor:pointer;transition:border-radius .25s}
+.o:has(:checked){background:var(--tone);border-color:var(--pri);border-radius:32px}
+.o:has(:disabled){opacity:.62;cursor:default}
+.o:has(:focus-visible){outline:3px solid var(--ochre);outline-offset:2px}
+.o strong{display:block}.o small{font-size:.92em;color:var(--mute);display:block}
+input[type=radio],input[type=checkbox]{width:22px;height:22px;margin:0;accent-color:var(--pri);flex:none}
+.ck{display:flex;gap:12px;align-items:flex-start;padding:10px 0;cursor:pointer;min-height:44px}
+.tag{background:var(--pri);color:var(--on);border-radius:99px;padding:2px 12px;font-size:.86em;font-weight:650;white-space:nowrap}
+.f{display:block;margin:0 0 14px;font-weight:600}
+.f small{font-weight:400;color:var(--mute);display:block;font-size:.92em}
+.f input,.f select,.f textarea{display:block;width:100%;min-height:50px;margin-top:5px;padding:10px 16px;border:1px solid var(--mute);border-radius:16px;background:var(--card);font-weight:400}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:0 16px}
+.warn{background:var(--warnbg);color:var(--warn);border-radius:20px;padding:14px 18px;margin:14px 0}
+.bar{display:flex;gap:3px;height:52px;margin:6px 0 10px}
+.bar i{border-radius:8px;min-width:12px}.bar i:first-child{border-radius:18px 8px 8px 18px}.bar i:last-child{border-radius:8px 18px 18px 8px}
+.key{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:4px 22px}
+.key li{display:flex;gap:9px;align-items:baseline}.key i{width:12px;height:12px;border-radius:4px;flex:none}.key span{flex:1}
+.rk{font:650 1.18em/1.7 ui-monospace,"Roboto Mono",monospace;background:var(--card);border:2px dashed var(--ochre);border-radius:18px;padding:12px 18px;margin:8px 0}
+dl{margin:14px 0;border-top:1px solid var(--line)}
+dl div{display:grid;grid-template-columns:minmax(90px,150px) minmax(0,1fr) auto;gap:12px;align-items:center;border-bottom:1px solid var(--line);padding:6px 0}
+dt{color:var(--mute)}dd{margin:0;font-weight:600;overflow-wrap:anywhere}
+#wave{display:block;width:100%;height:28px;margin:18px 0 6px}
+.st{list-style:none;padding:0;margin:18px 0}.st li{padding:5px 0 5px 32px;position:relative;color:var(--mute)}
+.st li::before{content:"";position:absolute;left:3px;top:.62em;width:14px;height:14px;border-radius:9px;border:2px solid var(--line)}
+.st .done{color:var(--ink)}.st .done::before{background:var(--pri);border-color:var(--pri)}
+.st .now{color:var(--ink);font-weight:700}.st .now::before{border-color:var(--ochre);background:var(--ochre)}
+.st .bad{color:var(--bad);font-weight:700}.st .bad::before{background:var(--bad);border-color:var(--bad)}
+/* prototype strip: not part of the installer */
+#demo{grid-column:1/-1;background:#10201a;color:#dcebe4;font-size:14px;padding:6px 16px;display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center}
+#demo button,#demo select{min-height:44px;background:none;border:1px solid #58756a;border-radius:10px;color:#fff;padding:4px 12px;cursor:pointer;font-size:14px;max-width:100%}
+#demo option{color:#111;background:#fff}
+#note{grid-column:1/-1;background:#10201a;color:#dcebe4;padding:2px 16px 12px;font-size:15px}
+#note p{max-width:90ch;margin:0}
+.full #app>aside,.full #app>section{display:none}
+#screen{grid-column:1/-1;background:#047857;color:#fff;display:none;place-items:center;text-align:center;padding:20px;overflow:auto}
+.full #screen{display:grid}
+#screen .box{max-width:460px;width:100%}#screen h1{margin-top:12px}
+#screen .pic{position:relative;width:min(210px,32vh);margin:auto}#screen .pic svg{width:100%;height:auto;display:block}
+#screen .b{background:#fff;color:#04623f}
+#screen.live{place-items:start stretch;padding:0;text-align:left;background:linear-gradient(160deg,#0a8f69,#034a37)}
+#screen.tty{background:#0a120f;text-align:left}#screen.tty h1{font-size:22px;color:#a9d6c3}#screen pre{font:15px/1.5 ui-monospace,"Roboto Mono",monospace;white-space:pre-wrap;overflow-wrap:anywhere;color:#e6f2ec;margin:0 0 20px}#screen pre b{color:#5fd3a8}#screen pre i{display:inline-block;width:9px;height:18px;background:#ffc07a;vertical-align:-3px}
+.top{display:flex;justify-content:space-between;background:#02281e;padding:8px 16px;font-size:14px}
+.desk{padding:26px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:26px;align-items:start}
+.ico{background:none;border:0;color:#fff;cursor:pointer;width:120px;text-align:center;padding:10px;border-radius:18px}.ico:hover{background:#ffffff22}
+.ico svg{width:72px;height:72px;display:block;margin:0 auto 6px}
+.win{background:var(--card);color:var(--ink);border-radius:26px;padding:20px 24px}
+@media(max-width:820px){
+#app{grid-template:auto minmax(0,1fr) auto/minmax(0,1fr)}
+aside{padding:14px 18px;flex-direction:row;height:92px;align-items:flex-start;justify-content:space-between}
+aside ol{margin:26px 0 0 0;position:absolute;left:18px;top:14px}aside li{display:none}aside li.now{display:block}
+#cat{width:104px;margin:-6px 4px 0 auto}
+footer{padding-block:10px}.o .tag{grid-column:2;justify-self:start}#screen{grid-row:1/3}#demo{flex-wrap:nowrap;overflow-x:auto}#demo>*{flex:none}#dlabel{max-width:200px;line-height:1.3}
+.b{padding-inline:18px}
+dl div{grid-template-columns:minmax(0,1fr) auto}dt,dd{grid-column:1}dl .b{grid-area:1/2/3/3}
+}
+</style>
+<div id="app">
+<aside><b>OchraOS</b><ol id="steps"></ol><div id="cat" aria-hidden="true"></div></aside>
+<section><main id="main"></main><footer id="foot"><button class="b t" id="back"></button><div id="err" role="alert"></div><button class="b p" id="next"></button></footer></section>
+<div id="screen"></div>
+<div id="demo"><span id="dlabel"></span><button id="dnote" aria-expanded="false" aria-controls="note"></button><button id="dfill"></button><select id="dscen"></select><select id="djump"></select></div>
+<div id="note" hidden><p></p></div>
+</div>
+<template id="t-bursztyn"><!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
+<!-- SPDX-FileCopyrightText: 2026 Kocurowy96 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 300">
+
+<circle cx="150.0" cy="272.0" r="17.0" fill="#CC7722"/>
+<circle cx="154.5" cy="271.6" r="16.9" fill="#CC7722"/>
+<circle cx="158.9" cy="271.1" r="16.8" fill="#CC7722"/>
+<circle cx="163.1" cy="270.3" r="16.7" fill="#CC7722"/>
+<circle cx="167.0" cy="269.3" r="16.6" fill="#CC7722"/>
+<circle cx="170.8" cy="268.2" r="16.5" fill="#CC7722"/>
+<circle cx="174.4" cy="266.9" r="16.5" fill="#9A5414"/>
+<circle cx="177.8" cy="265.5" r="16.4" fill="#9A5414"/>
+<circle cx="181.1" cy="263.9" r="16.3" fill="#9A5414"/>
+<circle cx="184.1" cy="262.1" r="16.2" fill="#CC7722"/>
+<circle cx="187.0" cy="260.2" r="16.1" fill="#CC7722"/>
+<circle cx="189.7" cy="258.2" r="16.0" fill="#CC7722"/>
+<circle cx="192.2" cy="256.1" r="15.9" fill="#CC7722"/>
+<circle cx="194.6" cy="253.8" r="15.8" fill="#CC7722"/>
+<circle cx="196.8" cy="251.4" r="15.7" fill="#CC7722"/>
+<circle cx="198.8" cy="248.9" r="15.6" fill="#CC7722"/>
+<circle cx="200.6" cy="246.4" r="15.5" fill="#CC7722"/>
+<circle cx="202.3" cy="243.7" r="15.5" fill="#9A5414"/>
+<circle cx="203.8" cy="240.9" r="15.4" fill="#9A5414"/>
+<circle cx="205.2" cy="238.1" r="15.3" fill="#9A5414"/>
+<circle cx="206.4" cy="235.2" r="15.2" fill="#CC7722"/>
+<circle cx="207.4" cy="232.3" r="15.1" fill="#CC7722"/>
+<circle cx="208.2" cy="229.2" r="15.0" fill="#CC7722"/>
+<circle cx="209.0" cy="226.2" r="14.9" fill="#CC7722"/>
+<circle cx="209.5" cy="223.1" r="14.8" fill="#CC7722"/>
+<circle cx="209.9" cy="220.0" r="14.7" fill="#CC7722"/>
+<circle cx="210.1" cy="216.8" r="14.6" fill="#CC7722"/>
+<circle cx="210.2" cy="213.6" r="14.5" fill="#CC7722"/>
+<circle cx="210.2" cy="210.5" r="14.5" fill="#9A5414"/>
+<circle cx="210.0" cy="207.3" r="14.4" fill="#9A5414"/>
+<circle cx="209.6" cy="204.1" r="14.3" fill="#9A5414"/>
+<circle cx="209.1" cy="200.9" r="14.2" fill="#CC7722"/>
+<circle cx="208.4" cy="197.8" r="14.1" fill="#CC7722"/>
+<circle cx="207.7" cy="194.7" r="14.0" fill="#CC7722"/>
+<circle cx="206.7" cy="191.6" r="13.9" fill="#CC7722"/>
+<circle cx="205.7" cy="188.5" r="13.8" fill="#CC7722"/>
+<circle cx="204.4" cy="185.5" r="13.7" fill="#CC7722"/>
+<circle cx="203.1" cy="182.6" r="13.6" fill="#CC7722"/>
+<circle cx="201.6" cy="179.7" r="13.5" fill="#CC7722"/>
+<circle cx="200.0" cy="176.8" r="13.5" fill="#9A5414"/>
+<circle cx="198.3" cy="174.1" r="13.4" fill="#9A5414"/>
+<circle cx="196.4" cy="171.4" r="13.3" fill="#9A5414"/>
+<circle cx="194.4" cy="168.8" r="13.2" fill="#9A5414"/>
+<circle cx="192.3" cy="166.4" r="13.1" fill="#9A5414"/>
+<circle cx="190.0" cy="164.0" r="13.0" fill="#9A5414"/>
+<ellipse cx="128" cy="291" rx="78" ry="7" fill="#000000" opacity="0.08"/>
+<path d="M120 118 C74 118 66 172 66 222 C66 262 76 288 120 290 C164 288 174 262 174 222 C174 172 166 118 120 118 Z" fill="#CC7722"/>
+<path d="M160 136 C174 172 174 222 174 240 C174 266 166 286 144 289 C160 262 162 200 160 136 Z" fill="#9A5414" opacity="0.22"/>
+<ellipse cx="88" cy="268" rx="21" ry="21" fill="#B8661A"/>
+<ellipse cx="156" cy="264" rx="25" ry="25" fill="#B8661A"/>
+<path d="M120 126 C94 138 88 200 120 236 C152 200 146 138 120 126 Z" fill="#F6E3C6"/>
+<rect x="100" y="196" width="17" height="92" rx="8.5" fill="#C66F1E"/>
+<ellipse cx="108.5" cy="286" rx="11.5" ry="7" fill="#F6E3C6"/>
+<line x1="104.5" y1="283" x2="104.5" y2="290" stroke="#5C3A1A" stroke-width="1.2" opacity="0.5"/>
+<line x1="108.5" y1="283" x2="108.5" y2="290" stroke="#5C3A1A" stroke-width="1.2" opacity="0.5"/>
+<line x1="112.5" y1="283" x2="112.5" y2="290" stroke="#5C3A1A" stroke-width="1.2" opacity="0.5"/>
+<rect x="123" y="196" width="17" height="92" rx="8.5" fill="#C66F1E"/>
+<ellipse cx="131.5" cy="286" rx="11.5" ry="7" fill="#F6E3C6"/>
+<line x1="127.5" y1="283" x2="127.5" y2="290" stroke="#5C3A1A" stroke-width="1.2" opacity="0.5"/>
+<line x1="131.5" y1="283" x2="131.5" y2="290" stroke="#5C3A1A" stroke-width="1.2" opacity="0.5"/>
+<line x1="135.5" y1="283" x2="135.5" y2="290" stroke="#5C3A1A" stroke-width="1.2" opacity="0.5"/>
+<path d="M76 172 q10 -4 18 2 M74 190 q10 -4 18 2 M146 174 q10 -6 18 -2 M148 192 q10 -6 18 -2" fill="none" stroke="#9A5414" stroke-width="3" stroke-linecap="round" opacity="0.55"/>
+<path d="M100 210 h12 M100 226 h12 M128 210 h12 M128 226 h12" stroke="#9A5414" stroke-width="2.5" stroke-linecap="round" opacity="0.4"/>
+<path d="M92 128 Q120 140 148 128" fill="none" stroke="#047857" stroke-width="7" stroke-linecap="round"/>
+<circle cx="120" cy="140" r="6" fill="#E9A55A" stroke="#A85E1A" stroke-width="1.5"/>
+<g transform="rotate(-6 120 120) translate(3.6 0)">
+<path d="M76 78 Q86 24 82 30 Q102 44 104 66 Z" fill="#CC7722"/>
+<path d="M84 74 Q85 36 84 42 Q99 52 99 66 Z" fill="#F0B67F"/>
+<path d="M82 32 L79 14 L86 34 Z" fill="#5C3A1A"/>
+<path d="M164 78 Q154 24 158 30 Q138 44 136 66 Z" fill="#CC7722"/>
+<path d="M156 74 Q155 36 156 42 Q141 52 141 66 Z" fill="#F0B67F"/>
+<path d="M158 32 L161 14 L154 34 Z" fill="#5C3A1A"/>
+<ellipse cx="120" cy="126" rx="31" ry="8" fill="#9A5414" opacity="0.25"/>
+<path d="M72 96 L66 112 L78 110 L72 126 L88 120 L90 136 L102 126 L110 142 L120 130 L130 142 L138 126 L150 136 L152 120 L168 126 L162 110 L174 112 L168 96 Z" fill="#F6E3C6"/>
+<path d="M76 84 C76 60.44 95.8 46 120 46 C144.2 46 164 60.44 164 84 C174 104.9 139.8 122 120 122 C100.2 122 66 104.9 76 84 Z" fill="#CC7722"/>
+<ellipse cx="114" cy="103.76" rx="9" ry="7" fill="#F6E3C6"/><ellipse cx="126" cy="103.76" rx="9" ry="7" fill="#F6E3C6"/>
+<path d="M112 54 l3 12 M120 52 v13 M128 54 l-3 12" stroke="#9A5414" stroke-width="3" stroke-linecap="round" opacity="0.7"/>
+<path d="M93.5 88 Q103 71.85 112.5 88 Q103 102.45 93.5 88 Z" fill="#9BB83A" stroke="#5C3A1A" stroke-width="1.6"/>
+<ellipse cx="103" cy="88" rx="2.7" ry="8.1" fill="#1E1611"/>
+<circle cx="106.0" cy="84.6" r="1.9" fill="#FFFFFF"/>
+<path d="M127.5 88 Q137 71.85 146.5 88 Q137 102.45 127.5 88 Z" fill="#9BB83A" stroke="#5C3A1A" stroke-width="1.6"/>
+<ellipse cx="137" cy="88" rx="2.7" ry="8.1" fill="#1E1611"/>
+<circle cx="140.0" cy="84.6" r="1.9" fill="#FFFFFF"/>
+<path d="M115 96.2 H125 L120 102.2 Z" fill="#B5574A"/>
+<path d="M120 102.2 V106.2 M120 106.2 q-5 5 -9 1 M120 106.2 q5 5 9 1" fill="none" stroke="#5C3A1A" stroke-width="1.6" stroke-linecap="round"/>
+<path d="M106 101.2 Q80 95.4 58 91.2" fill="none" stroke="#FFF6EA" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M106 106.2 Q80 102.2 58 102.2" fill="none" stroke="#FFF6EA" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M106 111.2 Q80 109.3 58 114.2" fill="none" stroke="#FFF6EA" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M134 101.2 Q160 95.4 182 91.2" fill="none" stroke="#FFF6EA" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M134 106.2 Q160 102.2 182 102.2" fill="none" stroke="#FFF6EA" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M134 111.2 Q160 109.3 182 114.2" fill="none" stroke="#FFF6EA" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+</g>
+</svg>
+</template><template id="t-tazi"><!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
+<!-- SPDX-FileCopyrightText: 2026 Kocurowy96 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 300">
+
+<circle cx="150.0" cy="272.0" r="15.0" fill="#8D9AAA"/>
+<circle cx="154.5" cy="271.6" r="14.9" fill="#8D9AAA"/>
+<circle cx="158.9" cy="271.1" r="14.9" fill="#8D9AAA"/>
+<circle cx="163.1" cy="270.3" r="14.8" fill="#8D9AAA"/>
+<circle cx="167.0" cy="269.3" r="14.7" fill="#8D9AAA"/>
+<circle cx="170.8" cy="268.2" r="14.7" fill="#8D9AAA"/>
+<circle cx="174.4" cy="266.9" r="14.6" fill="#8D9AAA"/>
+<circle cx="177.8" cy="265.5" r="14.5" fill="#8D9AAA"/>
+<circle cx="181.1" cy="263.9" r="14.5" fill="#8D9AAA"/>
+<circle cx="184.1" cy="262.1" r="14.4" fill="#8D9AAA"/>
+<circle cx="187.0" cy="260.2" r="14.3" fill="#8D9AAA"/>
+<circle cx="189.7" cy="258.2" r="14.2" fill="#8D9AAA"/>
+<circle cx="192.2" cy="256.1" r="14.2" fill="#8D9AAA"/>
+<circle cx="194.6" cy="253.8" r="14.1" fill="#8D9AAA"/>
+<circle cx="196.8" cy="251.4" r="14.0" fill="#8D9AAA"/>
+<circle cx="198.8" cy="248.9" r="14.0" fill="#8D9AAA"/>
+<circle cx="200.6" cy="246.4" r="13.9" fill="#8D9AAA"/>
+<circle cx="202.3" cy="243.7" r="13.8" fill="#8D9AAA"/>
+<circle cx="203.8" cy="240.9" r="13.8" fill="#8D9AAA"/>
+<circle cx="205.2" cy="238.1" r="13.7" fill="#8D9AAA"/>
+<circle cx="206.4" cy="235.2" r="13.6" fill="#8D9AAA"/>
+<circle cx="207.4" cy="232.3" r="13.6" fill="#8D9AAA"/>
+<circle cx="208.2" cy="229.2" r="13.5" fill="#8D9AAA"/>
+<circle cx="209.0" cy="226.2" r="13.4" fill="#8D9AAA"/>
+<circle cx="209.5" cy="223.1" r="13.4" fill="#8D9AAA"/>
+<circle cx="209.9" cy="220.0" r="13.3" fill="#8D9AAA"/>
+<circle cx="210.1" cy="216.8" r="13.2" fill="#8D9AAA"/>
+<circle cx="210.2" cy="213.6" r="13.2" fill="#8D9AAA"/>
+<circle cx="210.2" cy="210.5" r="13.1" fill="#8D9AAA"/>
+<circle cx="210.0" cy="207.3" r="13.0" fill="#8D9AAA"/>
+<circle cx="209.6" cy="204.1" r="13.0" fill="#8D9AAA"/>
+<circle cx="209.1" cy="200.9" r="12.9" fill="#8D9AAA"/>
+<circle cx="208.4" cy="197.8" r="12.8" fill="#8D9AAA"/>
+<circle cx="207.7" cy="194.7" r="12.8" fill="#8D9AAA"/>
+<circle cx="206.7" cy="191.6" r="12.7" fill="#8D9AAA"/>
+<circle cx="205.7" cy="188.5" r="12.6" fill="#8D9AAA"/>
+<circle cx="204.4" cy="185.5" r="12.5" fill="#8D9AAA"/>
+<circle cx="203.1" cy="182.6" r="12.5" fill="#8D9AAA"/>
+<circle cx="201.6" cy="179.7" r="12.4" fill="#8D9AAA"/>
+<circle cx="200.0" cy="176.8" r="12.3" fill="#8D9AAA"/>
+<circle cx="198.3" cy="174.1" r="12.3" fill="#8D9AAA"/>
+<circle cx="196.4" cy="171.4" r="12.2" fill="#6E7A89"/>
+<circle cx="194.4" cy="168.8" r="12.1" fill="#6E7A89"/>
+<circle cx="192.3" cy="166.4" r="12.1" fill="#6E7A89"/>
+<circle cx="190.0" cy="164.0" r="12.0" fill="#6E7A89"/>
+<ellipse cx="128" cy="291" rx="82" ry="7" fill="#000000" opacity="0.08"/>
+<path d="M120 122 C70 122 62 172 62 222 C62 262 72 288 120 290 C168 288 178 262 178 222 C178 172 170 122 120 122 Z" fill="#8D9AAA"/>
+<path d="M164 140 C178 172 178 222 178 240 C178 266 170 286 148 289 C164 262 166 200 164 140 Z" fill="#6E7A89" opacity="0.22"/>
+<ellipse cx="84" cy="268" rx="22" ry="21" fill="#7F8B9B"/>
+<ellipse cx="160" cy="264" rx="27" ry="25" fill="#7F8B9B"/>
+<path d="M120 130 C92 142 86 200 120 236 C154 200 148 142 120 130 Z" fill="#A7B2BF"/>
+<rect x="98" y="196" width="19" height="92" rx="9.5" fill="#86929F"/>
+<ellipse cx="107.5" cy="286" rx="12.5" ry="7" fill="#A7B2BF"/>
+<line x1="103.5" y1="283" x2="103.5" y2="290" stroke="#3F4752" stroke-width="1.2" opacity="0.5"/>
+<line x1="107.5" y1="283" x2="107.5" y2="290" stroke="#3F4752" stroke-width="1.2" opacity="0.5"/>
+<line x1="111.5" y1="283" x2="111.5" y2="290" stroke="#3F4752" stroke-width="1.2" opacity="0.5"/>
+<rect x="123" y="196" width="19" height="92" rx="9.5" fill="#86929F"/>
+<ellipse cx="132.5" cy="286" rx="12.5" ry="7" fill="#A7B2BF"/>
+<line x1="128.5" y1="283" x2="128.5" y2="290" stroke="#3F4752" stroke-width="1.2" opacity="0.5"/>
+<line x1="132.5" y1="283" x2="132.5" y2="290" stroke="#3F4752" stroke-width="1.2" opacity="0.5"/>
+<line x1="136.5" y1="283" x2="136.5" y2="290" stroke="#3F4752" stroke-width="1.2" opacity="0.5"/>
+<g transform="rotate(-4 120 120) translate(2.4 0)">
+<path d="M78 78 Q84 40 80 46 Q98 60 100 66 Z" fill="#8D9AAA"/>
+<path d="M86 74 Q83 52 82 58 Q95 68 95 66 Z" fill="#B9A2A6"/>
+<path d="M162 78 Q156 40 160 46 Q142 60 140 66 Z" fill="#8D9AAA"/>
+<path d="M154 74 Q157 52 158 58 Q145 68 145 66 Z" fill="#B9A2A6"/>
+<ellipse cx="120" cy="134" rx="35" ry="8" fill="#6E7A89" opacity="0.25"/>
+<path d="M68 104 Q66 124 82 132 Q88 144 104 140 Q120 150 136 140 Q152 144 158 132 Q174 124 172 104 Z" fill="#A7B2BF"/>
+<path d="M70 92 C70 68.44 92.5 54 120 54 C147.5 54 170 68.44 170 92 C184 112.9 142.5 130 120 130 C97.5 130 56 112.9 70 92 Z" fill="#8D9AAA"/>
+<ellipse cx="114" cy="111.76" rx="9" ry="7" fill="#A7B2BF"/><ellipse cx="126" cy="111.76" rx="9" ry="7" fill="#A7B2BF"/>
+<path d="M90 94 Q101 75.0 112 94 Q101 111.0 90 94 Z" fill="#D9822B" stroke="#3F4752" stroke-width="1.6"/>
+<ellipse cx="101" cy="94" rx="3.2" ry="9.5" fill="#1E1611"/>
+<circle cx="104.5" cy="90.0" r="2.2" fill="#FFFFFF"/>
+<path d="M128 94 Q139 75.0 150 94 Q139 111.0 128 94 Z" fill="#D9822B" stroke="#3F4752" stroke-width="1.6"/>
+<ellipse cx="139" cy="94" rx="3.2" ry="9.5" fill="#1E1611"/>
+<circle cx="142.5" cy="90.0" r="2.2" fill="#FFFFFF"/>
+<path d="M115 104.2 H125 L120 110.2 Z" fill="#6E6470"/>
+<path d="M120 110.2 V114.2 M120 114.2 q-5 5 -9 1 M120 114.2 q5 5 9 1" fill="none" stroke="#3F4752" stroke-width="1.6" stroke-linecap="round"/>
+<path d="M106 109.2 Q80 103.4 58 99.2" fill="none" stroke="#E2E7EC" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M106 114.2 Q80 110.2 58 110.2" fill="none" stroke="#E2E7EC" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M106 119.2 Q80 117.3 58 122.2" fill="none" stroke="#E2E7EC" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M134 109.2 Q160 103.4 182 99.2" fill="none" stroke="#E2E7EC" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M134 114.2 Q160 110.2 182 110.2" fill="none" stroke="#E2E7EC" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M134 119.2 Q160 117.3 182 122.2" fill="none" stroke="#E2E7EC" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+</g>
+</svg>
+</template><template id="t-selenit"><!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
+<!-- SPDX-FileCopyrightText: 2026 Kocurowy96 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 300">
+
+<path d="M168 262 C214 250 222 200 204 168 C198 158 188 164 192 174 C204 206 196 240 160 252 Z" fill="#DDD5C8"/>
+<ellipse cx="128" cy="291" rx="68" ry="7" fill="#000000" opacity="0.08"/>
+<path d="M120 124 C84 124 76 172 76 222 C76 262 86 288 120 290 C154 288 164 262 164 222 C164 172 156 124 120 124 Z" fill="#F7F4EE"/>
+<path d="M150 142 C164 172 164 222 164 240 C164 266 156 286 134 289 C150 262 152 200 150 142 Z" fill="#DDD5C8" opacity="0.22"/>
+<ellipse cx="98" cy="268" rx="17" ry="21" fill="#ECE6DC"/>
+<ellipse cx="146" cy="264" rx="20" ry="25" fill="#ECE6DC"/>
+<path d="M120 132 C100 144 94 200 120 236 C146 200 140 144 120 132 Z" fill="#FFFFFF"/>
+<rect x="104" y="196" width="13" height="92" rx="6.5" fill="#F1ECE4"/>
+<ellipse cx="110.5" cy="286" rx="9.5" ry="7" fill="#FFFFFF"/>
+<line x1="106.5" y1="283" x2="106.5" y2="290" stroke="#6B6058" stroke-width="1.2" opacity="0.5"/>
+<line x1="110.5" y1="283" x2="110.5" y2="290" stroke="#6B6058" stroke-width="1.2" opacity="0.5"/>
+<line x1="114.5" y1="283" x2="114.5" y2="290" stroke="#6B6058" stroke-width="1.2" opacity="0.5"/>
+<rect x="123" y="196" width="13" height="92" rx="6.5" fill="#F1ECE4"/>
+<ellipse cx="129.5" cy="286" rx="9.5" ry="7" fill="#FFFFFF"/>
+<line x1="125.5" y1="283" x2="125.5" y2="290" stroke="#6B6058" stroke-width="1.2" opacity="0.5"/>
+<line x1="129.5" y1="283" x2="129.5" y2="290" stroke="#6B6058" stroke-width="1.2" opacity="0.5"/>
+<line x1="133.5" y1="283" x2="133.5" y2="290" stroke="#6B6058" stroke-width="1.2" opacity="0.5"/>
+<path d="M86 168 q6 -6 12 0 q6 6 12 0 M130 176 q6 -6 12 0 q6 6 12 0 M90 196 q6 -6 12 0 M138 200 q6 -6 12 0" fill="none" stroke="#D8CFC2" stroke-width="2.2" stroke-linecap="round"/>
+<g transform="rotate(7 120 120) translate(-4.2 0)">
+<path d="M72 92 Q62 16 58 22 Q104 36 106 80 Z" fill="#F7F4EE"/>
+<path d="M80 88 Q61 28 60 34 Q101 44 101 80 Z" fill="#F3C3BD"/>
+<path d="M168 92 Q178 16 182 22 Q136 36 134 80 Z" fill="#F7F4EE"/>
+<path d="M160 88 Q179 28 180 34 Q139 44 139 80 Z" fill="#F3C3BD"/>
+<ellipse cx="120" cy="132" rx="28" ry="8" fill="#DDD5C8" opacity="0.25"/>
+<path d="M80 92 C80 69.68 98.0 56 120 56 C142.0 56 160 69.68 160 92 C164 111.8 138.0 128 120 128 C102.0 128 76 111.8 80 92 Z" fill="#F7F4EE"/>
+<ellipse cx="114" cy="110.72" rx="9" ry="7" fill="#FFFFFF"/><ellipse cx="126" cy="110.72" rx="9" ry="7" fill="#FFFFFF"/>
+<path d="M108 66 q6 -5 12 0 q6 5 12 0" fill="none" stroke="#D8CFC2" stroke-width="2" stroke-linecap="round"/>
+<path d="M91 94 Q103 73.1 115 94 Q103 112.7 91 94 Z" fill="#7CC4C8" stroke="#6B6058" stroke-width="1.6"/>
+<ellipse cx="103" cy="94" rx="3.5" ry="10.4" fill="#1E1611"/>
+<circle cx="106.8" cy="89.6" r="2.4" fill="#FFFFFF"/>
+<path d="M125 94 Q137 73.1 149 94 Q137 112.7 125 94 Z" fill="#7CC4C8" stroke="#6B6058" stroke-width="1.6"/>
+<ellipse cx="137" cy="94" rx="3.5" ry="10.4" fill="#1E1611"/>
+<circle cx="140.8" cy="89.6" r="2.4" fill="#FFFFFF"/>
+<path d="M115 103.4 H125 L120 109.4 Z" fill="#E79A94"/>
+<path d="M120 109.4 V113.4 M120 113.4 q-5 5 -9 1 M120 113.4 q5 5 9 1" fill="none" stroke="#6B6058" stroke-width="1.6" stroke-linecap="round"/>
+<path d="M106 108.4 Q80 102.60000000000001 58 98.4" fill="none" stroke="#B8AEA4" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M106 113.4 Q80 109.4 58 109.4" fill="none" stroke="#B8AEA4" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M106 118.4 Q80 116.5 58 121.4" fill="none" stroke="#B8AEA4" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M134 108.4 Q160 102.60000000000001 182 98.4" fill="none" stroke="#B8AEA4" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M134 113.4 Q160 109.4 182 109.4" fill="none" stroke="#B8AEA4" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M134 118.4 Q160 116.5 182 121.4" fill="none" stroke="#B8AEA4" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+</g>
+</svg>
+</template>
+<script>
+{
+const $=q=>document.querySelector(q), esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const zone=(()=>{try{return Intl.DateTimeFormat().resolvedOptions().timeZone||'Europe/Warsaw'}catch{return 'Europe/Warsaw'}})();
+const fresh=()=>({step:'welcome',lang:/^pl/i.test(navigator.language)?'pl':'en',kbd:/^pl/i.test(navigator.language)?'pl':'us',tz:zone,use:'desktop',mode:'ab',disk:'nvme0n1',how:'free',enc:true,saved:false,full:'',user:'',host:'ochra',kset:false,scen:'normal',plug:false,reset:false,auto:false,ssh:true,sshkey:'',sure:false,big:false,hc:false,calm:false,touched:false});
+let S=fresh(), P={disk1:'',disk2:'',pw1:'',pw2:''}, prog=0, fail=false, failed=false, raf=0;   // P: passwords, never saved anywhere
+const t=(e,p)=>S.lang==='pl'?p:e;
+const rk=Array.from({length:8},()=>String(Math.floor(Math.random()*1e5)).padStart(5,'0'));
+
+const PC=[
+ {id:'nvme0n1',name:'NVMe SSD',size:1000,free:300,win:true,what:()=>t('Windows 11 and 300 GB of free space','Windows 11 i 300 GB wolnego miejsca'),old:[['EFI',1,'#7d8f87'],['Windows 11',699,'#3f73b8']]},
+ {id:'nvme1n1',name:'NVMe SSD',size:512,free:0,win:true,what:()=>t('Windows 11, no free space','Windows 11, brak wolnego miejsca'),old:[['EFI',1,'#7d8f87'],['Windows 11',511,'#3f73b8']]},
+ {id:'sda',name:'SATA SSD',size:500,free:0,what:()=>t('One partition with files: Games','Jedna partycja z plikami: Games'),old:[['Games',500,'#7a5aa8']]},
+ {id:'sdb',name:'USB',size:32,usb:true,what:()=>t('The installer runs from this one','Z niego działa instalator'),old:[]}];
+const OLD=[{id:'nvme0n1',name:'NVMe SSD',size:1000,free:0,ochra:true,what:()=>t('OchraOS Hematyt with your files','OchraOS Hematyt z Twoimi plikami'),old:[['EFI',1,'#7d8f87'],['Recovery',4,'#cc7722'],['System A',10,'#047857'],['System B',10,'#2fa37c'],['OchraOS',975,'#8a4609',true]]},PC[3]];
+const NONE={id:'',name:'—',size:0,free:0,what:()=>'',old:[]};
+const disks=()=>S.scen==='ochra'?OLD:S.scen==='nodisk'?[PC[3]]:PC;
+const disk=()=>disks().find(d=>d.id===S.disk&&!d.usb)||disks().find(d=>!d.usb)||NONE;
+const keep=()=>S.how==='keep'&&!!disk().ochra, side=()=>S.how==='free'&&disk().free>0, erase=()=>!side()&&!keep();
+const lowBattery=()=>S.scen==='battery'&&!S.plug;
+function scenario(v){ S.scen=v; S.plug=false; S.sure=false; fail=v==='damaged'; S.disk=(disks()[0]||NONE).id; S.how=!disk().ochra?'free':S.use==='minimal'?'':'keep'; }
+function layout(){
+  const d=disk(); if(!d.size)return []; if(keep())return [d.old[0],[t('Recovery, new','Ratunkowa, nowa'),4,'#cc7722'],[t('System A, new','System A, nowy'),10,'#047857'],[t('System B, new','System B, nowy'),10,'#2fa37c'],[t('Your files, untouched','Twoje pliki, nietknięte'),975,'#8a4609',true]];
+  const out=side()?[...d.old]:[['EFI',1,'#7d8f87']]; let left=side()?d.free:d.size-1;
+  out.push([t('Recovery','Ratunkowa'),4,'#cc7722']); left-=4;
+  if(mode()==='ab'){ out.push([t('System A','System A'),10,'#047857'],[t('System B','System B'),10,'#2fa37c']); left-=20; out.push([t('Your files and settings','Twoje pliki i ustawienia'),left,'#8a4609',S.enc]); }
+  else out.push([t('System and your files','System i Twoje pliki'),left,'#047857',S.enc]);
+  return out;
+}
+const bar=ps=>`<div class="bar" aria-hidden="true">${ps.map(p=>`<i style="background:${p[2]};flex:${Math.max(p[1],22)} 1 0"></i>`).join('')}</div><ul class="key">${ps.map(p=>`<li><i style="background:${p[2]}"></i><span>${p[0]}${p[3]?t(', encrypted',', zaszyfrowane'):''}</span><b>${p[1]} GB</b></li>`).join('')}</ul>`;
+
+const opt=(n,v,title,text,tag='',dis)=>`<label class="o"><input type="radio" name="${n}" id="${n}-${v}" value="${v}" ${S[n]===v?'checked':''} ${dis?'disabled':''}><span><strong>${title}</strong><small>${text}</small></span>${tag?`<span class="tag">${tag}</span>`:''}</label>`;
+const chk=(n,text)=>`<label class="ck"><input type="checkbox" name="${n}" id="${n}" ${S[n]?'checked':''}><span>${text}</span></label>`;
+const fld=(n,label,hint='',type='text',val=S[n])=>`<label class="f">${label}${hint?`<small>${hint}</small>`:''}<input id="${n}" name="${n}" type="${type}" value="${esc(val??'')}" autocomplete="${type==='password'?'new-password':'off'}" spellcheck="false" autocapitalize="off"></label>`;
+const cap=s=>s[0].toUpperCase()+s.slice(1);
+const rec=()=>t('Recommended','Zalecane');
+// id: English name, Polish name, "x" when it has no Latin letters
+const KBD={us:['English (US)','angielska (US)'],gb:['English (UK)','angielska (Wielka Brytania)'],pl:['Polish (programmer)','polska (programisty)'],pl2:['Polish (typist, QWERTZ)','polska (maszynistki, QWERTZ)'],de:['German','niemiecka'],ch:['Swiss','szwajcarska'],fr:['French (AZERTY)','francuska (AZERTY)'],be:['Belgian','belgijska'],es:['Spanish','hiszpańska'],latam:['Spanish (Latin America)','hiszpańska (Ameryka Łacińska)'],pt:['Portuguese','portugalska'],br:['Portuguese (Brazil)','portugalska (Brazylia)'],it:['Italian','włoska'],nl:['Dutch','niderlandzka'],se:['Swedish','szwedzka'],no:['Norwegian','norweska'],dk:['Danish','duńska'],fi:['Finnish','fińska'],cz:['Czech','czeska'],sk:['Slovak','słowacka'],hu:['Hungarian','węgierska'],ro:['Romanian','rumuńska'],lt:['Lithuanian','litewska'],tr:['Turkish','turecka'],ua:['Ukrainian','ukraińska','x'],ru:['Russian','rosyjska','x'],gr:['Greek','grecka','x'],jp:['Japanese','japońska'],dvorak:['English (Dvorak)','angielska (Dvorak)'],colemak:['English (Colemak)','angielska (Colemak)']};
+const kb=k=>KBD[k][S.lang==='pl'?1:0], kname=()=>kb(S.kbd), SUGGEST={en:['us','gb'],pl:['pl','pl2']};
+const khint={pl:()=>'ą ę ł ż '+t('with the right Alt','z prawym Altem'),pl2:()=>t('Y and Z are swapped','Y i Z zamienione miejscami')};
+const uses=()=>({desktop:t('Desktop','Pulpit'),server:t('Server','Serwer'),minimal:t('Minimal','Minimalny')});
+const modes=()=>({ab:t('Safe updates','Bezpieczne aktualizacje'),classic:t('Classic','Klasyczny')});
+const pwErr=(a,b)=>a.length<8?t('The password needs at least 8 characters.','Hasło musi mieć co najmniej 8 znaków.'):a!==b?t('The two passwords are different.','Hasła różnią się od siebie.'):'';
+const slug=s=>s.toLowerCase().replace(/ł/g,'l').normalize('NFD').replace(/[^a-z0-9]/g,'').slice(0,16);
+
+const unlock=()=>`<h1 tabindex="-1">${t('Unlock your files','Odblokuj swoje pliki')}</h1><p>${t('They are encrypted. Type the password you use when the computer starts, or your recovery key.','Są zaszyfrowane. Wpisz hasło, którego używasz przy starcie komputera, albo klucz odzyskiwania.')}</p>${fld('disk1',t('Disk password or recovery key','Hasło dysku albo klucz odzyskiwania'),t('Keyboard: ','Klawiatura: ')+kname()+t('. The prototype accepts anything.','. Prototyp przyjmie cokolwiek.'),'password',P.disk1)}
+ <h2>${t('What stays','Co zostaje')}</h2><p>${t('Files, accounts, passwords, apps and containers.','Pliki, konta, hasła, aplikacje i kontenery.')}</p>${chk('reset',`<strong>${t('Reset system settings too','Przywróć też domyślne ustawienia systemu')}</strong><br><span class="m">${t('Choose this if the trouble began after a change in settings. Files and accounts still stay.','Zaznacz, jeśli kłopoty zaczęły się po zmianie ustawień. Pliki i konta i tak zostaną.')}</span>`)}
+ <div class="warn">${t('Keep a copy of the most important files elsewhere anyway. A failing disk can be the real reason for the trouble.','Najważniejsze pliki i tak miej skopiowane gdzie indziej. Prawdziwą przyczyną kłopotów może być psujący się dysk.')}</div>`;
+const noDisk=()=>`<h1 tabindex="-1">${t('No disk found','Nie znaleziono dysku')}</h1><p>${t('OchraOS sees the USB stick it runs from, but no disk inside the computer. The usual reasons:','OchraOS widzi pendrive, z którego działa, ale żadnego dysku w komputerze. Najczęstsze powody:')}</p>
+ <h2>${t('The disk is hidden behind Intel RAID (VMD or RST)','Dysk ukrywa Intel RAID (VMD albo RST)')}</h2><p>${t('This computer has such a controller, so start here. In the UEFI settings (often F2 or Del at startup) look for VMD, RST or RAID and switch to AHCI or turn VMD off.','Ten komputer ma taki kontroler, więc zacznij od tego. W ustawieniach UEFI (często F2 lub Del przy starcie) poszukaj VMD, RST albo RAID i przełącz na AHCI lub wyłącz VMD.')}</p>
+ <div class="warn"><strong>${t('Is Windows on this computer?','Na tym komputerze jest Windows?')}</strong> ${t('Prepare it first, because after this change it may not start. Have the BitLocker key ready and look up how to switch Windows from RAID to AHCI.','Najpierw go przygotuj, bo po tej zmianie może się nie uruchomić. Miej pod ręką klucz BitLockera i sprawdź, jak przełączyć Windowsa z RAID na AHCI.')}</div>
+ <h2>${t('The disk is loose or broken','Dysk jest niepodłączony albo uszkodzony')}</h2><p>${t('Check if the UEFI settings show it. If they do not, no system will see it.','Sprawdź, czy widać go w ustawieniach UEFI. Jeśli nie, nie zobaczy go żaden system.')}</p>
+ <h2>${t('OchraOS has no driver for it','OchraOS nie ma do niego sterownika')}</h2><p>${t('Send us this line and we will know what to add:','Wyślij nam tę linijkę, a będziemy wiedzieć, co dodać:')}</p><div class="rk">8086:467f Intel VMD</div>
+ <button class="b" data-go="rescan">${t('Look again','Szukaj ponownie')}</button>`;
+const STEPS=[
+{id:'welcome',cat:'bursztyn',name:()=>t('Welcome','Witaj'),next:()=>t('Install OchraOS','Zainstaluj OchraOS'),
+ html:()=>`<h1 tabindex="-1">${t('Welcome to OchraOS','Witaj w OchraOS')}</h1>
+ <p>${t('A few questions, then about five minutes of copying. No internet needed. Nothing on your disks changes until you confirm the summary.','Kilka pytań, a potem około pięciu minut kopiowania. Internet nie jest potrzebny. Na dyskach nic się nie zmieni, dopóki nie potwierdzisz podsumowania.')}</p>
+ ${S.scen==='ochra'?`<div class="warn"><strong>${t('OchraOS is already on this computer.','Na tym komputerze jest już OchraOS.')}</strong> ${t('If it does not start or behaves strangely, install it again and keep your files.','Jeśli się nie uruchamia albo dziwnie działa, zainstaluj go ponownie i zachowaj pliki.')}<br><button class="b" style="margin-top:10px" data-go="again">${t('Install again, keep my files','Zainstaluj ponownie, zachowaj pliki')}</button></div>`:''}${lowBattery()?`<p class="m">${t('Battery: 34%. You will need the charger before the installation starts.','Bateria: 34%. Przed rozpoczęciem instalacji potrzebna będzie ładowarka.')}</p>`:''}
+ <h2>Language / Język</h2><div class="opts">${opt('lang','en','English','')}${opt('lang','pl','Polski','')}</div>
+ <h2>${t('Make this easier to use','Ułatwienia')}</h2>${chk('big',t('Larger text','Większy tekst'))}${chk('hc',t('High contrast','Wysoki kontrast'))}${chk('calm',t('Less motion','Mniej ruchu'))}
+ <p style="margin-top:12px"><button class="b" data-go="live">${t('Try it without installing','Wypróbuj bez instalacji')}</button></p>`,
+ note:()=>t('Language comes first, so nobody has to guess their way through English. Accessibility is on the very first screen, because someone who needs it cannot reach a later one. A screen reader must start here with a key.','Język jest pierwszy, żeby nikt nie zgadywał po angielsku. Ułatwienia są już na pierwszym ekranie, bo kto ich potrzebuje, do dalszego nie dojdzie. Czytnik ekranu musi dać się tu włączyć klawiszem.')},
+{id:'keyboard',cat:'bursztyn',name:()=>t('Keyboard and time','Klawiatura i czas'),
+ html:()=>`<h1 tabindex="-1">${t('Check your keyboard','Sprawdź klawiaturę')}</h1><p>${t('You will soon type a password for your disk, so make sure every key gives the right character.','Za chwilę wpiszesz hasło do dysku, więc upewnij się, że każdy klawisz daje właściwy znak.')}</p>
+ <div class="opts">${[...new Set([...SUGGEST[S.lang],S.kbd])].map(k=>opt('kbd',k,cap(kb(k)),khint[k]?.()??'')).join('')}</div>
+ <label class="f">${t('Another layout','Inny układ')}<select id="kall" name="kbd"><option value="${S.kbd}">${t('Choose from the list','Wybierz z listy')}</option>${Object.keys(KBD).filter(k=>k!==S.kbd).sort((a,b)=>kb(a).localeCompare(kb(b),S.lang)).map(k=>`<option value="${k}">${cap(kb(k))}</option>`).join('')}</select></label>
+ ${KBD[S.kbd][2]?`<div class="warn">${t('English (US) is added too, because logins and commands need Latin letters. Super + Space switches between them.','Dodana zostanie też angielska (US), bo login i polecenia wymagają liter łacińskich. Super + Spacja przełącza układ.')}</div>`:''}
+ ${fld('ktest',t('Try it here','Wypróbuj tutaj'),t('Letters, digits and symbols. This text is not kept.','Litery, cyfry i znaki. Ten tekst nie jest zapisywany.'),'text','')}
+ <label class="f">${t('Time zone','Strefa czasowa')}<select id="tz" name="tz">${[...new Set([S.tz,'Europe/Warsaw','Europe/London','Europe/Berlin','America/New_York','America/Los_Angeles','Asia/Tokyo','UTC'])].map(z=>`<option ${z===S.tz?'selected':''}>${esc(z)}</option>`).join('')}</select></label>`,
+ note:()=>t('The layout is chosen before the disk password. The boot screen must use the same layout, or people lock themselves out with a password that was typed correctly.','Układ wybiera się przed hasłem dysku. Ekran odblokowania przy starcie musi używać tego samego układu, inaczej ktoś wpisze dobre hasło i nie wejdzie do systemu.')},
+{id:'use',cat:'bursztyn',name:()=>t('Purpose','Przeznaczenie'),
+ html:()=>`<h1 tabindex="-1">${t('What is this computer for?','Do czego ma być ten komputer?')}</h1><p>${t('This decides what is installed at the start. You can add or remove everything later.','Od tego zależy, co zainstaluje się na początku. Wszystko można później dodać albo usunąć.')}</p>
+ <div class="opts">${opt('use','desktop',uses().desktop,t('Windows, browser, sound, games and Windows programs.','Okna, przeglądarka, dźwięk, gry i programy z Windowsa.'),rec())}${opt('use','server',uses().server,t('No graphics. Managed over SSH, ready for containers.','Bez grafiki. Obsługa przez SSH, gotowy na kontenery.'))}${opt('use','minimal',uses().minimal,t('Only the system and a terminal. You add the rest with pacman, so updates are always Classic.','Tylko system i terminal. Resztę dodajesz pacmanem, więc aktualizacje są zawsze w trybie klasycznym.'))}</div>`,
+ note:()=>t('One question replaces a list of packages. There is no choice of package manager: pacman is the main one, and ochra-box gives apt or apk in a container.','Jedno pytanie zamiast listy pakietów. Nie ma wyboru menedżera pakietów: główny jest pacman, a apt i apk daje ochra-box w kontenerze.')},
+{id:'mode',cat:'bursztyn',name:()=>t('Updates','Aktualizacje'),
+ html:()=>`<h1 tabindex="-1">${t('How should updates work?','Jak mają działać aktualizacje?')}</h1><div class="opts">
+ ${opt('mode','ab',modes().ab,t('The system is kept twice. An update goes to the spare copy, and if it does not start three times, the computer returns to the previous one by itself. pacman works in a container.','System jest w dwóch kopiach. Aktualizacja trafia do zapasowej, a jeśli nie uruchomi się trzy razy, komputer sam wraca do poprzedniej. pacman działa w kontenerze.'),rec())}
+ ${opt('mode','classic',modes().classic,t('One system you can change freely, with pacman directly on it, as in Arch. If an update breaks something, you repair it yourself.','Jeden system, który możesz dowolnie zmieniać, z pacmanem bezpośrednio na nim, jak w Archu. Gdy aktualizacja coś zepsuje, naprawiasz to samodzielnie.'))}</div>`,
+ note:()=>t('Modes are described by what they give, never by calling anyone a beginner. Btrfs with snapshots joins this list when it exists; until then it is not shown at all.','Tryby opisane tym, co dają, bez nazywania kogokolwiek początkującym. Btrfs z migawkami dołączy, gdy powstanie. Do tego czasu w ogóle go tu nie widać.')},
+{id:'disk',cat:'bursztyn',name:()=>t('Disk','Dysk'),
+ html:()=>!disk().size?noDisk():`<h1 tabindex="-1">${t('Where should OchraOS go?','Gdzie zainstalować OchraOS?')}</h1><div class="opts">${disks().map(d=>opt('disk',d.id,`${d.name}, ${d.size>=1000?d.size/1000+' TB':d.size+' GB'}`,`${d.what()} (${d.id})`,'',d.usb)).join('')}</div>
+ ${disk().ochra?`<h2>${t('What about the OchraOS on it?','Co z OchraOS, który na nim jest?')}</h2><div class="opts">${opt('how','keep',t('Install again, keep my files','Zainstaluj ponownie, zachowaj pliki'),S.use==='minimal'?t('Not with Minimal: here the system is kept in two signed copies, and Minimal is a single one that you change yourself. To keep the files, go back to Purpose and choose Desktop or Server. Or pick another disk.','Nie w wersji minimalnej: tutaj system jest w dwóch podpisanych kopiach, a minimalny to jeden system, który zmieniasz samodzielnie. Żeby zachować pliki, wróć do przeznaczenia i wybierz Pulpit albo Serwer. Możesz też wskazać inny dysk.'):t('Files, accounts and apps stay. Only the system itself is replaced.','Pliki, konta i aplikacje zostają. Wymieniany jest tylko sam system.'),S.use==='minimal'?'':rec(),S.use==='minimal')}${opt('how','erase',t('Erase the whole disk','Wymaż cały dysk'),t('The old system and all files on this disk are deleted.','Stary system i wszystkie pliki z tego dysku zostaną usunięte.'))}</div>`:''}${disk().old.length&&!disk().ochra?`<h2>${t('What about the data on it?','Co z danymi na nim?')}</h2><div class="opts">${opt('how','free',disk().win?t('Keep Windows, use the free space','Zostaw Windowsa, użyj wolnego miejsca'):t('Keep what is there, use the free space','Zostaw to, co jest, użyj wolnego miejsca'),disk().free?t('You choose the system each time the computer starts.','System wybierasz przy każdym starcie komputera.'):t('Needs at least 64 GB of free space. This disk has none.','Potrzebuje co najmniej 64 GB wolnego miejsca. Na tym dysku go nie ma.'),'',!disk().free)}${opt('how','erase',t('Erase the whole disk','Wymaż cały dysk'),disk().win?t('Windows and all files on this disk are deleted.','Windows i wszystkie pliki z tego dysku zostaną usunięte.'):t('All files on this disk are deleted.','Wszystkie pliki z tego dysku zostaną usunięte.'))}</div>`:''}
+ ${!disk().free&&disk().win?`<div class="warn"><strong>${t('To keep Windows, make room for OchraOS in Windows first','Żeby zostawić Windowsa, najpierw zrób miejsce w Windowsie')}</strong><ol style="margin:8px 0 0;padding-left:22px">${[t('Restart into Windows and copy your important files to another disk.','Uruchom Windowsa i skopiuj ważne pliki na inny dysk.'),t('Press Win + X and open Disk Management.','Naciśnij Win + X i otwórz Zarządzanie dyskami.'),t('Right-click drive C: and choose Shrink Volume. Shrink it by at least 64 GB (65536 MB).','Kliknij prawym dysk C: i wybierz Zmniejsz wolumin. Zmniejsz go o co najmniej 64 GB (65536 MB).'),t('Leave the new space as Unallocated. Do not create a partition in it.','Zostaw nowe miejsce jako Nieprzydzielone. Nie twórz w nim partycji.'),t('Start from this USB stick again.','Uruchom komputer ponownie z tego pendrive’a.')].map(x=>`<li>${x}</li>`).join('')}</ol></div>`:''}
+ ${!S.how||keep()?'':erase()?`<div class="warn"><strong>${t('Everything on this disk will be deleted.','Wszystko z tego dysku zostanie usunięte.')}</strong> ${disk().what()}.</div>`:`<div class="warn">${t('If Windows uses BitLocker, have its recovery key ready. Windows may ask for it at the next start.','Jeśli Windows używa BitLockera, przygotuj jego klucz odzyskiwania. Windows może o niego poprosić przy następnym starcie.')}</div>`}
+ ${S.how?`<h2>${t('The disk after installation','Dysk po instalacji')}</h2>${bar(layout())}`:''}`,
+ err:()=>!disk().size?t('There is no disk to install on yet.','Nie ma jeszcze dysku, na którym można zainstalować system.'):S.how?'':disk().ochra?t('Choose what happens to the OchraOS on this disk.','Wybierz, co zrobić z OchraOS na tym dysku.'):disk().win?t('Make room in Windows, erase this disk or choose another one.','Zrób miejsce w Windowsie, wymaż ten dysk albo wybierz inny.'):t('This disk holds data. Choose to erase it, or pick another disk.','Na tym dysku są dane. Wybierz wymazanie albo inny dysk.'),
+ note:()=>t('The installer uses free space but never shrinks Windows: that is done in Windows, which knows its own files. The USB stick is visible but blocked, so nobody wonders where it went. Partition sizes are proposals.','Instalator używa wolnego miejsca, ale nigdy nie zmniejsza Windowsa: to robi się w Windowsie, który zna swoje pliki. Pendrive widać, ale jest zablokowany, żeby nikt się nie zastanawiał, gdzie zniknął. Rozmiary partycji to propozycje.')},
+{id:'encrypt',cat:'tazi',name:()=>keep()?t('Your files','Twoje pliki'):t('Encryption','Szyfrowanie'),
+ html:()=>keep()?unlock():`<h1 tabindex="-1">${t('Protect your files','Chroń swoje pliki')}</h1>${chk('enc',`<strong>${t('Encrypt my files','Zaszyfruj moje pliki')}</strong><br><span class="m">${t('Without the password, nobody can read them, even with the disk in their hands.','Bez hasła nikt ich nie odczyta, nawet mając dysk w ręku.')}</span>`)}
+ ${S.enc?`<div class="two">${fld('disk1',t('Disk password','Hasło dysku'),t('Keyboard: ','Klawiatura: ')+kname(),'password',P.disk1)}${fld('disk2',t('Repeat it','Powtórz hasło'),'&nbsp;','password',P.disk2)}</div><p class="m" id="live" aria-live="polite"></p>
+ <h2>${t('Recovery key','Klucz odzyskiwania')}</h2><p>${t('It opens the disk if you forget the password. Write it on paper or save it on your phone, not on this computer. OchraOS keeps no copy.','Otworzy dysk, gdy zapomnisz hasła. Zapisz go na kartce albo w telefonie, nie na tym komputerze. OchraOS nie ma kopii.')}</p>
+ <div class="rk">${rk.join(' ')}</div>${chk('saved',t('I have saved the recovery key','Klucz odzyskiwania mam zapisany'))}`
+ :`<div class="warn">${t('Anyone who takes this computer or its disk can read all your files. Turning encryption on later means installing again.','Każdy, kto zabierze ten komputer albo dysk, odczyta wszystkie Twoje pliki. Włączenie szyfrowania później oznacza instalację od nowa.')}</div>`}`,
+ live(){if(keep())return;const a=P.disk1,e=$('#live');if(e)e.textContent=!a?t('A few random words are strong and easy to remember.','Kilka przypadkowych słów to mocne i łatwe do zapamiętania hasło.'):a.length<8?t('Too short','Za krótkie'):a.length<14?t('Good. A longer one is better.','Dobre. Dłuższe będzie lepsze.'):t('Strong','Mocne')},
+ err:()=>keep()?(P.disk1?'':t('Type the disk password or the recovery key.','Wpisz hasło dysku albo klucz odzyskiwania.')):S.enc?pwErr(P.disk1,P.disk2)||(!S.saved&&t('Save the recovery key first and tick the box.','Najpierw zapisz klucz odzyskiwania i zaznacz pole.')):'',
+ note:()=>keep()?t('The password is needed to check that the files can still be opened before anything is replaced. Your files are on their own partition, so the system can be new while they are not touched.','Hasło jest potrzebne, żeby przed wymianą czegokolwiek sprawdzić, czy pliki da się otworzyć. Leżą na osobnej partycji, więc system może być nowy, a one zostają nietknięte.'):t('Tazi takes over here, as in every Ochra Guard screen. Only your data is encrypted in safe updates: the system image is public and signed, so it has nothing to hide. In Classic everything except recovery is encrypted.','Tutaj pojawia się Tazi, jak na każdym ekranie Ochra Guard. Przy bezpiecznych aktualizacjach szyfrowane są tylko Twoje dane: obraz systemu jest publiczny i podpisany, nie ma czego ukrywać. W trybie klasycznym szyfrowane jest wszystko poza partycją ratunkową.')},
+{id:'account',cat:'bursztyn',name:()=>t('Account','Konto'),
+ html:()=>`<h1 tabindex="-1">${t('Who will use it?','Kto będzie używać tego komputera?')}</h1><p>${t('The account stays on this computer. No e-mail, no sign-up.','Konto zostaje na tym komputerze. Bez e-maila i rejestracji.')}</p>
+ ${fld('full',t('Your name','Imię lub nazwa'))}<div class="two">${fld('user',t('Login','Login'))}${fld('host',t('Computer name','Nazwa komputera'))}${fld('pw1',t('Password','Hasło'),'','password',P.pw1)}${fld('pw2',t('Repeat it','Powtórz hasło'),'','password',P.pw2)}</div>
+ ${S.enc&&S.use==='desktop'?chk('auto',t('Sign me in right after the disk is unlocked, with one password instead of two','Zaloguj mnie od razu po odblokowaniu dysku, żeby wpisywać jedno hasło, a nie dwa')):''}
+ ${S.use==='server'?chk('ssh',t('Allow remote access over SSH, with keys only','Pozwól na zdalny dostęp przez SSH, tylko z kluczem'))+(S.ssh?fld('sshkey',t('Public SSH key','Publiczny klucz SSH'),t('Starts with ssh-ed25519. Until there is a key, SSH stays off.','Zaczyna się od ssh-ed25519. Dopóki nie ma klucza, SSH jest wyłączone.')):''):''}`,
+ err:()=>!/^[a-z_][a-z0-9_-]{0,31}$/.test(S.user)?t('The login needs small letters or digits and starts with a letter.','Login musi mieć małe litery lub cyfry i zaczynać się od litery.'):!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i.test(S.host)?t('The computer name can have letters, digits and hyphens.','Nazwa komputera może mieć litery, cyfry i myślniki.'):pwErr(P.pw1,P.pw2),
+ note:()=>t('The first user is an administrator and there is no root password. Theme, layout, apps and the way of confirming administrator actions belong to Ochra Welcome after the first start, so the installer stays short.','Pierwszy użytkownik jest administratorem, a hasła roota nie ma. Motyw, układ, aplikacje i sposób potwierdzania działań administratora ustawia Ochra Welcome po pierwszym starcie, żeby instalator był krótki.')},
+{id:'summary',cat:'bursztyn',name:()=>t('Summary','Podsumowanie'),next:()=>keep()?t('Install again','Zainstaluj ponownie'):erase()?t('Erase and install','Wymaż i zainstaluj'):t('Install','Zainstaluj'),
+ html:()=>{const r=(a,b,g)=>`<div><dt>${a}</dt><dd>${b}</dd><button class="b t" data-go="${g}" aria-label="${t('Change','Zmień')}: ${a}">${t('Change','Zmień')}</button></div>`;
+ return `<h1 tabindex="-1">${t('Ready to install','Wszystko gotowe')}</h1><p>${t('So far nothing has been changed. This is the last step where you can go back.','Do tej pory nic się nie zmieniło. To ostatni krok, z którego można się wycofać.')}</p>
+ <div class="warn"><strong>${erase()?t('Will be deleted: ','Zostanie usunięte: ')+disk().what()+` (${disk().name}, ${disk().id})`:keep()?t('Your files stay. Only the system is replaced.','Twoje pliki zostają. Wymieniany jest tylko system.'):t('Nothing is deleted. Windows stays where it is.','Nic nie zostanie usunięte. Windows zostaje na miejscu.')}</strong>${erase()?chk('sure',t('I have a copy of what I need','Mam kopię tego, co potrzebne')):''}</div>
+ ${S.scen==='battery'?`<div class="warn"><strong>${S.plug?t('Charging, 34%. You can install.','Ładowanie, 34%. Można instalować.'):t('Connect the charger. The battery is at 34%.','Podłącz ładowarkę. Bateria ma 34%.')}</strong> ${S.plug?'':t('If the computer turned off while copying, it could be left without a system that starts.','Gdyby komputer wyłączył się w trakcie kopiowania, mógłby zostać bez działającego systemu.')+`<br><button class="b" style="margin-top:10px" data-go="plug">${t('Prototype: plug it in','Prototyp: podłącz')}</button>`}</div>`:''}
+ <dl>${r(t('Purpose','Przeznaczenie'),uses()[S.use],'use')}${keep()?'':r(t('Updates','Aktualizacje'),modes()[mode()],S.use==='minimal'?'use':'mode')}${r(t('Disk','Dysk'),`${disk().name} (${disk().id}), ${keep()?t('again, with your files kept','ponownie, z zachowaniem plików'):side()?t('next to Windows','obok Windowsa'):t('whole disk','cały dysk')}`,'disk')}${keep()?r(t('Settings','Ustawienia'),S.reset?t('Default','Domyślne'):t('Kept','Zachowane'),'encrypt'):r(t('Encryption','Szyfrowanie'),S.enc?t('On','Włączone'):t('Off','Wyłączone'),'encrypt')}${keep()?'':r(t('Account','Konto'),esc(S.user||'—')+' @ '+esc(S.host),'account')}${r(t('Keyboard and time','Klawiatura i czas'),kname()+', '+esc(S.tz),'keyboard')}</dl>${bar(layout())}`},
+ err:()=>lowBattery()?t('Connect the charger first.','Najpierw podłącz ładowarkę.'):erase()&&!S.sure?t('Confirm that you have a copy.','Potwierdź, że masz kopię.'):'',
+ note:()=>t('The disk is not touched before this button. It says exactly what will happen, not "Next". When something is erased, one more tick is needed; when nothing is, there is no extra obstacle.','Do tego przycisku dysk jest nietknięty. Przycisk mówi dokładnie, co się stanie, a nie „Dalej”. Gdy coś znika, trzeba zaznaczyć jeszcze jedno pole. Gdy nic nie znika, nie ma dodatkowej przeszkody.')},
+{id:'install',cat:'bursztyn',name:()=>t('Installation','Instalacja'),nofoot:true,
+ html:()=>`<h1 tabindex="-1">${t('Installing OchraOS','Instaluję OchraOS')}</h1><svg id="wave" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="${t('Installation','Instalacja')}"></svg><p id="pc" class="m"></p><ul class="st" id="st"></ul><div id="after"></div>`,
+ note:()=>t('The signature is checked before the disk is touched, so a damaged USB stick cannot cost anyone their data. Both system copies are filled at once: otherwise a new computer would have nothing to fall back to until its first update.','Podpis jest sprawdzany, zanim cokolwiek zmieni się na dysku, więc uszkodzony pendrive nikomu nie zabierze danych. Obie kopie systemu są wypełniane od razu: inaczej nowy komputer aż do pierwszej aktualizacji nie miałby do czego wrócić.')},
+{id:'done',cat:'bursztyn',name:()=>t('Done','Gotowe'),nofoot:true,
+ html:()=>`<h1 tabindex="-1">${t('OchraOS is installed','OchraOS jest zainstalowany')}</h1><p>${t('Restart the computer and take out the USB stick when the screen goes dark.','Uruchom komputer ponownie i wyjmij pendrive, gdy ekran zgaśnie.')}</p>${S.enc?`<p>${t('At the start, type your disk password.','Przy starcie wpisz hasło dysku.')} ${t('Keep the recovery key somewhere safe.','Klucz odzyskiwania trzymaj w bezpiecznym miejscu.')}</p>`:''}<p><button class="b p" data-go="boot">${t('Restart','Uruchom ponownie')}</button> <button class="b t" data-go="live">${t('Stay in the live system','Zostań w systemie z pendrive’a')}</button></p>`,
+ note:()=>t('It never restarts by itself: a countdown can surprise someone who is still copying the recovery key.','Nigdy nie restartuje się samo: odliczanie mogłoby zaskoczyć kogoś, kto jeszcze przepisuje klucz odzyskiwania.')}];
+// Minimal is always Classic: a signed image that nobody can change is no place to add things to.
+const mode=()=>S.use==='minimal'?'classic':S.mode;
+// Only on a server, and only with a key.
+const sshOn=()=>S.use==='server'&&S.ssh&&S.sshkey.trim()!=='';
+const active=()=>STEPS.filter(s=>!(keep()&&/mode|account/.test(s.id)||S.use==='minimal'&&s.id==='mode'));
+const byId=id=>STEPS.find(s=>s.id===id);
+
+// ---- pictures ----
+const blob=(()=>{let d='';for(let i=0;i<=180;i++){const a=i/180*Math.PI*2,r=88+7*Math.cos(a*10);d+=(i?'L':'M')+(100+r*Math.cos(a)).toFixed(1)+' '+(100+r*Math.sin(a)).toFixed(1)}return `<svg class="blob" viewBox="0 0 200 200"><path fill="currentColor" d="${d}Z"/></svg>`})();
+const cat=n=>`<div class="pic">${$('#t-'+n).innerHTML}</div>`;
+let shown=''; const setCat=n=>{ if(n!==shown){ shown=n; $('#cat').innerHTML=blob+cat(n); } };
+function wave(el,p,time){ const w=el.clientWidth||300,x=Math.max(8,w*p); let d='';for(let i=4;i<=x-4;i+=3)d+=(d?'L':'M')+i+' '+(14+(p>=1?0:5)*Math.sin(i/9-time*4)).toFixed(1);
+  el.innerHTML=`<path d="${d||'M4 14h1'}" fill="none" stroke="${el.dataset.c||'var(--pri)'}" stroke-width="6" stroke-linecap="round"/>${x<w-14?`<path d="M${x+8} 14H${w-4}" stroke="${el.dataset.b||'var(--tone)'}" stroke-width="6" stroke-linecap="round"/>`:''}`; }
+
+// ---- installation (simulated) ----
+const JOBS=()=>[[t('Checking the signature of the system','Sprawdzam podpis systemu'),.12],[keep()?t('Opening your files','Otwieram Twoje pliki'):t('Preparing the disk','Przygotowuję dysk'),.2],...(S.enc&&!keep()?[[t('Setting up encryption','Włączam szyfrowanie'),.28]]:[]),[mode()==='ab'||keep()?t('Copying the system to A and B','Kopiuję system do A i B'):t('Copying the system','Kopiuję system'),.78],[t('Preparing recovery','Przygotowuję tryb ratunkowy'),.86],[t('Adding OchraOS to the boot menu','Dodaję OchraOS do menu startowego'),.92],[keep()?t('Checking your files','Sprawdzam Twoje pliki'):t('Creating your account','Tworzę Twoje konto'),1]];
+function install(){
+  cancelAnimationFrame(raf); prog=0; failed=false; setCat('bursztyn'); let last=performance.now(),was=-1; const still=S.calm||matchMedia('(prefers-reduced-motion:reduce)').matches;
+  const tick=now=>{ if(S.step!=='install')return; prog=Math.min(1,prog+Math.min(100,now-last)/15000); last=now;
+    const J=JOBS(); if(fail&&prog>.1){ failed=true; prog=.1; } const at=J.findIndex(j=>prog<j[1]);
+    wave($('#wave'),prog,still||failed?0:now/1000);
+    const pc=Math.floor(prog*100); $('#wave').setAttribute('aria-valuenow',pc);
+    $('#pc').textContent=failed?'':pc+'%  '+(prog<.12?t('Nothing on the disk has changed yet','Na dysku nic się jeszcze nie zmieniło'):t('Do not turn off the computer','Nie wyłączaj komputera'));
+    if(at!==was||failed){ was=at; $('#st').innerHTML=J.map((j,i)=>`<li class="${at<0||i<at?'done':i===at?(failed?'bad':'now'):''}">${j[0]}</li>`).join(''); }
+    if(failed){ setCat('selenit'); $('#main h1').textContent=t('The system on this USB stick is damaged','System na tym pendrivie jest uszkodzony');
+      $('#after').innerHTML=`<div class="warn"><strong>${t('Your disk was not changed.','Twój dysk nie został zmieniony.')}</strong> ${t('The signature does not match, so OchraOS will not be installed from it. Download the image again and write it to the stick, or use another stick.','Podpis się nie zgadza, więc OchraOS nie zostanie z niego zainstalowany. Pobierz obraz jeszcze raz i nagraj go na pendrive albo użyj innego.')}<br><span class="m">OCHRA-INST-SIGNATURE</span></div><button class="b p" data-go="retry">${t('Check again','Sprawdź ponownie')}</button> <button class="b t" data-go="summary">${t('Back to the summary','Wróć do podsumowania')}</button>`; return; }
+    if(prog>=1){ setTimeout(()=>S.step==='install'&&go('done'),700); return; }
+    raf=requestAnimationFrame(tick); };
+  raf=requestAnimationFrame(tick);
+}
+
+// ---- full screens: live desktop and first boot ----
+function full(id){ const f=$('#screen'); f.className=id==='live'?'live':''; const icon='<svg viewBox="0 0 72 72"><rect width="72" height="72" rx="22" fill="#fff"/><path d="M36 16v26M25 32l11 11 11-11M20 54h32" fill="none" stroke="#047857" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  if(id==='live') f.innerHTML=`<div><div class="top"><span>OchraOS, ${t('live system','system z pendrive’a')}</span><span>${new Date().toLocaleTimeString(S.lang,{hour:'2-digit',minute:'2-digit'})}</span></div><div class="desk"><button class="ico" data-go="welcome">${icon}${t('Install OchraOS','Zainstaluj OchraOS')}</button><div class="win"><h1 tabindex="-1">${t('Look around','Rozejrzyj się')}</h1><p>${t('This is OchraOS running from the USB stick. Check your Wi-Fi, sound and screen. Your disks are not touched, and what you do here is gone after a restart.','To OchraOS uruchomiony z pendrive’a. Sprawdź Wi-Fi, dźwięk i ekran. Dyski są nietknięte, a to, co tu zrobisz, zniknie po restarcie.')}</p></div></div></div>`;
+  else { const t0=performance.now(); f.innerHTML=`<div class="box">${cat('bursztyn')}<h1 tabindex="-1">OchraOS</h1><p>Hematyt</p><svg id="bw" data-c="#fff" data-b="#036548" style="width:200px;height:28px" aria-hidden="true"></svg></div>`;
+    const tick=now=>{ if(S.step!=='boot')return; const p=(now-t0)/4000; if(p<1){ wave($('#bw'),p,S.calm?0:now/1000); return raf=requestAnimationFrame(tick); }
+      if(S.use!=='desktop'&&!keep()){ const u=esc(S.user||'bursztyn'), n=esc(S.host);
+        f.className='tty'; f.innerHTML=`<div><h1 tabindex="-1">${t('First sign-in on a','Pierwsze logowanie na')} ${S.use==='server'?t('server','serwerze'):t('minimal system','systemie minimalnym')}</h1><pre>${n} login: ${u}
+${t('Password','Hasło')}:
+
+ /\\_/\\   OchraOS Hematyt 2027.1.3
+( o.o )  ${n}, 192.168.1.40
+ > ^ <
+
+${t('Memory','Pamięć')}   412 MB / 16 GB
+${t('Disk','Dysk')}     3%
+SSH      ${sshOn()?t('on, keys only','włączone, tylko klucze'):S.use==='server'&&S.ssh?t('off, no key yet','wyłączone, brak klucza'):t('off','wyłączone')}
+System   ${t('up to date','aktualny')}
+
+${t('First steps','Na początek')}: ochra help
+${t('Hide this text','Ukryj ten tekst')}: ochra motd off
+
+<b>${u}@${n}</b> ~ $ <i></i></pre><button class="b" data-go="reset">${t('Start the prototype over','Zacznij prototyp od nowa')}</button></div>`; $('#screen h1').focus(); return; }
+      f.innerHTML=`<div class="box">${cat('bursztyn')}<h1 tabindex="-1">${keep()?t('Welcome back','Witaj ponownie'):t('Hello','Cześć')}${!keep()&&S.full?', '+esc(S.full):''}!</h1><p>${keep()?t('Everything is where you left it.','Wszystko jest tam, gdzie było.'):S.use==='desktop'?t('Here Ochra Welcome takes over: colours, layout, apps and startup programs.','Tutaj zaczyna się Ochra Welcome: kolory, układ, aplikacje i programy startowe.'):t('The system is ready and waits for you in the terminal','System jest gotowy i czeka na Ciebie w terminalu')+(sshOn()?t(' and over SSH.',' i przez SSH.'):'.')}</p><button class="b" data-go="reset">${t('Start the prototype over','Zacznij prototyp od nowa')}</button>${S.use==='desktop'&&!keep()?`<p style="margin-top:16px"><a style="color:#fff" href="ochra-welcome.html">${t('Open the Ochra Welcome prototype','Otwórz prototyp Ochra Welcome')}</a></p>`:''}</div>`; $('#screen h1').focus(); };
+    raf=requestAnimationFrame(tick); }
+  $('#screen h1').focus();
+}
+
+// ---- drawing and moving ----
+function chrome(){ const r=document.documentElement; r.lang=S.lang; for(const c of ['big','hc','calm'])r.classList.toggle(c,S[c]);
+  const s=byId(S.step), i=active().indexOf(s); r.classList.toggle('full',!s);
+  $('#dlabel').textContent=t('Prototype: nothing is installed. Do not type real passwords.','Prototyp: nic nie instaluje. Nie wpisuj prawdziwych haseł.');
+  $('#dnote').textContent=t('Why like this?','Dlaczego tak?'); $('#dfill').textContent=t('Fill in for me','Wypełnij za mnie'); $('#dscen').setAttribute('aria-label',t('Situation','Sytuacja')); $('#dscen').innerHTML=[['normal',t('Situation: computer with Windows','Sytuacja: komputer z Windowsem')],['ochra',t('Situation: OchraOS already installed','Sytuacja: jest już OchraOS')],['battery',t('Situation: laptop on battery','Sytuacja: laptop na baterii')],['nodisk',t('Situation: no disk found','Sytuacja: brak dysku')],['damaged',t('Situation: damaged USB stick','Sytuacja: uszkodzony pendrive')]].map(o=>`<option value="${o[0]}" ${o[0]===S.scen?'selected':''}>${o[1]}</option>`).join('');
+  $('#djump').setAttribute('aria-label',t('Go to a step','Przejdź do kroku')); $('#djump').innerHTML=active().map(x=>`<option value="${x.id}" ${x===s?'selected':''}>${x.name()}</option>`).join('')+(s?'':`<option selected>${S.step==='live'?t('Live system','System z pendrive’a'):t('First start','Pierwszy start')}</option>`);
+  $('#note p').textContent=s?s.note():S.step==='live'?t('The same USB stick is a demo and a hardware test before anything is overwritten.','Ten sam pendrive jest pokazem i testem sprzętu, zanim cokolwiek zostanie nadpisane.'):t('The boot screen is made from the release template. With encryption on, the password prompt comes before it.','Ekran startowy powstaje z szablonu wydania. Przy szyfrowaniu przed nim pojawia się pytanie o hasło.');
+  if(!s)return; $('#steps').innerHTML=active().map((x,k)=>`<li class="${k<i?'done':k===i?'now':''}" ${k===i?'aria-current="step"':''}>${x.name()}</li>`).join('');
+  $('#foot').hidden=!!s.nofoot; $('#back').textContent=t('Back','Wstecz'); $('#back').style.visibility=i?'':'hidden'; $('#next').textContent=s.next?s.next():t('Next','Dalej'); $('#next').className='b '+(s.id==='summary'&&erase()?'d':'p'); }
+function draw(keep){ const s=byId(S.step), id=keep&&document.activeElement?.id, top=$('#main').scrollTop; chrome(); $('#err').textContent=''; cancelAnimationFrame(raf);
+  if(!s)return full(S.step); setCat(s.cat); $('#main').innerHTML=s.html(); s.live?.(); if(s.id==='install')install();
+  if(keep){ $('#main').scrollTop=top; if(id)document.getElementById(id)?.focus({preventScroll:true}); } else { $('#main').scrollTop=0; $('#main h1').focus({preventScroll:true}); } }
+function go(id){ if(id==='reset'){ const l=S.lang; S=fresh(); fail=false; S.lang=l; S.kbd=SUGGEST[l][0]; P={disk1:'',disk2:'',pw1:'',pw2:''}; fail=false; id='welcome'; } if(id==='retry'){ scenario('normal'); id='install'; } if(id==='again'){ if(S.use==='minimal')S.use='desktop'; S.how='keep'; id='encrypt'; } if(id==='rescan'){ scenario('normal'); id='disk'; } if(id==='plug'){ S.plug=true; id='summary'; } S.step=id; draw(); }
+function next(){ const s=byId(S.step), i=active().indexOf(s); if(s.nofoot)return; const e=s.err?.(); $('#err').textContent=''; if(e)return void setTimeout(()=>$('#err').textContent=e,30);
+  if(s.id==='summary'){ const b=['disk','encrypt','account'].find(k=>active().includes(byId(k))&&byId(k).err()); if(b){ go(b); setTimeout(()=>$('#err').textContent=byId(b).err(),60); return; } } go(active()[i+1].id); }
+$('#next').onclick=next; $('#back').onclick=()=>go(active()[active().indexOf(byId(S.step))-1].id);
+document.addEventListener('click',e=>{ const b=e.target.closest('[data-go]'); if(b)go(b.dataset.go); });
+$('#main').addEventListener('keydown',e=>{ if(e.key==='Enter'&&e.target.matches('input')){ e.preventDefault(); next(); } });
+$('#main').addEventListener('input',e=>{ const el=e.target,n=el.name; if(n==='ktest')return; if(n in P)P[n]=el.value; else S[n]=el.type==='checkbox'?el.checked:el.value;
+  if(n==='kbd')S.kset=true; if(n==='lang'&&!S.kset)S.kbd=SUGGEST[S.lang][0];   // the keyboard follows the language until someone picks one
+  if(n==='user')S.touched=true; if(n==='full'&&!S.touched){ S.user=slug(S.full); $('#user').value=S.user; }
+  if(n==='use'&&S.use==='minimal'&&S.how==='keep')S.how=''; if(n==='disk'||n==='how')S.sure=false; if(n==='disk')S.how=disk().free?'free':'';   // never preselect erasing anything
+  if(/radio|checkbox/.test(el.type)||n==='kbd')draw(true); else { byId(S.step).live?.(); $('#err').textContent=''; } });
+$('#djump').onchange=e=>go(e.target.value);
+$('#dnote').onclick=()=>{ const n=$('#note'); n.hidden=!n.hidden; $('#dnote').setAttribute('aria-expanded',!n.hidden); };
+$('#dscen').onchange=e=>{ const v=e.target.value; scenario(v); go({normal:'welcome',ochra:'welcome',battery:'summary',nodisk:'disk',damaged:'install'}[v]); };
+$('#dfill').onclick=()=>{ P={disk1:'sample words only',disk2:'sample words only',pw1:'sample123',pw2:'sample123'}; Object.assign(S,{saved:true,full:S.full||'Bursztyn',user:S.user||'bursztyn',sure:true}); if(S.step==='install'||!byId(S.step))return; draw(true); };
+const hot=window.claude?.hot; hot?.snapshot?.(()=>({...S,sshkey:''}));
+const start=d=>{ if(d?.step){ S={...S,...d}; fail=S.scen==='damaged'; } draw(); };
+hot?.ready?hot.ready(start):start(hot?.data);
+}
+</script></body></html>

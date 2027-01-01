@@ -9,7 +9,9 @@ Security is priority number one.
   confirmation style: password, UAC-style click, or a hardware key touch. The dialog is drawn
   by the compositor, so no app can click or fake it. No "no confirmation" mode by default.
 - **Disk encryption:** enabled by default in the installer, can be unticked (from stage 7).
-- **Updates:** A/B images signed with Ed25519 and verified before install.
+- **Updates:** A/B images signed with Ed25519 and verified before install, and again at every start,
+  also with Secure Boot off. An old version with a known hole does not start any more once its
+  successors are in place (`docs/updates.md`, "No way back to an old version").
 - **Kernel:** SMEP/SMAP, KASLR, W^X, `unsafe` confined to one crate.
 - **W^X for processes:** by default no user memory is writable and executable at once (ELF
   segments give `ENOEXEC`, `mmap`/`mprotect` give `EACCES`). JIT compilers get an exception
@@ -69,7 +71,10 @@ Security is priority number one.
 - **No kernel addresses in `/proc`:** fields that would show them are always 0, as in Linux
   (`kstkeip`, `kstkesp`, `wchan` in `stat`); nothing in `/proc` or `/sys` reveals where the
   kernel lies (KASLR).
-- **Firewall:** at first no service listens externally; nftables compatibility later.
+- **Firewall:** at first no service listens externally; nftables compatibility later. The one
+  exception is SSH on the server edition: only with a key, never with a password, and not at all
+  until there is one. Images contain no password, no key and no host key
+  (`docs/architecture.md`, "The headless disk image").
 - **Accessibility** is a requirement of the desktop from the start, not an add-on: a system
   that some people cannot use safely is not secure for them. See `docs/architecture.md`
   (Desktop).
@@ -202,3 +207,15 @@ repository.
 - Later: shim, signed by Microsoft, with a Machine Owner Key (MOK), so OchraOS boots on
   Secure Boot machines without touching the firmware's keys. The user confirms the MOK once
   at the next boot.
+
+Other possibilities, for when the plan above does not fit:
+
+| | For | Against |
+| --- | --- | --- |
+| The firmware's "setup mode": the installer puts our key and Microsoft's in by itself (as `sbctl` does) | no key to enrol by hand | the user has to clear the old keys first; a mistake can leave a graphics card without its option ROM |
+| A key made on the computer itself | needed for what is built there: the initramfs in Classic, own kernels | the key lies on the same computer; who becomes root can sign |
+| Keys already in the variables of a virtual machine | nothing to do for the user of the server image | each tool for virtual machines keeps them in its own way |
+| Secure Boot off | works everywhere | nobody checks `ochra-boot` itself; what it checks then is in `docs/updates.md` |
+
+With shim, `ochra-boot` cannot rely on the firmware's `LoadImage` alone to check Limine: the
+firmware does not know the MOK. shim 16 offers a function of its own for this; to be tried.

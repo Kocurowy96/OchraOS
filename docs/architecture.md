@@ -11,9 +11,10 @@ lightweight and safe, for power users and for less technical people alike.
 - Monolithic kernel with all low-level `unsafe` confined to one small crate ("framekernel",
   as in Asterinas). The rest of the kernel is safe Rust.
 - x86_64 only, UEFI only, minimum x86-64-v2.
-- Boot: Limine first; later an own UEFI bootloader (`ochra-boot`, Material 3 Expressive look)
-  that speaks the Limine protocol, so the kernel needs no changes. Dual boot by chain-loading
-  `bootmgfw.efi`.
+- Boot: Limine first. At stage 7 a small `ochra-boot` comes before it, which picks the slot for
+  A/B updates (`docs/updates.md`); later it becomes an own UEFI bootloader (Material 3 Expressive
+  look) that speaks the Limine protocol and takes Limine's place, so the kernel needs no changes.
+  Dual boot by chain-loading `bootmgfw.efi`.
 - Designed for SMP from the start. SMEP/SMAP, KASLR, W^X.
 - Linux driver compatibility layer (LinuxKPI-style) at stage 8.
 
@@ -40,7 +41,7 @@ about need it.
 
 | Phase | Platform |
 | --- | --- |
-| Start | QEMU/KVM: NVMe disk first (stage 3); virtio-blk and virtio-net together in stage 5 |
+| Start | QEMU/KVM: NVMe disk first (stage 3); virtio-blk, virtio-scsi and virtio-net together in stage 5 |
 | First real hardware | ThinkPad T440p |
 | Next | ProDesk 600 G4, ThinkPad T460s |
 | Last | gaming laptop with RTX 4060 |
@@ -72,6 +73,75 @@ system tree behind an "advanced" option.
 - Flatpak available in every mode.
 - apk and apt only inside containers (`ochra-box create debian`), never on the main `/`.
 - The installer describes modes by what they give, never by calling anyone a beginner.
+- The disk, the three attempts of a slot, and the repair of a broken system: `docs/updates.md`.
+
+## Editions
+
+One kernel and one set of packages; the editions differ in how many of them they have.
+
+| Edition | Content | Install modes | From |
+| --- | --- | --- | --- |
+| Desktop | everything | Stable (A/B), Classic | stage 7 |
+| Server (headless) | no graphics; managed over SSH | Stable (A/B), Classic | disk image for virtual machines after stage 5, installer at stage 7 |
+| Minimal | the system and a terminal; the user adds the rest with pacman | Classic | stage 7 |
+| Container | the base image alone, without a kernel: `ochra-box create ochraos` | – | stage 7 |
+
+All start from one **base image** (rootfs): the directory layout, glibc, bash, coreutils, pacman
+with its keys, and certificates. The server adds the kernel, `ochra-init` and SSH to it. The
+container is the base image as it is.
+
+Minimal has no A/B: there the system is a signed image that nobody can change, which is no place to
+add things to.
+
+In Stable, pacman works in a container. By default that is **Arch's**; `ochraos` can be chosen
+instead:
+
+| | Arch (default) | `ochraos` |
+| --- | --- | --- |
+| Made by | Arch, often; signed by Arch | us, with every release; signed by us |
+| Packages at first | the newest | those of the release, tested together |
+| After `pacman -Syu` | the newest | the newest as well, unless we pin it to a day of the Arch Linux Archive |
+| Guides and the AUR | written for exactly this | the same packages, but scripts that look for `ID=arch` and not `ID_LIKE` fail |
+| Without a network | has to be downloaded | can be on the ISO |
+
+### The headless disk image
+
+The first edition that people can use: after stage 5, before there is a desktop or an installer. A
+ready disk image for virtual machines, with one writable ext4 partition as in Classic, since A/B
+comes at stage 7. It needs virtio-blk, virtio-scsi and virtio-net: most virtual machines offer
+their disks through one of the first two.
+
+**How it gets its SSH key.** The image has no account, no password and no key in it, and the host's
+own keys and the machine ID are made at the first start. (The build fails if it finds one of these
+in the image.) Three places are looked at, in this order. **The first one with a key wins,** and the
+others are not read:
+
+1. **cloud-init's disk:** a small disk or ISO with the label `CIDATA` and the files `user-data` and
+   `meta-data` ("NoCloud"). Most tools for virtual machines can make one. `ochra-init` reads it
+   itself; cloud-init as a whole would bring Python and much more.
+2. **A file on the ESP,** `ochra-setup.toml`. The ESP is FAT, so it can be put there from any system
+   before the first start. It is deleted as soon as there is a user, also when it was not read.
+3. **The console** of the virtual machine (screen or serial), which asks for a user, a password and
+   a public key.
+
+- **Only at the first start.** Once there is a user, the first two are never looked at again,
+  whatever is plugged in. Until then the console goes on asking, and a restart does not count as
+  the second start.
+- **No passwords in plain text.** A file may have a password only as a hash. One with a plain
+  password (`plain_text_passwd`, `password`, `chpasswd`) is refused as a whole, and the console
+  says why. Without a hash no password works, at the console neither, until the user has set one at
+  the first login over SSH (`sudo` asks for it).
+- **Of cloud-init only this:** in `user-data`, which has to begin with `#cloud-config`, `hostname`,
+  `ssh_authorized_keys`, and of the first entry in `users` its `name`, `passwd` (a hash) and
+  `ssh_authorized_keys`; in `meta-data`, `local-hostname`. Everything else (`runcmd`, `packages`,
+  `write_files`…) is not done, and the console lists what was left out. Scripts are refused.
+
+SSH starts only when there is a key. It takes only keys, never passwords, and not root.
+
+### Later: a host for containers
+
+An idea for the server edition, once there are namespaces, seccomp and overlayfs (stage 7) and a
+network for containers (virtual interfaces, a bridge, address translation).
 
 ## Installer and live ISO
 
@@ -84,13 +154,19 @@ Why live: users can check their hardware (Wi-Fi, sound, GPU) before anything is
 overwritten, which matters for a niche OS with its own drivers. It also doubles as a demo.
 
 Thanks to A/B, installing is quick: create the partitions, copy the signed system image to
-slot A, set up the bootloader and encryption — no package-by-package install. The ISO is
+slots A and B, set up the bootloader and encryption — no package-by-package install. Both
+slots are filled at once, so there is something to go back to from the first day. The ISO is
 larger because it carries the whole desktop; EROFS compression keeps that reasonable.
+
+The steps of the installer, its rules and a clickable prototype: `docs/installer.md`.
 
 The installer arrives at stage 7 (it needs the GUI). Before that, OchraOS boots from an image
 in QEMU, or on real hardware from a USB stick written with `dd`, without installation.
 
-### Boot picker (`ochra-boot`, idea for stage 7)
+### Boot picker (`ochra-boot`, second step)
+
+The first step of `ochra-boot` has no menu: it picks the slot and starts Limine
+(`docs/updates.md`). This is the second one, an idea for stage 7 or later.
 
 The own bootloader should be pleasant to look at and quick to use, not a text menu:
 
@@ -152,10 +228,14 @@ Users may swap in real systemd later; that requires cgroups v2, namespaces and f
   layout selectable.
 - **Toolkit:** iced (MIT) for system apps and the shell, own M3E theme. egui only for
   developer tools. Later: M3E theme for GTK and Qt, accent colour via xdg-desktop-portal.
-- **Ochra Welcome:** first-login configurator — layout, style, startup apps, environments.
+- **Ochra Welcome:** first-login configurator — layout, style, startup apps, environments
+  (`docs/installer.md`, with a clickable prototype). One set of keyboard shortcuts, whatever the
+  layout.
 - **Recipes:** declarative TOML files describing an environment (e.g. Affinity via Wine: fonts,
-  DXVK/vkd3d). A recipe shows its changes before running; paid installers are supplied by the
-  user.
+  DXVK/vkd3d). A recipe shows its changes before running. The program itself always comes from
+  its maker, never from our servers: where the maker wants people to sign in or to pay, the recipe
+  opens the official page, and after the download it checks the publisher's signature and installs
+  the program.
 - **Widgets, desktop mascots, live wallpapers** — optional, off by default. Wallpapers are
   shaders + video + a scene manifest only (no HTML/JS), and pause when hidden or on battery.
 - **Accessibility** from the start, as a requirement of OchraWM and every system app: a
@@ -203,11 +283,14 @@ synced to room lights. Devices authenticate with a cryptographic signature.
 | Idle desktop (OchraWM + shell) | under 500 MB |
 
 Measured in CI; a change that exceeds the budget fails the build. Services start on demand,
-no telemetry, the compositor redraws only damaged regions, system apps are native Rust.
+no telemetry (crash reports only if the user turned them on, each shown before it is sent), the
+compositor redraws only damaged regions, system apps are native Rust.
 
 ## Principles
 
-- **Close means close.** Background apps must ask (via Ochra SDK) and are listed with a toggle.
+- **Close means close.** Closing the last window ends an app (this can be switched off).
+  Background apps must ask (via Ochra SDK) and are listed with a toggle; nothing starts by itself
+  without consent.
 - **Updates never interrupt.** A/B installs in the background, no forced restarts, throttled
   while a game runs.
 - **Nothing pushed on the user.** No ads, no suggested apps, no forced online accounts.

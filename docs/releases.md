@@ -48,6 +48,20 @@ Rules:
   key kept in CI's secrets) and publishes it as a pre-release. A compromised CI can forge a
   Nightly build, never a Stable or Beta one.
 
+## What a release contains
+
+From stage 7 on, each built from the same packages (`docs/architecture.md`, "Editions"):
+
+| File | For |
+| --- | --- |
+| ISO | trying and installing, with the signed system image of the desktop |
+| system images of the desktop and the server, each with its manifest | A/B updates (`docs/updates.md`) |
+| disk image of the server | virtual machines; the only one before stage 7, from the end of stage 5 |
+| base image | the `ochraos` container, and the start of all others |
+
+The rules of the pipeline hold for all of them. Each image has to be built twice and signed, so
+there are as few as possible: no A/B image for the minimal edition.
+
 ## Codenames
 
 One codename per quarter: first iron minerals (Hematyt, Magnetyt, Limonit, Goethyt, Syderyt…),

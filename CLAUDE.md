@@ -134,6 +134,8 @@ the machine needed a reboot. On the owner's machine:
 10. **Journal.** Before the session ends, add an entry to `journal/YYYY-MM-DD.md`:
     what was done, what is broken, what is next.
 11. **Language:** every file in the repository is in English. Talk to the owner in Polish.
+    - Exception: translations of a user interface (for example in `docs/prototypes/`), next to
+      the English text.
 
 ## Read more
 
@@ -141,6 +143,8 @@ the machine needed a reboot. On the owner's machine:
 - `docs/architecture.md` — kernel, filesystem layout, init, desktop, components
 - `docs/security.md` — Ochra Guard, USB protection, keys, supply chain
 - `docs/releases.md` — channels, versioning, codenames, the release pipeline
+- `docs/updates.md` — A/B slots, `ochra-boot`, signatures at the start, recovery (plan, stage 7)
+- `docs/installer.md` — the installer and Ochra Welcome, with clickable prototypes (plan, stage 7)
 - `docs/vfs.md` — the VFS: inodes, dentries, mounts, page cache, permissions, locking
 - `docs/ext4.md` — ext2/ext4: parsing untrusted images, htree, checksums, fuzzing
 - `docs/erofs.md` — EROFS: the format in short, LZ4, what is refused, tests

@@ -193,15 +193,19 @@ Not in this stage: AVX, the vDSO, swap, other sockets, a real mkinitcpio image.
 
 ## Stage 5 — Network and init
 
-virtio-net, TCP/IP (e.g. smoltcp), sockets (also what python's `forkserver` needs: AF_UNIX
-with names, and `SCM_RIGHTS`), own init in Rust (`ochra-init`), cgroups v2
-(`ochra-init` puts every service in a group of its own, so it can be limited and stopped
-whole).
+virtio-net, virtio-blk and virtio-scsi (the same queues; many virtual machines offer their
+disks only through the last one), TCP/IP (e.g. smoltcp), sockets (also what python's
+`forkserver` needs: AF_UNIX with names, and `SCM_RIGHTS`), own init in Rust
+(`ochra-init`), cgroups v2 (`ochra-init` puts every service in a group of its own, so it can
+be limited and stopped whole).
 
 **Done when:** `pacman -S` downloads a package from the internet and installs it. The
 kernel only has to run pacman and its libraries (libarchive, gpgme for the signatures)
 like any other Linux programs, so this is a test of the ABI and the network, not new
 kernel code for packages.
+
+After it, the first image for others to try: a disk image of the server edition for virtual
+machines, without graphics (`docs/architecture.md`, "The headless disk image").
 
 ## Stage 6 — Graphics and sessions
 
@@ -233,9 +237,17 @@ and run unchanged; their kernel halves (the vmmouse and virtio input drivers, vm
 
 ## Stage 7 — Desktop applications
 
-Wine, audio (PipeWire), USB, Arch packages, A/B updates, installer, Ochra Welcome. Ideas
-for this stage or later (`docs/architecture.md`): the `ochra-boot` picker, and
-`ochra-forge` for custom ISOs.
+Wine, audio (PipeWire), USB, Arch packages, A/B updates, installer, Ochra Welcome
+(`docs/installer.md`). Ideas for this stage or later (`docs/architecture.md`): the `ochra-boot`
+picker, and `ochra-forge` for custom ISOs.
+
+A/B updates and recovery (`docs/updates.md`) need: the first step of `ochra-boot`, which picks the
+slot before Limine; writing to FAT; the system image checked as it is read; a driver for the
+hardware watchdog; a restart after a panic; encryption of the data partition. First of all, a small
+trial of `ochra-boot` against systemd-boot.
+
+One base image (rootfs), from which the server edition and the container `ochra-box create ochraos`
+are made.
 
 Containers and sandboxes, which `ochra-box` (apk and apt in containers), Flatpak and
 Chrome's sandbox need: namespaces (mount, PID, network, IPC, UTS, cgroup), seccomp filters,

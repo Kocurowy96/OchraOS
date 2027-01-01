@@ -400,4 +400,4 @@ zeros instead. Each file takes a few KiB on the host.
 - MBR partition tables, `BLKRRPART` (re-reading partitions), `/sys/block`.
 - `O_DIRECT`.
 - IOMMU (VT-d / AMD-Vi).
-- virtio-blk (stage 5, with virtio-net).
+- virtio-blk and virtio-scsi (stage 5, with virtio-net).

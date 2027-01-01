@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: (MIT OR Apache-2.0) AND CC-BY-SA-4.0 -->
+<!-- SPDX-FileCopyrightText: 2026 Kocurowy96 -->
+<!-- Prototype for docs/prototypes/. Mascots are inlined from art/mascots/ (CC-BY-SA-4.0). -->
+<html lang="en"><head><meta charset="utf-8">
+<title>Ochra Welcome prototype</title>
+<meta name="claude:search" content="Clickable prototype of Ochra Welcome, the first-start setup of OchraOS, in English and Polish. A window over a live desktop: choose taskbar or dock, colours and themes, how to confirm administrator actions, apps, what starts with the computer. The desktop changes at once. Material 3 Expressive look with cats. Also known as: out-of-box experience, welcome app mockup.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:#034a37;color:var(--ink);font:16px/1.5 "Roboto Flex",Roboto,system-ui,sans-serif;overflow:hidden}
+button,input,select{font:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+[hidden]{display:none!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style></head><body>
+<style>
+#app{height:100%;display:flex;flex-direction:column}
+#desk{flex:1;position:relative;overflow:hidden}
+#wall{position:absolute;inset:0;width:100%;height:100%}#wall *{transition:fill .5s,stop-color .5s}
+.top{position:absolute;inset:0 0 auto;height:30px;background:var(--bg);display:flex;gap:16px;align-items:center;padding:0 14px;font-size:13px;transform:translateY(-100%);transition:transform .4s,background .3s}
+.top b{margin-right:4px}.top span:last-child{margin-left:auto}
+.dock .top{transform:none}
+#panel{position:absolute;left:0;right:0;bottom:0;height:56px;background:var(--bg);display:flex;align-items:center;gap:8px;padding:0 12px;transition:left .45s cubic-bezier(.3,1.3,.5,1),right .45s cubic-bezier(.3,1.3,.5,1),bottom .45s,border-radius .45s,background .3s}
+.dock #panel{left:max(8px,calc(50% - 190px));right:max(8px,calc(50% - 190px));bottom:12px;border-radius:24px;justify-content:center;box-shadow:0 6px 24px #0004}
+#panel .ic{width:40px;height:40px;flex:none}
+#start{width:42px;height:42px;color:var(--pri);flex:none}
+#clock{margin-left:auto;font-size:13px;text-align:right;line-height:1.25}
+.dock #clock{display:none}
+.files{position:absolute;left:5%;top:13%;width:min(400px,60%);background:var(--card);border-radius:22px;overflow:hidden;box-shadow:0 10px 34px #0004;transition:background .3s}
+.files header{display:flex;justify-content:space-between;align-items:center;padding:10px 16px;background:var(--tone);font-weight:650;transition:background .3s}
+.dots{display:flex;gap:7px}.dots i{width:14px;height:14px;border-radius:9px;background:var(--pri);opacity:.55}.dots i:last-child{opacity:1}
+.dock .files header{flex-direction:row-reverse;justify-content:flex-end;gap:14px}.dock .dots{flex-direction:row-reverse}
+.files ul{list-style:none;margin:0;padding:8px}
+.files li{display:flex;gap:12px;align-items:center;padding:8px 10px;border-radius:14px}
+.files li:nth-child(2){background:var(--tone)}
+.files li i{width:26px;height:20px;border-radius:5px;background:var(--pri)}
+#deskcat{position:absolute;left:4%;bottom:50px;width:118px;transition:bottom .45s}.dock #deskcat{bottom:-6px}
+#deskcat svg{width:100%;height:auto;display:block}
+#win{position:absolute;right:max(5%,24px);top:50px;bottom:86px;width:min(600px,calc(100% - 32px));max-height:700px;margin-block:auto;background:var(--bg);border-radius:32px;box-shadow:0 18px 60px #0006;display:flex;flex-direction:column;overflow:hidden;transition:background .3s}
+#win>header{display:flex;align-items:center;gap:12px;padding:16px 26px 0;font-weight:650;font-size:14px;color:var(--mute)}
+#pips{display:flex;gap:6px;margin-left:auto}#pips i{width:9px;height:9px;border-radius:9px;background:var(--tone);transition:width .3s,background .3s}#pips .on{background:var(--pri)}#pips .now{width:28px}
+main{flex:1;overflow-y:auto;padding:14px 26px 20px}
+h1{font-size:clamp(27px,3.2vw,38px);line-height:1.08;font-weight:750;letter-spacing:-.02em;margin:6px 0 8px;text-wrap:balance}h1:focus-visible{outline:0}
+h2{font-size:1.04em;margin:22px 0 8px}
+p{margin:0 0 12px;max-width:60ch}.m{color:var(--mute)}
+footer{display:flex;gap:10px;align-items:center;padding:12px 26px 16px}
+footer .sp{flex:1}
+.b{min-height:48px;padding:8px 24px;border:0;border-radius:99px;background:var(--tone);font-weight:650;cursor:pointer;transition:border-radius .2s,background .3s}
+.b:active{border-radius:14px}.b.p{background:var(--pri);color:var(--on)}.b.t{background:none;color:var(--pri);padding-inline:12px}
+.opts{display:grid;gap:10px}.half{grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr))}
+.o{display:flex;gap:12px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:20px;padding:12px 16px;cursor:pointer;min-height:56px;transition:border-radius .25s,background .3s}
+.o:has(:checked){background:var(--tone);border-color:var(--pri);border-radius:30px}
+.o:has(:focus-visible){outline:3px solid var(--ink);outline-offset:2px}
+.o strong{display:block;line-height:1.3}.o small{font-size:.9em;color:var(--mute);display:block;line-height:1.4}
+.o span{flex:1}
+.col{flex-direction:column;align-items:stretch}.col>div{display:flex;gap:12px;align-items:center}
+input[type=radio],input[type=checkbox]{width:22px;height:22px;margin:0;accent-color:var(--pri);flex:none}
+.mini{display:block;width:100%;height:auto;border-radius:12px}
+.sw{display:flex;flex-wrap:wrap;gap:8px}
+.sw label{position:relative;width:44px;height:44px;cursor:pointer}
+.sw input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+.sw i{display:block;width:44px;height:44px;border-radius:50%;transition:border-radius .25s;border:3px solid var(--bg);box-shadow:0 0 0 1px var(--line)}
+.sw :checked+i{border-radius:14px;box-shadow:0 0 0 3px var(--ink)}.sw :focus-visible+i{outline:3px solid var(--pri);outline-offset:4px}
+.th i{height:52px;border-radius:14px;display:block;margin-bottom:8px}
+.hello{display:flex;gap:18px;align-items:flex-end}.hello .pic{width:min(170px,34%);flex:none;margin-top:6px}.hello svg{width:100%;height:auto;display:block}
+.guard{background:var(--card);border:1px solid var(--line);border-radius:26px;padding:16px 20px;display:flex;gap:16px;align-items:center;margin-top:8px}
+.guard .pic{width:84px;flex:none}.guard svg{width:100%;height:auto;display:block}
+.guard .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+.pw{border:1px solid var(--mute);border-radius:12px;padding:9px 14px;letter-spacing:3px;min-width:120px}
+.chg{margin:0;padding:10px 14px 10px 32px;border-radius:14px;background:var(--bg);font-size:.92em}
+.sum{list-style:none;margin:12px 0;padding:0}.sum li{padding:9px 0;border-bottom:1px solid var(--line);display:flex;gap:14px}.sum span{color:var(--mute);width:38%;flex:none}.sum b{font-weight:600}
+#toast{position:absolute;right:20px;bottom:84px;background:var(--card);border-radius:24px;padding:16px 20px;max-width:min(340px,calc(100% - 40px));box-shadow:0 10px 34px #0005}
+/* prototype strip, not part of the system */
+#demo,#note{background:#10201a;color:#dcebe4;font-size:14px;padding:6px 16px}
+#demo{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center}
+#demo button,#demo select{min-height:44px;background:none;border:1px solid #58756a;border-radius:10px;color:#fff;padding:4px 12px;cursor:pointer;font-size:14px}
+#demo :focus-visible{outline-color:#ffc07a}#demo option{color:#111;background:#fff}
+#note{font-size:15px;padding-bottom:12px}#note p{margin:0;max-width:92ch}
+@media(max-width:820px){
+#win{inset:auto 0 0;top:34%;width:auto;max-height:none;margin:0;border-radius:28px 28px 0 0;z-index:2}
+#panel,.dock #panel{bottom:calc(66% + 0px)}.dock #panel{bottom:calc(66% + 10px)}
+.files{top:44px;width:62%}.files li:nth-child(n+3){display:none}
+#deskcat{left:auto;right:4%;width:74px;bottom:calc(66% + 50px)}.dock #deskcat{bottom:calc(66% + 62px)}
+.free #panel{bottom:0}.free.dock #panel{bottom:12px}.free #deskcat,.free.dock #deskcat{bottom:50px;width:110px}.free .files li{display:flex}
+#win>header{padding:12px 18px 0}main{padding:10px 18px 16px}footer{padding:8px 14px 10px}.b{padding-inline:18px}
+#demo{flex-wrap:nowrap;overflow-x:auto}#demo>*{flex:none}#dlabel{max-width:150px;line-height:1.3}
+}
+</style>
+<div id="app">
+<div id="desk">
+ <svg id="wall" viewBox="0 0 1200 700" preserveAspectRatio="xMidYMid slice" aria-hidden="true"></svg>
+ <div aria-hidden="true"><div class="top"><b>OchraOS</b><span id="menus"></span><span id="clock2"></span></div>
+ <div class="files"><header><span id="ftitle"></span><span class="dots"><i></i><i></i><i></i></span></header><ul id="flist"></ul></div>
+ <div id="deskcat"></div>
+ <div id="panel"></div></div>
+ <div id="win" role="dialog" aria-label="Ochra Welcome"><header><span>Ochra Welcome</span><div id="pips" aria-hidden="true"></div></header><main id="main"></main><footer><button class="b t" id="back"></button><span class="sp"></span><button class="b t" id="skip"></button><button class="b p" id="next"></button></footer></div>
+ <div id="toast" role="status" hidden></div>
+</div>
+<div id="demo"><span id="dlabel"></span><select id="dlang" aria-label="Language / Język"><option value="en">English</option><option value="pl">Polski</option></select><button id="dnote" aria-expanded="false" aria-controls="note"></button><select id="djump"></select><button id="dreset"></button></div>
+<div id="note" hidden><p></p></div>
+</div>
+<template id="t-bursztyn"><!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
+<!-- SPDX-FileCopyrightText: 2026 Kocurowy96 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 300">
+
+<circle cx="150.0" cy="272.0" r="17.0" fill="#CC7722"/>
+<circle cx="154.5" cy="271.6" r="16.9" fill="#CC7722"/>
+<circle cx="158.9" cy="271.1" r="16.8" fill="#CC7722"/>
+<circle cx="163.1" cy="270.3" r="16.7" fill="#CC7722"/>
+<circle cx="167.0" cy="269.3" r="16.6" fill="#CC7722"/>
+<circle cx="170.8" cy="268.2" r="16.5" fill="#CC7722"/>
+<circle cx="174.4" cy="266.9" r="16.5" fill="#9A5414"/>
+<circle cx="177.8" cy="265.5" r="16.4" fill="#9A5414"/>
+<circle cx="181.1" cy="263.9" r="16.3" fill="#9A5414"/>
+<circle cx="184.1" cy="262.1" r="16.2" fill="#CC7722"/>
+<circle cx="187.0" cy="260.2" r="16.1" fill="#CC7722"/>
+<circle cx="189.7" cy="258.2" r="16.0" fill="#CC7722"/>
+<circle cx="192.2" cy="256.1" r="15.9" fill="#CC7722"/>
+<circle cx="194.6" cy="253.8" r="15.8" fill="#CC7722"/>
+<circle cx="196.8" cy="251.4" r="15.7" fill="#CC7722"/>
+<circle cx="198.8" cy="248.9" r="15.6" fill="#CC7722"/>
+<circle cx="200.6" cy="246.4" r="15.5" fill="#CC7722"/>
+<circle cx="202.3" cy="243.7" r="15.5" fill="#9A5414"/>
+<circle cx="203.8" cy="240.9" r="15.4" fill="#9A5414"/>
+<circle cx="205.2" cy="238.1" r="15.3" fill="#9A5414"/>
+<circle cx="206.4" cy="235.2" r="15.2" fill="#CC7722"/>
+<circle cx="207.4" cy="232.3" r="15.1" fill="#CC7722"/>
+<circle cx="208.2" cy="229.2" r="15.0" fill="#CC7722"/>
+<circle cx="209.0" cy="226.2" r="14.9" fill="#CC7722"/>
+<circle cx="209.5" cy="223.1" r="14.8" fill="#CC7722"/>
+<circle cx="209.9" cy="220.0" r="14.7" fill="#CC7722"/>
+<circle cx="210.1" cy="216.8" r="14.6" fill="#CC7722"/>
+<circle cx="210.2" cy="213.6" r="14.5" fill="#CC7722"/>
+<circle cx="210.2" cy="210.5" r="14.5" fill="#9A5414"/>
+<circle cx="210.0" cy="207.3" r="14.4" fill="#9A5414"/>
+<circle cx="209.6" cy="204.1" r="14.3" fill="#9A5414"/>
+<circle cx="209.1" cy="200.9" r="14.2" fill="#CC7722"/>
+<circle cx="208.4" cy="197.8" r="14.1" fill="#CC7722"/>
+<circle cx="207.7" cy="194.7" r="14.0" fill="#CC7722"/>
+<circle cx="206.7" cy="191.6" r="13.9" fill="#CC7722"/>
+<circle cx="205.7" cy="188.5" r="13.8" fill="#CC7722"/>
+<circle cx="204.4" cy="185.5" r="13.7" fill="#CC7722"/>
+<circle cx="203.1" cy="182.6" r="13.6" fill="#CC7722"/>
+<circle cx="201.6" cy="179.7" r="13.5" fill="#CC7722"/>
+<circle cx="200.0" cy="176.8" r="13.5" fill="#9A5414"/>
+<circle cx="198.3" cy="174.1" r="13.4" fill="#9A5414"/>
+<circle cx="196.4" cy="171.4" r="13.3" fill="#9A5414"/>
+<circle cx="194.4" cy="168.8" r="13.2" fill="#9A5414"/>
+<circle cx="192.3" cy="166.4" r="13.1" fill="#9A5414"/>
+<circle cx="190.0" cy="164.0" r="13.0" fill="#9A5414"/>
+<ellipse cx="128" cy="291" rx="78" ry="7" fill="#000000" opacity="0.08"/>
+<path d="M120 118 C74 118 66 172 66 222 C66 262 76 288 120 290 C164 288 174 262 174 222 C174 172 166 118 120 118 Z" fill="#CC7722"/>
+<path d="M160 136 C174 172 174 222 174 240 C174 266 166 286 144 289 C160 262 162 200 160 136 Z" fill="#9A5414" opacity="0.22"/>
+<ellipse cx="88" cy="268" rx="21" ry="21" fill="#B8661A"/>
+<ellipse cx="156" cy="264" rx="25" ry="25" fill="#B8661A"/>
+<path d="M120 126 C94 138 88 200 120 236 C152 200 146 138 120 126 Z" fill="#F6E3C6"/>
+<rect x="100" y="196" width="17" height="92" rx="8.5" fill="#C66F1E"/>
+<ellipse cx="108.5" cy="286" rx="11.5" ry="7" fill="#F6E3C6"/>
+<line x1="104.5" y1="283" x2="104.5" y2="290" stroke="#5C3A1A" stroke-width="1.2" opacity="0.5"/>
+<line x1="108.5" y1="283" x2="108.5" y2="290" stroke="#5C3A1A" stroke-width="1.2" opacity="0.5"/>
+<line x1="112.5" y1="283" x2="112.5" y2="290" stroke="#5C3A1A" stroke-width="1.2" opacity="0.5"/>
+<rect x="123" y="196" width="17" height="92" rx="8.5" fill="#C66F1E"/>
+<ellipse cx="131.5" cy="286" rx="11.5" ry="7" fill="#F6E3C6"/>
+<line x1="127.5" y1="283" x2="127.5" y2="290" stroke="#5C3A1A" stroke-width="1.2" opacity="0.5"/>
+<line x1="131.5" y1="283" x2="131.5" y2="290" stroke="#5C3A1A" stroke-width="1.2" opacity="0.5"/>
+<line x1="135.5" y1="283" x2="135.5" y2="290" stroke="#5C3A1A" stroke-width="1.2" opacity="0.5"/>
+<path d="M76 172 q10 -4 18 2 M74 190 q10 -4 18 2 M146 174 q10 -6 18 -2 M148 192 q10 -6 18 -2" fill="none" stroke="#9A5414" stroke-width="3" stroke-linecap="round" opacity="0.55"/>
+<path d="M100 210 h12 M100 226 h12 M128 210 h12 M128 226 h12" stroke="#9A5414" stroke-width="2.5" stroke-linecap="round" opacity="0.4"/>
+<path d="M92 128 Q120 140 148 128" fill="none" stroke="#047857" stroke-width="7" stroke-linecap="round"/>
+<circle cx="120" cy="140" r="6" fill="#E9A55A" stroke="#A85E1A" stroke-width="1.5"/>
+<g transform="rotate(-6 120 120) translate(3.6 0)">
+<path d="M76 78 Q86 24 82 30 Q102 44 104 66 Z" fill="#CC7722"/>
+<path d="M84 74 Q85 36 84 42 Q99 52 99 66 Z" fill="#F0B67F"/>
+<path d="M82 32 L79 14 L86 34 Z" fill="#5C3A1A"/>
+<path d="M164 78 Q154 24 158 30 Q138 44 136 66 Z" fill="#CC7722"/>
+<path d="M156 74 Q155 36 156 42 Q141 52 141 66 Z" fill="#F0B67F"/>
+<path d="M158 32 L161 14 L154 34 Z" fill="#5C3A1A"/>
+<ellipse cx="120" cy="126" rx="31" ry="8" fill="#9A5414" opacity="0.25"/>
+<path d="M72 96 L66 112 L78 110 L72 126 L88 120 L90 136 L102 126 L110 142 L120 130 L130 142 L138 126 L150 136 L152 120 L168 126 L162 110 L174 112 L168 96 Z" fill="#F6E3C6"/>
+<path d="M76 84 C76 60.44 95.8 46 120 46 C144.2 46 164 60.44 164 84 C174 104.9 139.8 122 120 122 C100.2 122 66 104.9 76 84 Z" fill="#CC7722"/>
+<ellipse cx="114" cy="103.76" rx="9" ry="7" fill="#F6E3C6"/><ellipse cx="126" cy="103.76" rx="9" ry="7" fill="#F6E3C6"/>
+<path d="M112 54 l3 12 M120 52 v13 M128 54 l-3 12" stroke="#9A5414" stroke-width="3" stroke-linecap="round" opacity="0.7"/>
+<path d="M93.5 88 Q103 71.85 112.5 88 Q103 102.45 93.5 88 Z" fill="#9BB83A" stroke="#5C3A1A" stroke-width="1.6"/>
+<ellipse cx="103" cy="88" rx="2.7" ry="8.1" fill="#1E1611"/>
+<circle cx="106.0" cy="84.6" r="1.9" fill="#FFFFFF"/>
+<path d="M127.5 88 Q137 71.85 146.5 88 Q137 102.45 127.5 88 Z" fill="#9BB83A" stroke="#5C3A1A" stroke-width="1.6"/>
+<ellipse cx="137" cy="88" rx="2.7" ry="8.1" fill="#1E1611"/>
+<circle cx="140.0" cy="84.6" r="1.9" fill="#FFFFFF"/>
+<path d="M115 96.2 H125 L120 102.2 Z" fill="#B5574A"/>
+<path d="M120 102.2 V106.2 M120 106.2 q-5 5 -9 1 M120 106.2 q5 5 9 1" fill="none" stroke="#5C3A1A" stroke-width="1.6" stroke-linecap="round"/>
+<path d="M106 101.2 Q80 95.4 58 91.2" fill="none" stroke="#FFF6EA" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M106 106.2 Q80 102.2 58 102.2" fill="none" stroke="#FFF6EA" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M106 111.2 Q80 109.3 58 114.2" fill="none" stroke="#FFF6EA" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M134 101.2 Q160 95.4 182 91.2" fill="none" stroke="#FFF6EA" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M134 106.2 Q160 102.2 182 102.2" fill="none" stroke="#FFF6EA" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M134 111.2 Q160 109.3 182 114.2" fill="none" stroke="#FFF6EA" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+</g>
+</svg>
+</template><template id="t-tazi"><!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
+<!-- SPDX-FileCopyrightText: 2026 Kocurowy96 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 300">
+
+<circle cx="150.0" cy="272.0" r="15.0" fill="#8D9AAA"/>
+<circle cx="154.5" cy="271.6" r="14.9" fill="#8D9AAA"/>
+<circle cx="158.9" cy="271.1" r="14.9" fill="#8D9AAA"/>
+<circle cx="163.1" cy="270.3" r="14.8" fill="#8D9AAA"/>
+<circle cx="167.0" cy="269.3" r="14.7" fill="#8D9AAA"/>
+<circle cx="170.8" cy="268.2" r="14.7" fill="#8D9AAA"/>
+<circle cx="174.4" cy="266.9" r="14.6" fill="#8D9AAA"/>
+<circle cx="177.8" cy="265.5" r="14.5" fill="#8D9AAA"/>
+<circle cx="181.1" cy="263.9" r="14.5" fill="#8D9AAA"/>
+<circle cx="184.1" cy="262.1" r="14.4" fill="#8D9AAA"/>
+<circle cx="187.0" cy="260.2" r="14.3" fill="#8D9AAA"/>
+<circle cx="189.7" cy="258.2" r="14.2" fill="#8D9AAA"/>
+<circle cx="192.2" cy="256.1" r="14.2" fill="#8D9AAA"/>
+<circle cx="194.6" cy="253.8" r="14.1" fill="#8D9AAA"/>
+<circle cx="196.8" cy="251.4" r="14.0" fill="#8D9AAA"/>
+<circle cx="198.8" cy="248.9" r="14.0" fill="#8D9AAA"/>
+<circle cx="200.6" cy="246.4" r="13.9" fill="#8D9AAA"/>
+<circle cx="202.3" cy="243.7" r="13.8" fill="#8D9AAA"/>
+<circle cx="203.8" cy="240.9" r="13.8" fill="#8D9AAA"/>
+<circle cx="205.2" cy="238.1" r="13.7" fill="#8D9AAA"/>
+<circle cx="206.4" cy="235.2" r="13.6" fill="#8D9AAA"/>
+<circle cx="207.4" cy="232.3" r="13.6" fill="#8D9AAA"/>
+<circle cx="208.2" cy="229.2" r="13.5" fill="#8D9AAA"/>
+<circle cx="209.0" cy="226.2" r="13.4" fill="#8D9AAA"/>
+<circle cx="209.5" cy="223.1" r="13.4" fill="#8D9AAA"/>
+<circle cx="209.9" cy="220.0" r="13.3" fill="#8D9AAA"/>
+<circle cx="210.1" cy="216.8" r="13.2" fill="#8D9AAA"/>
+<circle cx="210.2" cy="213.6" r="13.2" fill="#8D9AAA"/>
+<circle cx="210.2" cy="210.5" r="13.1" fill="#8D9AAA"/>
+<circle cx="210.0" cy="207.3" r="13.0" fill="#8D9AAA"/>
+<circle cx="209.6" cy="204.1" r="13.0" fill="#8D9AAA"/>
+<circle cx="209.1" cy="200.9" r="12.9" fill="#8D9AAA"/>
+<circle cx="208.4" cy="197.8" r="12.8" fill="#8D9AAA"/>
+<circle cx="207.7" cy="194.7" r="12.8" fill="#8D9AAA"/>
+<circle cx="206.7" cy="191.6" r="12.7" fill="#8D9AAA"/>
+<circle cx="205.7" cy="188.5" r="12.6" fill="#8D9AAA"/>
+<circle cx="204.4" cy="185.5" r="12.5" fill="#8D9AAA"/>
+<circle cx="203.1" cy="182.6" r="12.5" fill="#8D9AAA"/>
+<circle cx="201.6" cy="179.7" r="12.4" fill="#8D9AAA"/>
+<circle cx="200.0" cy="176.8" r="12.3" fill="#8D9AAA"/>
+<circle cx="198.3" cy="174.1" r="12.3" fill="#8D9AAA"/>
+<circle cx="196.4" cy="171.4" r="12.2" fill="#6E7A89"/>
+<circle cx="194.4" cy="168.8" r="12.1" fill="#6E7A89"/>
+<circle cx="192.3" cy="166.4" r="12.1" fill="#6E7A89"/>
+<circle cx="190.0" cy="164.0" r="12.0" fill="#6E7A89"/>
+<ellipse cx="128" cy="291" rx="82" ry="7" fill="#000000" opacity="0.08"/>
+<path d="M120 122 C70 122 62 172 62 222 C62 262 72 288 120 290 C168 288 178 262 178 222 C178 172 170 122 120 122 Z" fill="#8D9AAA"/>
+<path d="M164 140 C178 172 178 222 178 240 C178 266 170 286 148 289 C164 262 166 200 164 140 Z" fill="#6E7A89" opacity="0.22"/>
+<ellipse cx="84" cy="268" rx="22" ry="21" fill="#7F8B9B"/>
+<ellipse cx="160" cy="264" rx="27" ry="25" fill="#7F8B9B"/>
+<path d="M120 130 C92 142 86 200 120 236 C154 200 148 142 120 130 Z" fill="#A7B2BF"/>
+<rect x="98" y="196" width="19" height="92" rx="9.5" fill="#86929F"/>
+<ellipse cx="107.5" cy="286" rx="12.5" ry="7" fill="#A7B2BF"/>
+<line x1="103.5" y1="283" x2="103.5" y2="290" stroke="#3F4752" stroke-width="1.2" opacity="0.5"/>
+<line x1="107.5" y1="283" x2="107.5" y2="290" stroke="#3F4752" stroke-width="1.2" opacity="0.5"/>
+<line x1="111.5" y1="283" x2="111.5" y2="290" stroke="#3F4752" stroke-width="1.2" opacity="0.5"/>
+<rect x="123" y="196" width="19" height="92" rx="9.5" fill="#86929F"/>
+<ellipse cx="132.5" cy="286" rx="12.5" ry="7" fill="#A7B2BF"/>
+<line x1="128.5" y1="283" x2="128.5" y2="290" stroke="#3F4752" stroke-width="1.2" opacity="0.5"/>
+<line x1="132.5" y1="283" x2="132.5" y2="290" stroke="#3F4752" stroke-width="1.2" opacity="0.5"/>
+<line x1="136.5" y1="283" x2="136.5" y2="290" stroke="#3F4752" stroke-width="1.2" opacity="0.5"/>
+<g transform="rotate(-4 120 120) translate(2.4 0)">
+<path d="M78 78 Q84 40 80 46 Q98 60 100 66 Z" fill="#8D9AAA"/>
+<path d="M86 74 Q83 52 82 58 Q95 68 95 66 Z" fill="#B9A2A6"/>
+<path d="M162 78 Q156 40 160 46 Q142 60 140 66 Z" fill="#8D9AAA"/>
+<path d="M154 74 Q157 52 158 58 Q145 68 145 66 Z" fill="#B9A2A6"/>
+<ellipse cx="120" cy="134" rx="35" ry="8" fill="#6E7A89" opacity="0.25"/>
+<path d="M68 104 Q66 124 82 132 Q88 144 104 140 Q120 150 136 140 Q152 144 158 132 Q174 124 172 104 Z" fill="#A7B2BF"/>
+<path d="M70 92 C70 68.44 92.5 54 120 54 C147.5 54 170 68.44 170 92 C184 112.9 142.5 130 120 130 C97.5 130 56 112.9 70 92 Z" fill="#8D9AAA"/>
+<ellipse cx="114" cy="111.76" rx="9" ry="7" fill="#A7B2BF"/><ellipse cx="126" cy="111.76" rx="9" ry="7" fill="#A7B2BF"/>
+<path d="M90 94 Q101 75.0 112 94 Q101 111.0 90 94 Z" fill="#D9822B" stroke="#3F4752" stroke-width="1.6"/>
+<ellipse cx="101" cy="94" rx="3.2" ry="9.5" fill="#1E1611"/>
+<circle cx="104.5" cy="90.0" r="2.2" fill="#FFFFFF"/>
+<path d="M128 94 Q139 75.0 150 94 Q139 111.0 128 94 Z" fill="#D9822B" stroke="#3F4752" stroke-width="1.6"/>
+<ellipse cx="139" cy="94" rx="3.2" ry="9.5" fill="#1E1611"/>
+<circle cx="142.5" cy="90.0" r="2.2" fill="#FFFFFF"/>
+<path d="M115 104.2 H125 L120 110.2 Z" fill="#6E6470"/>
+<path d="M120 110.2 V114.2 M120 114.2 q-5 5 -9 1 M120 114.2 q5 5 9 1" fill="none" stroke="#3F4752" stroke-width="1.6" stroke-linecap="round"/>
+<path d="M106 109.2 Q80 103.4 58 99.2" fill="none" stroke="#E2E7EC" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M106 114.2 Q80 110.2 58 110.2" fill="none" stroke="#E2E7EC" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M106 119.2 Q80 117.3 58 122.2" fill="none" stroke="#E2E7EC" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M134 109.2 Q160 103.4 182 99.2" fill="none" stroke="#E2E7EC" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M134 114.2 Q160 110.2 182 110.2" fill="none" stroke="#E2E7EC" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+<path d="M134 119.2 Q160 117.3 182 122.2" fill="none" stroke="#E2E7EC" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+</g>
+</svg>
+</template>
+<script>
+{
+const $=q=>document.querySelector(q);
+const fresh=()=>({step:'hello',lang:/^pl/i.test(navigator.language)?'pl':'en',layout:'bar',mode:'auto',accent:'#047857',theme:'',confirm:'pw',backup:'',apps:['firefox','vlc'],codecs:false,quit:true,boot:[],sound:true,pet:false,widgets:false,report:false,open:true});
+let S=fresh(); const t=(e,p)=>S.lang==='pl'?p:e;
+
+// ---- colours: one accent makes the whole palette, contrast is checked ----
+const rgb=h=>[1,3,5].map(i=>parseInt(h.slice(i,i+2),16)), hex=a=>'#'+a.map(v=>Math.round(v).toString(16).padStart(2,'0')).join('');
+const mix=(a,b,k)=>{const x=rgb(a),y=rgb(b);return hex(x.map((v,i)=>v+(y[i]-v)*k))};
+const lum=h=>{const c=rgb(h).map(v=>(v/=255)<=.03928?v/12.92:((v+.055)/1.055)**2.4);return .2126*c[0]+.7152*c[1]+.0722*c[2]};
+const con=(a,b)=>{const x=lum(a),y=lum(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05)};
+const mq=matchMedia('(prefers-color-scheme:dark)');
+const isDark=()=>S.mode==='dark'||S.mode==='auto'&&(document.documentElement.dataset.theme?document.documentElement.dataset.theme==='dark':mq.matches);
+function palette(){
+  const A=S.accent,d=isDark(),ink=d?'#eef3f0':'#14201b',bg=d?mix(A,'#101413',.88):mix(A,'#ffffff',.93),soft=d?mix(A,'#1b201e',.62):mix(A,'#ffffff',.78);
+  let tone=soft,pri=A,n=0; while(con(mix(ink,bg,.25),tone)<4.6&&n++<20)tone=mix(tone,bg,.15); n=0; while((con(pri,bg)<4.6||con(pri,tone)<3.6)&&n++<30)pri=mix(pri,ink,.07);
+  const v={ink,bg,tone,pri,card:d?mix(A,'#1b201e',.86):'#ffffff',mute:mix(ink,bg,.25),line:mix(ink,bg,.72),on:con('#ffffff',pri)>=4.5?'#ffffff':'#0c1411'};
+  for(const k in v)document.documentElement.style.setProperty('--'+k,v[k]); document.documentElement.style.colorScheme=d?'dark':'light';
+  const T=THEMES.find(x=>x.id===S.theme), a=T?T.g[0]:mix(A,'#ffffff',.25), b=T?T.g[1]:mix(A,'#062019',.45), dk=d?.45:0, s=c=>mix(c,'#05090c',dk);
+  $('#wall').innerHTML=`<defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop stop-color="${s(b)}"/><stop offset="1" stop-color="${s(mix(a,'#ffffff',.25))}"/></linearGradient></defs><path fill="url(#sky)" d="M0 0h1200v700H0z"/><circle cx="395" cy="330" r="92" fill="${s(T?mix(a,'#ffffff',.55):'#f0b46a')}"/>
+  <path fill="${s(mix(a,b,.25))}" d="M0 430C170 350 320 380 470 430S800 350 1200 420V700H0z"/><path fill="${s(mix(a,b,.55))}" d="M0 520C210 420 330 500 560 520S960 430 1200 500V700H0z"/><path fill="${s(mix(b,'#000000',.05))}" d="M0 520C210 420 330 500 560 520 420 545 260 590 190 700H0z"/><path fill="${s(mix(b,'#000000',.25))}" d="M0 640C300 540 640 660 860 600S1120 570 1200 590V700H0z"/>`;
+}
+const ACC=[['#047857','Pine'],['#CC7722','Ochre'],['#635BFF','Blurple'],['#0EA5E9','Sky'],['#7C3AED','Violet'],['#0F172A','Midnight'],['#0891B2','Lagoon'],['#65A30D','Olive'],['#FACC15','Sunflower'],['#D97706','Amber'],['#DC2626','Red'],['#0D9488','Deep teal'],['#8B5CF6','Lavender'],['#2563EB','Royal blue'],['#4F46E5','Indigo']];
+const THEMES=[{id:'amber',n:['Amber at night','Bursztyn nocą'],a:'#F59E0B',g:['#DB2777','#1E1B4B'],m:'dark'},{id:'indigo',n:['Material indigo','Material indygo'],a:'#6750A4',g:['#D0BCFF','#6750A4'],m:'light'},{id:'copper',n:['Copper and sea','Miedź i morze'],a:'#1B6B73',g:['#C87533','#1B6B73'],m:'light'},{id:'desert',n:['Desert sunset','Pustynny zachód'],a:'#E07A5F',g:['#F2CC8F','#3D405B'],m:'light'}];
+
+// ---- the desktop ----
+const scallop=(()=>{let d='';for(let i=0;i<=120;i++){const a=i/120*Math.PI*2,r=43+4*Math.cos(a*10);d+=(i?'L':'M')+(50+r*Math.cos(a)).toFixed(1)+' '+(50+r*Math.sin(a)).toFixed(1)}return d+'Z'})();
+const ic=(bg,p)=>`<svg class="ic" viewBox="0 0 40 40"><rect x="2" y="2" width="36" height="36" rx="12" fill="${bg}"/><g fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">${p}</g></svg>`;
+const ICONS=()=>[ic('#cc7722','<path d="M10 14v13h20V16H20l-3-3h-7z"/>'),ic('#2563eb','<circle cx="20" cy="20" r="9"/><path d="M11 20h18M20 11c-6 6-6 12 0 18M20 11c6 6 6 12 0 18"/>'),ic('#24332d','<path d="M12 15l5 5-5 5M20 26h8"/>'),ic('#7c3aed','<path d="M12 16h16l-1 12H13zM16 16c0-6 8-6 8 0"/>')].join('');
+function desktop(){
+  const d=$('#desk'); d.classList.toggle('dock',S.layout==='dock'); d.classList.toggle('free',!S.open);
+  const now=new Date(), hm=now.toLocaleTimeString(S.lang,{hour:'2-digit',minute:'2-digit'}), day=now.toLocaleDateString(S.lang,{day:'numeric',month:'short'});
+  $('#panel').innerHTML=`<svg id="start" viewBox="0 0 100 100"><path fill="currentColor" d="${scallop}"/></svg>${ICONS()}<div id="clock">${hm}<br>${day}</div>`; $('#clock2').textContent=day+', '+hm;
+  $('#menus').textContent=t('File   Edit   View','Plik   Edycja   Widok'); $('#ftitle').textContent=t('Documents','Dokumenty');
+  $('#flist').innerHTML=[t('Photos of the cats','Zdjęcia kotów'),t('Holiday plans','Plany na wakacje'),t('Invoices','Faktury'),t('Notes','Notatki')].map(x=>`<li><i></i>${x}</li>`).join('');
+  $('#deskcat').innerHTML=S.pet?$('#t-bursztyn').innerHTML:'';
+}
+
+// ---- steps ----
+const APPS=()=>[['firefox','Firefox',t('Web browser','Przeglądarka')],['thunderbird','Thunderbird',t('Mail and calendar','Poczta i kalendarz')],['libreoffice','LibreOffice',t('Documents and spreadsheets','Dokumenty i arkusze')],['vlc','VLC',t('Films and music','Filmy i muzyka')],['steam','Steam',t('Games','Gry')],['discord','Discord',t('Chat and calls','Czat i rozmowy')],['blender','Blender',t('3D and animation','3D i animacja')],['code','VS Code',t('Writing code','Pisanie kodu')]];
+const radio=(n,v,a,b='',c='')=>`<label class="o ${c?'col':''}">${c}<div style="display:flex;gap:12px;align-items:center;flex:1"><input type="radio" name="${n}" id="${n}-${v}" value="${v}" ${S[n]===v?'checked':''}><span><strong>${a}</strong>${b?`<small>${b}</small>`:''}</span></div></label>`;
+const tick=(n,a,b='')=>`<label class="o"><input type="checkbox" name="${n}" id="${n}" ${S[n]?'checked':''}><span><strong>${a}</strong>${b?`<small>${b}</small>`:''}</span></label>`;
+const list=(n,v,a,b)=>`<label class="o"><input type="checkbox" name="${n}" id="${n}-${v}" value="${v}" ${S[n].includes(v)?'checked':''}><span><strong>${a}</strong>${b?`<small>${b}</small>`:''}</span></label>`;
+const mini=dock=>`<svg class="mini" viewBox="0 0 200 104" aria-hidden="true"><path fill="var(--pri)" opacity=".35" d="M0 0h200v104H0z"/><rect x="42" y="22" width="96" height="54" rx="8" fill="var(--card)"/><rect x="42" y="22" width="96" height="12" rx="6" fill="var(--pri)" opacity=".5"/>${dock?'<path fill="var(--ink)" d="M0 0h200v9H0z" opacity=".75"/><rect x="60" y="82" width="80" height="17" rx="8" fill="var(--ink)" opacity=".85"/>':'<path fill="var(--ink)" d="M0 87h200v17H0z" opacity=".85"/>'}${[0,1,2,3].map(i=>`<rect x="${(dock?68:8)+i*17}" y="${dock?85.5:90.5}" width="10" height="10" rx="3" fill="${['#ffb066','#8fb4ff','#cde','#c9a6ff'][i]}"/>`).join('')}</svg>`;
+let tried=false;
+const starters=()=>APPS().filter(a=>/steam|discord/.test(a[0])&&S.apps.includes(a[0]));
+const layoutName=()=>S.layout==='bar'?t('Taskbar','Pasek zadań'):t('Dock','Dok');
+const confName=()=>({pw:t('Password','Hasło'),click:t('Click','Kliknięcie'),key:t('Security key','Klucz sprzętowy')+({pw:t(', or the password',' albo hasło'),key2:t(', or a second one',' albo drugi klucz')}[S.backup]||'')}[S.confirm]);
+const lookName=()=>{const T=THEMES.find(x=>x.id===S.theme);return (T?t(...T.n):(ACC.find(a=>a[0]===S.accent)||['',''])[1])+', '+({auto:t('light or dark by time of day','jasny lub ciemny zależnie od pory'),light:t('light','jasny'),dark:t('dark','ciemny')}[S.mode])};
+const STEPS=[
+{id:'hello',name:()=>t('Hello','Cześć'),next:()=>t('Set it up','Ustaw po swojemu'),
+ html:()=>`<div class="hello"><div><h1 tabindex="-1">${t('Hello! Let’s make it yours','Cześć! Urządź się tutaj')}</h1><p>${t('A few choices, about two minutes. The desktop changes as you click, so you see everything right away.','Kilka wyborów, około dwóch minut. Pulpit zmienia się od razu, więc wszystko widać na bieżąco.')}</p></div><div class="pic" aria-hidden="true">${$('#t-bursztyn').innerHTML}</div></div><p class="m">${t('No time now? Skip it. The defaults are good, and Ochra Welcome waits in Settings.','Nie masz teraz czasu? Pomiń. Domyślne ustawienia są dobre, a Ochra Welcome czeka w Ustawieniach.')}</p>`,
+ note:()=>t('One button skips everything, because some people only want to open a browser. No account, no advertising, no question about sending data on this screen.','Jeden przycisk pomija wszystko, bo ktoś może chcieć tylko otworzyć przeglądarkę. Bez konta, reklam i pytań o wysyłanie danych na tym ekranie.')},
+{id:'layout',name:()=>t('Layout','Układ'),
+ html:()=>`<h1 tabindex="-1">${t('Where should your apps be?','Gdzie mają być aplikacje?')}</h1><p>${t('Pick the one your hands already know.','Wybierz to, do czego masz nawyk.')}</p><div class="opts half">${radio('layout','bar',t('Taskbar','Pasek zadań'),t('Everything at the bottom, window buttons on the right.','Wszystko na dole, przyciski okien po prawej.'),mini(false))}${radio('layout','dock',t('Dock','Dok'),t('Dock at the bottom, menu on top, window buttons on the left.','Dok na dole, menu na górze, przyciski okien po lewej.'),mini(true))}</div>`,
+ note:()=>t('Named by what is on the screen, not "like Windows" or "like macOS". Keyboard shortcuts do not depend on it: there is one set, the same for both.','Nazwane tym, co widać, a nie „jak Windows” czy „jak macOS”. Skróty klawiszowe od tego nie zależą: jest jeden zestaw, taki sam w obu układach.')},
+{id:'look',name:()=>t('Look','Wygląd'),
+ html:()=>`<h1 tabindex="-1">${t('Choose your colours','Wybierz kolory')}</h1><div class="opts" style="grid-template-columns:repeat(3,minmax(0,1fr))">${radio('mode','auto',t('Auto','Auto'))}${radio('mode','light',t('Light','Jasny'))}${radio('mode','dark',t('Dark','Ciemny'))}</div>
+ <h2>${t('One colour','Jeden kolor')}</h2><div class="sw">${ACC.map(a=>`<label title="${a[1]}"><input type="radio" name="accent" id="a${a[0].slice(1)}" value="${a[0]}" aria-label="${a[1]}" ${!S.theme&&S.accent===a[0]?'checked':''}><i style="background:${a[0]}"></i></label>`).join('')}</div>
+ <h2>${t('Or a whole theme','Albo cały motyw')}</h2><div class="opts half">${THEMES.map(x=>radio('theme',x.id,t(...x.n),'',`<i style="display:block;height:44px;border-radius:12px;background:linear-gradient(90deg,${x.g[1]},${x.g[0]},${x.a})"></i>`)).join('')}</div>`,
+ note:()=>t('Each accent is adjusted until text on it is readable, also Midnight and Sunflower. A theme sets colour, wallpaper and light or dark at once, and each can still be changed.','Każdy kolor jest korygowany, aż tekst na nim będzie czytelny, także Midnight i Sunflower. Motyw ustawia naraz kolor, tapetę i jasność, a każdą z tych rzeczy można jeszcze zmienić.')},
+{id:'safe',name:()=>t('Safety','Bezpieczeństwo'),
+ html:()=>`<h1 tabindex="-1">${t('How should you confirm important changes?','Jak chcesz potwierdzać ważne zmiany?')}</h1><p>${t('Before anything changes the system, Tazi asks you first.','Zanim cokolwiek zmieni system, Tazi najpierw zapyta.')}</p><div class="opts">${radio('confirm','pw',t('Password','Hasło'),t('Works always. Good when others use this computer too.','Działa zawsze. Dobre, gdy z komputera korzystają też inni.'))}${radio('confirm','click',t('Click','Kliknięcie'),t('Fastest. Anyone at an unlocked computer can confirm.','Najszybsze. Potwierdzi każdy, kto siedzi przy odblokowanym komputerze.'))}${radio('confirm','key',t('Security key','Klucz sprzętowy'),t('A touch of a FIDO2 key, such as a YubiKey.','Dotknięcie klucza FIDO2, na przykład YubiKey.'))}</div>${S.confirm==='key'?`<h2>${t('And if you lose the key?','A gdy zgubisz klucz?')}</h2><p>${t('Choose a second way in. Without it, a lost key would lock you out.','Wybierz drugi sposób. Bez niego zgubiony klucz zamknąłby Ci drogę.')}</p><div class="opts half">${radio('backup','pw',t('Password','Hasło'),t('The one of your account.','To samo, co do Twojego konta.'))}${radio('backup','key2',t('A second key','Drugi klucz'),t('Keep it in another place than the first.','Trzymaj go w innym miejscu niż pierwszy.'))}</div><p id="need" role="alert" style="font-weight:700"></p>`:''}
+ <h2>${t('This is how it will look','Tak to będzie wyglądać')}</h2><div class="guard"><div class="pic" aria-hidden="true">${$('#t-tazi').innerHTML}</div><div><strong>${tried?t('Allowed, this one time','Pozwolono, ten jeden raz'):t('Settings wants to install an update','Ustawienia chcą zainstalować aktualizację')}</strong><div class="row">${tried?`<button class="b" data-try="0">${t('Again','Jeszcze raz')}</button>`:`${S.confirm==='pw'?'<span class="pw" aria-hidden="true">••••••</span>':S.confirm==='key'?`<span>${t('Touch your key','Dotknij klucza')}</span>`:''}<button class="b p" data-try="1">${S.confirm==='key'?t('Prototype: touch','Prototyp: dotknij'):t('Allow','Pozwól')}</button><button class="b t" data-try="0">${t('Don’t allow','Nie pozwalaj')}</button>`}</div></div></div>`,
+ note:()=>t('There is no option without confirmation. The dialog is drawn by the compositor, so no app can click it or fake it. A permission covers one action, not everything that program does later. Who chooses the key has to pick a second way in before going on, in case it is lost.','Nie ma opcji bez potwierdzania. Okno rysuje kompozytor, więc żadna aplikacja go nie kliknie ani nie podrobi. Zgoda dotyczy jednej czynności, a nie wszystkiego, co program zrobi później. Przy kluczu trzeba od razu wybrać drugi sposób na wypadek zgubienia, inaczej nie da się przejść dalej.')},
+{id:'apps',name:()=>t('Apps','Aplikacje'),
+ html:()=>`<h1 tabindex="-1">${t('What do you want to do here?','Co chcesz tu robić?')}</h1><p>${t('Chosen apps install in the background. You can add more any time.','Wybrane aplikacje zainstalują się w tle. Kolejne dodasz w każdej chwili.')}</p><div class="opts half">${APPS().map(a=>list('apps',...a)).join('')}</div>
+ <h2>${t('Windows programs','Programy z Windowsa')}</h2><div class="opts">${list('apps','affinity','Affinity',t('Photos, vector graphics and layout. Free, sign in with a Canva account.','Zdjęcia, grafika wektorowa i skład. Za darmo, logowanie kontem Canva.'))}</div>${S.apps.includes('affinity')?`<p style="margin:12px 0 6px"><strong>${t('What the recipe does:','Co zrobi przepis:')}</strong></p><ul class="chg"><li>${t('Opens the official Affinity page: you sign in and click Download','Otworzy oficjalną stronę Affinity: logujesz się i klikasz pobieranie')}</li><li>${t('Finds the downloaded installer, checks the publisher’s signature and installs it','Znajdzie pobrany instalator, sprawdzi podpis wydawcy i go zainstaluje')}</li><li>${t('Creates a separate Wine folder, only for this program, with fonts and DXVK (graphics)','Utworzy osobny folder Wine, tylko dla tego programu, z czcionkami i DXVK (grafika)')}</li><li>${t('Changes nothing in the system itself','Nie zmieni nic w samym systemie')}</li></ul>`:''}
+ <h2>${t('Video formats','Formaty wideo')}</h2><div class="opts">${tick('codecs',t('Add H.264 and H.265 support','Dodaj obsługę H.264 i H.265'),t('Many films need it. It is not built in because of patents, which differ between countries.','Potrzebuje jej wiele filmów. Nie jest wbudowana z powodu patentów, które różnią się między krajami.'))}</div>`,
+ note:()=>t('Only a browser and a video player are ticked. A recipe shows its changes before it runs. Programs come from their maker, never from OchraOS servers. Where the maker requires signing in, as Affinity does, the recipe opens that page and takes over after the download. No app pays to be on this list, and the list should say so once it is public.','Zaznaczone są tylko przeglądarka i odtwarzacz. Przepis pokazuje zmiany, zanim się uruchomi. Programy pochodzą od producenta, nigdy z serwerów OchraOS. Gdy producent wymaga logowania, jak Affinity, przepis otwiera jego stronę i przejmuje resztę po pobraniu. Nikt nie płaci za miejsce na tej liście i warto to napisać, gdy będzie publiczna.')},
+{id:'habits',name:()=>t('Habits','Zwyczaje'),
+ html:()=>`<h1 tabindex="-1">${t('Quiet by default','Domyślnie spokój')}</h1><h2>${t('Starts with the computer','Uruchamia się z komputerem')}</h2>${starters().length?`<div class="opts half">${starters().map(a=>list('boot',a[0],a[1],t('Wants to start by itself','Chce uruchamiać się sam'))).join('')}</div>`:`<p class="m">${t('Nothing. None of your apps asks for it.','Nic. Żadna z Twoich aplikacji o to nie prosi.')}</p>`}
+ <h2>${t('Closing windows','Zamykanie okien')}</h2><div class="opts">${tick('quit',t('Closing the last window quits the app','Zamknięcie ostatniego okna kończy aplikację'),t('Turn it off to let apps stay in the background.','Wyłącz, jeśli aplikacje mają zostawać w tle.'))}</div>
+ <h2>${t('Extras','Dodatki')}</h2><div class="opts half">${tick('sound',t('Sound at startup','Dźwięk przy starcie'))}${tick('pet',t('Bursztyn on the desktop','Bursztyn na pulpicie'))}</div>
+ <h2>${t('Your data','Twoje dane')}</h2><div class="opts">${tick('report',t('Send crash reports','Wysyłaj raporty o awariach'),t('Off unless you turn it on. You see each report before it is sent.','Wyłączone, dopóki tego nie włączysz. Każdy raport zobaczysz przed wysłaniem.'))}</div>`,
+ note:()=>t('Nothing starts by itself until you say so, even if the app asks. Apps do not linger after closing. Crash reports are off and shown in full before sending.','Nic nie uruchamia się samo, dopóki na to nie pozwolisz, nawet jeśli aplikacja prosi. Aplikacje nie wiszą po zamknięciu. Raporty są wyłączone i widać je w całości przed wysłaniem.')},
+{id:'ready',name:()=>t('Ready','Gotowe'),next:()=>t('Start using OchraOS','Zacznij używać OchraOS'),
+ html:()=>`<h1 tabindex="-1">${t('Ready. This is your computer','Gotowe. To Twój komputer')}</h1><ul class="sum">${[[t('Layout','Układ'),layoutName()],[t('Look','Wygląd'),lookName()],[t('Confirming','Potwierdzanie'),confName()],[t('Apps','Aplikacje'),S.apps.length?[...APPS().map(a=>a.slice(0,2)),['affinity','Affinity']].filter(a=>S.apps.includes(a[0])).map(a=>a[1]).join(', '):t('None','Brak')],[t('At startup','Przy starcie'),starters().filter(a=>S.boot.includes(a[0])).map(a=>a[1]).join(', ')||t('Nothing','Nic')]].map(r=>`<li><span>${r[0]}</span><b>${r[1]}</b></li>`).join('')}</ul><h2>${t('Three shortcuts worth knowing','Trzy przydatne skróty')}</h2><ul class="sum"><li><span>Super</span><b>${t('Find an app, file or setting','Znajdź aplikację, plik lub ustawienie')}</b></li><li><span>Super + ← →</span><b>${t('Put a window on half of the screen','Ustaw okno na połowie ekranu')}</b></li><li><span>Super + L</span><b>${t('Lock the screen','Zablokuj ekran')}</b></li></ul>`,
+ note:()=>t('Everything here has its place in Settings, so nothing depends on this one moment. The shortcuts are proposals.','Wszystko stąd ma swoje miejsce w Ustawieniach, więc nic nie zależy od tej jednej chwili. Skróty to propozycje.')}];
+const at=()=>STEPS.findIndex(s=>s.id===S.step);
+
+function draw(keep){
+  const s=STEPS[at()], id=keep&&document.activeElement?.id, top=$('#main').scrollTop; document.documentElement.lang=S.lang; palette(); desktop();
+  $('#win').hidden=!S.open; $('#toast').hidden=S.open; $('#main').innerHTML=s.html();
+  $('#pips').innerHTML=STEPS.map((x,i)=>`<i class="${i<=at()?'on':''} ${i===at()?'now':''}"></i>`).join('');
+  $('#back').textContent=t('Back','Wstecz'); $('#back').hidden=!at(); $('#skip').textContent=t('Skip, keep the defaults','Pomiń, zostaw domyślne'); $('#skip').hidden=S.step!=='hello'; $('#next').textContent=s.next?s.next():t('Next','Dalej');
+  $('#dlabel').textContent=t('Prototype: nothing is installed.','Prototyp: nic się nie instaluje.'); $('#dnote').textContent=t('Why like this?','Dlaczego tak?'); $('#dreset').textContent=t('Start over','Od nowa'); $('#dlang').value=S.lang;
+  $('#djump').setAttribute('aria-label',t('Go to a step','Przejdź do kroku')); $('#djump').innerHTML=STEPS.map(x=>`<option value="${x.id}" ${x===s?'selected':''}>${x.name()}</option>`).join(''); $('#note p').textContent=s.note();
+  if(!S.open){ const n=S.apps.length; $('#toast').innerHTML=`<p>${n?t(`Installing your apps in the background (${n}). You can already work.`,`Instaluję Twoje aplikacje w tle (${n}). Możesz już pracować.`):t('All set. Have fun!','Wszystko gotowe. Miłej zabawy!')}</p><button class="b p" id="reopen">${t('Open Ochra Welcome','Otwórz Ochra Welcome')}</button>`; if(!keep)$('#reopen').focus(); return; }
+  if(keep){ $('#main').scrollTop=top; if(id)document.getElementById(id)?.focus({preventScroll:true}); } else { $('#main').scrollTop=0; $('#main h1').focus({preventScroll:true}); }
+}
+const go=id=>{ S.step=id; S.open=true; tried=false; draw(); };
+// A key alone is not enough: nobody gets past this without a second way in, by the list of steps either.
+const noBackup=()=>S.confirm==='key'&&!S.backup, place=id=>STEPS.findIndex(s=>s.id===id);
+const askBackup=()=>{ go('safe'); setTimeout(()=>{ $('#need').textContent=t('Choose what works when the key is lost.','Wybierz, co zadziała, gdy zgubisz klucz.'); $('#backup-pw').focus(); },30); };
+$('#next').onclick=()=>{ if(noBackup()&&at()>=place('safe'))return askBackup(); if(at()<STEPS.length-1)go(STEPS[at()+1].id); else { S.open=false; draw(); } };
+$('#back').onclick=()=>go(STEPS[at()-1].id);
+$('#skip').onclick=()=>{ if(noBackup())S.confirm='pw'; S.open=false; draw(); };   // a key that is only half set up does not count
+$('#toast').onclick=e=>{ if(e.target.id==='reopen')go('hello'); };
+$('#main').addEventListener('click',e=>{ const b=e.target.closest('[data-try]'); if(b){ tried=b.dataset.try==='1'; draw(true); $('#main [data-try]').focus({preventScroll:true}); } });
+$('#main').addEventListener('change',e=>{ const x=e.target,n=x.name; if(Array.isArray(S[n]))S[n]=x.checked?[...S[n],x.value]:S[n].filter(v=>v!==x.value); else S[n]=x.type==='checkbox'?x.checked:x.value;
+  if(n==='theme'){ const T=THEMES.find(v=>v.id===S.theme); S.accent=T.a; S.mode=T.m; } if(n==='accent')S.theme=''; if(n==='confirm')tried=false; draw(true); });
+$('#dlang').onchange=e=>{ S.lang=e.target.value; draw(true); };
+$('#djump').onchange=e=>noBackup()&&place(e.target.value)>place('safe')?askBackup():go(e.target.value);
+$('#dreset').onclick=()=>{ const l=S.lang; S=fresh(); S.lang=l; tried=false; draw(); };
+$('#dnote').onclick=()=>{ const n=$('#note'); n.hidden=!n.hidden; $('#dnote').setAttribute('aria-expanded',!n.hidden); };
+mq.addEventListener('change',()=>palette()); const themeWatch=new MutationObserver(()=>palette()); themeWatch.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
+const hot=window.claude?.hot; hot?.snapshot?.(()=>S); const start=d=>{ if(d?.step)S={...S,...d}; draw(); }; hot?.ready?hot.ready(start):start(hot?.data);
+}
+</script></body></html>
