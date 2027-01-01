@@ -4,6 +4,7 @@ Short record of what was decided and why. Newest first.
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| 2027-01-01 | An address in the kernel is never an identifier that a program can see; pipes get their inode numbers from a counter (`docs/security.md`) | they were addresses in the kernel's heap: a help for an attack, and no good name either, as the same one comes back. A counter tells only the order. Mixing the address with a secret was the other way, but then the secret has to be kept |
 | 2027-01-01 | Ochra Guard: a program that is looked into (`ptrace`), or has code mapped that is neither its own nor from a signed package, loses its consents until it starts anew (`docs/security.md`) | otherwise every program of the user could use the consents of every other one. The code that is mapped is what the kernel sees in every case; `LD_PRELOAD` is only one way to get it there |
 | 2027-01-01 | "Always" belongs to a package and its signer, outside of packages to path and hash | survives an update, not a swap of the file; programs that one builds oneself ask again after each build |
 | 2027-01-01 | Guard's rules are changed by Guard alone, not by root; while it does not run, new requests are refused. YOLO Mode switches off neither this nor the protection of other programs' processes | else one moment as root, or one crash, would be enough to stay for good |

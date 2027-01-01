@@ -60,6 +60,11 @@ Stage 4, full userspace (in progress).
 - `pread` and `pwrite` on `/dev/zero`, `/dev/null`, `/dev/full` and `/dev/urandom` failed.
 - Keys typed on the serial console got no answer while a lot of output was coming.
 
+### Security
+
+- The inode number of a pipe was an address in the kernel's memory. Every program could read it
+  with `fstat` or in `/proc/<pid>/fd`, which is a help for an attack on the kernel.
+
 ## Stage 3: files and disks — 2026-12-23
 
 Tag `stage-3`.

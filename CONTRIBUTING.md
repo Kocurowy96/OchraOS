@@ -43,6 +43,9 @@ sudo pacman -S --needed qemu-system-x86 edk2-ovmf gcc make nasm mtools curl util
 - A change someone using OchraOS would notice gets a line in `CHANGELOG.md` under
   **Unreleased**, in plain words; security fixes go under **Security**.
 - Every `unsafe` block has a `// SAFETY:` comment.
+- **An address in the kernel is never an identifier that a program can see:** not an inode
+  number, not a name in `/proc`, not a cookie. Use a counter. A new kind of descriptor gets a
+  line in `userspace/tests/addresses.c`, which looks for such addresses.
 - SPDX licence header at the top of every source file.
 
 ## Tests

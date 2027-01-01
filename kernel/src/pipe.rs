@@ -19,7 +19,7 @@ use ochra_frame::mm::frames::{self, Frame};
 use ochra_frame::sync::IrqMutex;
 
 use crate::errno::{EAGAIN, EBADF, EBUSY, EINVAL, ENOMEM, ENOTTY, ENXIO, EPERM, EPIPE, Errno};
-use crate::file::{File, anonymous_metadata, events, flags};
+use crate::file::{File, anonymous_metadata, events, flags, nameless_number};
 use crate::sched::WaitQueue;
 use crate::syscall::write_user;
 use crate::thread;
@@ -45,6 +45,8 @@ pub struct Pipe {
     /// Those who open a FIFO wait here for the other side.
     opened: WaitQueue,
     created: Timestamp,
+    /// One number per pipe, as Linux's pipefs gives each its own inode.
+    inode: u64,
     /// Whose it is (`fstat`): that of the process that made it.
     owner: (u32, u32),
 }
@@ -151,6 +153,7 @@ impl Pipe {
             writable: WaitQueue::new(),
             opened: WaitQueue::new(),
             created: Timestamp::now(),
+            inode: nameless_number(),
             owner: (credentials.effective_user, credentials.effective_group),
         })
     }
@@ -426,9 +429,7 @@ impl File for PipeEnd {
         if let Some(path) = &self.path {
             return path.metadata();
         }
-        // One number per pipe, as Linux's pipefs gives each its own inode.
-        let inode = Arc::as_ptr(&self.pipe) as u64;
-        let mut metadata = anonymous_metadata(mode::FIFO | 0o600, 0, PIPE_DEVICE, inode);
+        let mut metadata = anonymous_metadata(mode::FIFO | 0o600, 0, PIPE_DEVICE, self.pipe.inode);
         (metadata.user, metadata.group) = self.pipe.owner;
         metadata.accessed = self.pipe.created;
         metadata.modified = self.pipe.created;

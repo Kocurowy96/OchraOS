@@ -68,9 +68,13 @@ Security is priority number one.
 - **`/proc` of other processes:** `/proc/<pid>/environ`, `fd/` and `maps` of another process
   are shown only after a check modelled on Linux's `ptrace_may_access` (same user and no
   set-ID transition, or root).
-- **No kernel addresses in `/proc`:** fields that would show them are always 0, as in Linux
-  (`kstkeip`, `kstkesp`, `wchan` in `stat`); nothing in `/proc` or `/sys` reveals where the
-  kernel lies (KASLR).
+- **No kernel addresses for programs:** fields of `/proc` that would show them are always 0, as
+  in Linux (`kstkeip`, `kstkesp`, `wchan` in `stat`); nothing in `/proc` or `/sys` reveals where
+  the kernel lies (KASLR). An address is never an identifier that a program can see either, such
+  as an inode number: it helps an attack on the kernel's heap, and it comes back for something
+  else once the memory is used again. What has no number of its own gets one from a counter, which
+  tells in which order things were made and no more. Pipes did it wrong until 2027-01-01. Now
+  `userspace/tests/addresses.c` looks at one of every kind of descriptor and at all of `/proc`.
 - **Firewall:** at first no service listens externally; nftables compatibility later. The one
   exception is SSH on the server edition: only with a key, never with a password, and not at all
   until there is one. Images contain no password, no key and no host key

@@ -138,6 +138,9 @@ A test that has tried nothing has failed (`CONTRIBUTING.md`, "Tests"): count the
 11. **Language:** every file in the repository is in English. Talk to the owner in Polish.
     - Exception: translations of a user interface (for example in `docs/prototypes/`), next to
       the English text.
+12. **An address in the kernel is never an identifier that a program can see:** not an inode
+    number, not a name in `/proc`, not a cookie. Use a counter. `userspace/tests/addresses.c`
+    looks at every kind of descriptor: a new kind gets a line there.
 
 ## Read more
 

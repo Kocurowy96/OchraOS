@@ -16,7 +16,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use ochra_frame::sync::IrqMutex;
 
@@ -234,6 +234,14 @@ pub fn anonymous_metadata(mode: u32, rdev: u64, device: u64, inode: u64) -> Meta
         rdev,
         ..Metadata::default()
     }
+}
+
+/// An inode number for a file that is in no filesystem but has to be told apart from others (a
+/// pipe). Never its address: no address of the kernel is a name for something that a program can
+/// see (`docs/security.md`). This tells in which order they were made, and nothing else.
+pub fn nameless_number() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The metadata of a file that is not in the tree and has nothing of its own to tell (an epoll, an
