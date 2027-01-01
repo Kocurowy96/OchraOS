@@ -69,6 +69,11 @@ static void stop_and_continue(void) {
     watch_children(0);
     pid_t child = start_waiting_child();
     kill(child, SIGSTOP);
+    // First the signal: once wait4 has told of the stop, Linux knows no status for a signal that is
+    // still on its way, and gives 0.
+    for (int i = 0; i < 5000 && child_signals == 0; i++) {
+        usleep(1000);
+    }
     wait_for("after SIGSTOP", child, WUNTRACED);
     printf("SIGCHLD: %d, code %d, status %d\n", child_signals, last_code, last_status);
     wait_for("reported only once", child, WUNTRACED | WNOHANG);

@@ -2,8 +2,13 @@
 #
 # What pipe_limit_root.c prints on Linux, as root (it must also exit with 0). Lines that
 # start with # at the top are not part of it. CI checks this against the host under sudo.
+SIGINT: changed yes, ended yes, put back yes
+SIGTERM: changed yes, ended yes, put back yes
+SIGKILL: changed yes, ended yes, put back yes
+a crash: changed yes, ended yes, put back yes
 root sets the limits: yes
 they are set: yes
+large ones up to the soft limit, to the page: yes
 first large ones, up to the soft limit: yes
 then small ones, up to the hard limit: yes
 then errno 23
@@ -41,12 +46,12 @@ never above the hard limit: yes
 and all of it was taken: yes
 the last place has one at a time: yes
 all room after that: yes
-root has no limits, large pipes: 30
+root has no limits, large pipes: 1200
 they stay large: yes
 but the user cannot make them larger: -1 errno 1
 smaller, yes: 4096
 its pipes do not count for the user who has them: yes
-a set-user-ID program of root has no limits either: 30
+a set-user-ID program of root has no limits either: 1200
 but it counts for the user who started it: yes
 0 is no limit: yes
 put back: yes

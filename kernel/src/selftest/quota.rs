@@ -21,10 +21,12 @@ static DONE: AtomicU32 = AtomicU32::new(0);
 
 pub fn spawn_tasks() {
     fn contend() -> ! {
-        let more_than_half = quota::hard() / 2 + 1;
+        // Not the limit that root can set: a program that is tested meanwhile does that.
+        let limit = Limit::Pages(1000);
+        let more_than_half = 501;
         let mut share = Share::new(USER);
         for round in 0..ROUNDS {
-            if share.set(more_than_half, Limit::Hard) {
+            if share.set(more_than_half, limit) {
                 assert_eq!(
                     INSIDE.fetch_add(1, Ordering::SeqCst),
                     0,

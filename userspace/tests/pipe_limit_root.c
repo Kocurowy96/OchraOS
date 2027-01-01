@@ -8,6 +8,10 @@
 // pipe_limit_root.expected, which CI checks against the host Linux run under sudo. The users
 // (4001, 4002) are nobody. The two kernels do not count alike (Linux 16 pages for 64 KiB, OchraOS
 // 17, as the bytes may begin in the middle of one), so the numbers are checked and not printed.
+//
+// The limits are settings of the whole machine, and in CI others live there as well: its agent, as
+// an ordinary user, would get no pipes with a low limit. So both are higher than Linux's own soft
+// limit (16384 pages), which takes the user of the test a thousand pipes, and nobody else notices.
 
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -18,6 +22,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -26,11 +31,13 @@
 #include "common.h"
 
 #define USER 4001
-#define SOFT 200
-#define HARD 400
+// Both kernels have a few pages left at the soft limit then, and none at the hard one.
+#define SOFT 16520
+#define HARD (SOFT + 200)
 #define LARGE 65536
 #define SMALL 8192
-#define MOST 300
+// More than all that fit, also when each is a small one above the soft limit.
+#define MOST 1200
 
 static const char *const settings[] = {"/proc/sys/fs/pipe-user-pages-soft",
                                        "/proc/sys/fs/pipe-user-pages-hard"};
@@ -69,6 +76,9 @@ static int size_of(const int ends[2]) {
 
 static int pipes[MOST][2];
 
+// How many pages each pipe counts more than it holds: 0 on Linux, 1 on OchraOS.
+static int extra;
+
 // As many pipes as there may be, or only until the first small one. Returns how many.
 static int take(int until_small) {
     int count = 0;
@@ -100,7 +110,18 @@ static int room(void) {
 
 // As many as there may be next to the one that the user has all the time (see `keep_one`).
 static int is_all(int large) {
-    return (large + 1) * 16 <= SOFT && (large + 2) * 17 > SOFT;
+    return large + 1 == SOFT / (16 + extra);
+}
+
+// Which of the two counts there are, from how many fit: 1 or 2, or 0 for neither.
+static int find_extra(void) {
+    int large = room();
+    for (extra = 0; extra < 2; extra++) {
+        if (is_all(large)) {
+            return extra + 1;
+        }
+    }
+    return 0;
 }
 
 static int has_all_room(void) {
@@ -125,9 +146,9 @@ static int counts(void) {
         in_order &= size == SMALL || small == 0;
     }
     check("first large ones, up to the soft limit", in_order && is_all(large));
+    int pages = (large + 1) * (16 + extra) + small * (2 + extra);
     check("then small ones, up to the hard limit",
-          large + small == count && (large + 1) * 16 + small * 2 <= HARD &&
-              (large + 1) * 17 + (small + 1) * 3 > HARD);
+          large + small == count && pages <= HARD && pages + 2 + extra > HARD);
     printf("then errno %d\n", error);
     int fifo = open("/tmp/pipe-limit-fifo", O_RDWR);
     report("a FIFO that nobody has open", fifo);
@@ -251,7 +272,8 @@ static void hold(int how, int ready, int go) {
     int count = take(0);
     for (int i = 0; i < count; i++) {
         fcntl(pipes[i][1], F_SETFL, O_NONBLOCK);
-        while (write(pipes[i][1], page, sizeof page) > 0) {
+        // Not all of them: 64 MiB are much for a small machine.
+        while ((i < 20 || i >= count - 20) && write(pipes[i][1], page, sizeof page) > 0) {
         }
         if (how == STARTS_A_PROGRAM) {
             fcntl(pipes[i][0], F_SETFD, FD_CLOEXEC);
@@ -410,8 +432,8 @@ static int at_once(void) {
         most = *pages + 48 > most ? *pages + 48 : most;
     }
     check("never above the hard limit", most <= HARD);
-    // A small one is 2 pages of 3 here, so two thirds are the least.
-    check("and all of it was taken", least > HARD * 3 / 5);
+    // (Of 17 pages, a pipe can use 16.)
+    check("and all of it was taken", least > HARD * 9 / 10);
     return 0;
 }
 
@@ -483,7 +505,7 @@ static pid_t keep_one(void) {
 // As a set-user-ID program of root that the user has started.
 static int for_another(void) {
     int large = 0;
-    for (int i = 0; i < 30; i++) {
+    for (int i = 0; i < MOST; i++) {
         large += pipe(pipes[i]) == 0 && size_of(pipes[i]) == LARGE;
     }
     report("a set-user-ID program of root has no limits either", large);
@@ -502,54 +524,173 @@ static int set_user_id(void) {
     return setresuid(USER, 0, 0) == 0 && for_another();
 }
 
+static void all_tests(void) {
+    alarm(15);
+    check("root sets the limits", set(settings[0], SOFT) && set(settings[1], HARD));
+    check("they are set", get(settings[0]) == SOFT && get(settings[1]) == HARD);
+    pid_t keeper = keep_one();
+    extra = as(USER, find_extra) - 1;
+    check("large ones up to the soft limit, to the page", extra >= 0);
+    as(USER, counts);
+    as(USER, sizes);
+    as(USER, polls);
+    as(USER, whole_pages);
+
+    lets_go("close", CLOSES);
+    lets_go("exit", EXITS);
+    lets_go("killed", IS_KILLED);
+    lets_go("execve", STARTS_A_PROGRAM);
+    lets_go("inherited", GIVES_IT_TO_A_CHILD);
+    check("all room after what failed", as(USER, failures));
+    as(USER, at_once);
+    as(USER, last_place);
+    check("all room after that", as(USER, has_all_room));
+
+    // So many are more than the hard limit.
+    int large = 0;
+    for (int i = 0; i < MOST; i++) {
+        large += pipe(pipes[i]) == 0 && size_of(pipes[i]) == LARGE;
+    }
+    report("root has no limits, large pipes", large);
+    check("its pipes do not count for the user who has them", as(USER, of_root));
+    give_back(MOST);
+    check("but it counts for the user who started it", as(0, set_user_id));
+    set(settings[0], 0);
+    set(settings[1], 0);
+    check("0 is no limit", as(USER, room) == (MOST & 255));
+    kill(keeper, SIGKILL);
+}
+
+// The program that changes the settings, for the one that puts them back.
+static volatile pid_t worker;
+
+static void stop_worker(int signal) {
+    (void)signal;
+    if (worker > 0) {
+        kill(-worker, SIGKILL);
+    }
+}
+
+// Runs `work`, which may change the settings, and puts them back whichever way it ends. They are
+// those of the whole machine, maybe somebody's own, so that must not depend on this program being
+// alive: a second one waits for the end, in a session of its own, where a Ctrl+C does not reach
+// it, and the kernel tells it when the first one is gone, by SIGKILL as well. (Who kills the second
+// one in that way has to put them back by hand.) Returns its ID; it ends with 0 if all went well.
+static pid_t start_guarded(void (*work)(void)) {
+    fflush(stdout);
+    pid_t starter = getpid(), guard = fork();
+    if (guard != 0) {
+        return guard;
+    }
+    setsid();
+    signal(SIGINT, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGQUIT, SIG_IGN);
+    sigset_t term, before;
+    sigemptyset(&term);
+    sigaddset(&term, SIGTERM);
+    sigprocmask(SIG_BLOCK, &term, &before);
+    signal(SIGTERM, stop_worker);
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    if (getppid() != starter) {
+        // Gone already, and nothing is changed yet.
+        _exit(1);
+    }
+    long soft = get(settings[0]), hard = get(settings[1]);
+    worker = fork();
+    if (worker == 0) {
+        // A group for it and all that it starts.
+        setpgid(0, 0);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        sigprocmask(SIG_SETMASK, &before, NULL);
+        work();
+        fflush(stdout);
+        _exit(0);
+    }
+    setpgid(worker, worker);
+    sigprocmask(SIG_SETMASK, &before, NULL);
+    // Not collected at once: until then the number of the group is nobody else's.
+    siginfo_t end;
+    while (waitid(P_PID, worker, &end, WEXITED | WNOWAIT) < 0 && errno == EINTR) {
+    }
+    stop_worker(0);
+    pid_t ended = worker;
+    worker = 0;
+    int status = 1;
+    waitpid(ended, &status, 0);
+    int back = set(settings[0], soft) && set(settings[1], hard) && get(settings[0]) == soft &&
+               get(settings[1]) == hard;
+    _exit(!back || status != 0);
+}
+
+static int told[2];
+
+static void change_and_wait(void) {
+    set(settings[0], SOFT);
+    set(settings[1], HARD);
+    write(told[1], "x", 1);
+    pause();
+}
+
+static void change_and_crash(void) {
+    set(settings[0], SOFT);
+    set(settings[1], HARD);
+    write(told[1], "x", 1);
+    kill(getpid(), SIGKILL);
+}
+
+// Ends a program like this one in the middle, by `signal` or because its work crashes.
+static void interrupted(const char *how, int signal) {
+    long soft = get(settings[0]), hard = get(settings[1]);
+    pipe(told);
+    fflush(stdout);
+    pid_t program = fork();
+    if (program == 0) {
+        waitpid(start_guarded(signal ? change_and_wait : change_and_crash), NULL, 0);
+        _exit(0);
+    }
+    close(told[1]);
+    char byte;
+    int changed = read(told[0], &byte, 1) == 1 &&
+                  (!signal || (get(settings[0]) == SOFT && get(settings[1]) == HARD));
+    if (signal) {
+        kill(program, signal);
+    }
+    int status;
+    waitpid(program, &status, 0);
+    int ended = signal ? WIFSIGNALED(status) && WTERMSIG(status) == signal : status == 0;
+    // Everybody has the other end, and the one who puts the settings back is the last to go.
+    int all_gone = read(told[0], &byte, 1) == 0;
+    close(told[0]);
+    printf("%s: changed %s, ended %s, put back %s\n", how, changed ? "yes" : "no",
+           ended && all_gone ? "yes" : "no",
+           get(settings[0]) == soft && get(settings[1]) == hard ? "yes" : "no");
+}
+
 int main(void) {
     alarm(20);
     long soft = get(settings[0]), hard = get(settings[1]);
+    interrupted("SIGINT", SIGINT);
+    interrupted("SIGTERM", SIGTERM);
+    interrupted("SIGKILL", SIGKILL);
+    interrupted("a crash", 0);
     unlink("/tmp/pipe-limit-fifo");
     mkfifo("/tmp/pipe-limit-fifo", 0666);
     chmod("/tmp/pipe-limit-fifo", 0666);
-    fflush(stdout);
-    // In a child: the settings are put back whatever happens in it.
-    pid_t child = fork();
-    if (child == 0) {
-        alarm(15);
-        check("root sets the limits", set(settings[0], SOFT) && set(settings[1], HARD));
-        check("they are set", get(settings[0]) == SOFT && get(settings[1]) == HARD);
-        pid_t keeper = keep_one();
-        as(USER, counts);
-        as(USER, sizes);
-        as(USER, polls);
-        as(USER, whole_pages);
-
-        lets_go("close", CLOSES);
-        lets_go("exit", EXITS);
-        lets_go("killed", IS_KILLED);
-        lets_go("execve", STARTS_A_PROGRAM);
-        lets_go("inherited", GIVES_IT_TO_A_CHILD);
-        check("all room after what failed", as(USER, failures));
-        as(USER, at_once);
-        as(USER, last_place);
-        check("all room after that", as(USER, has_all_room));
-
-        // 30 of them are more than the hard limit.
-        int large = 0;
-        for (int i = 0; i < 30; i++) {
-            large += pipe(pipes[i]) == 0 && size_of(pipes[i]) == LARGE;
-        }
-        report("root has no limits, large pipes", large);
-        check("its pipes do not count for the user who has them", as(USER, of_root));
-        give_back(30);
-        check("but it counts for the user who started it", as(0, set_user_id));
-        set(settings[0], 0);
-        set(settings[1], 0);
-        check("0 is no limit", as(USER, room) == (MOST & 255));
-        kill(keeper, SIGKILL);
-        exit(0);
+    struct rlimit descriptors;
+    getrlimit(RLIMIT_NOFILE, &descriptors);
+    // For the pipes of root and those of the user, in one program.
+    descriptors.rlim_cur = 4 * MOST + 100;
+    if (descriptors.rlim_max < descriptors.rlim_cur) {
+        descriptors.rlim_max = descriptors.rlim_cur;
     }
-    int status;
-    waitpid(child, &status, 0);
-    check("put back", set(settings[0], soft) && set(settings[1], hard) &&
-                          get(settings[0]) == soft && get(settings[1]) == hard);
+    setrlimit(RLIMIT_NOFILE, &descriptors);
+    int status = 1;
+    waitpid(start_guarded(all_tests), &status, 0);
+    check("put back", get(settings[0]) == soft && get(settings[1]) == hard);
     unlink("/tmp/pipe-limit-fifo");
     return status != 0;
 }

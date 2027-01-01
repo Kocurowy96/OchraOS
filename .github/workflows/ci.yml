@@ -117,10 +117,11 @@ jobs:
         env:
           OCHRA_ROOT_ON_HOST: sudo
       # Once more, in a step of its own: the machine has stood still in the step above, and then
-      # what that had printed was lost (journal/2026-12-30.md).
+      # what that had printed was lost (journal/2026-12-30.md). In bytes, as one line can be very
+      # long, and the machine stood still over that as well (journal/2027-01-01.md).
       - name: Why it failed, and what ran on the host
         if: failure()
-        run: tail -n 200 build/test-error.log build/test-host.log || true
+        run: tail -c 30000 build/test-error.log build/test-host.log || true
       - name: Upload the logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

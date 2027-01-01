@@ -41,6 +41,9 @@ pub enum Limit {
     Hard,
     /// For root, and for giving back.
     None,
+    /// So many pages. For the self-test: the others can change while it runs.
+    #[cfg(feature = "selftest")]
+    Pages(u64),
 }
 
 /// A limit that root can set, in pages; 0 for none.
@@ -97,6 +100,8 @@ impl Limit {
             Self::Soft => SOFT.allows(pages) && HARD.allows(pages),
             Self::Hard => HARD.allows(pages),
             Self::None => true,
+            #[cfg(feature = "selftest")]
+            Self::Pages(most) => pages <= most,
         }
     }
 }

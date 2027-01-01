@@ -192,7 +192,7 @@ static void errors(void) {
     report("an unaligned address", (long)remap(area + 1, PAGE, PAGE, MREMAP_MAYMOVE, NULL));
     report("an unaligned new address", (long)remap(area, PAGE, PAGE, fixed, target + 1));
     report("onto itself", (long)remap(area, 2 * PAGE, 2 * PAGE, fixed, area + PAGE));
-    report("a new address too high", (long)remap(area, PAGE, PAGE, fixed, (void *)(1L << 47)));
+    report("a new address too high", (long)remap(area, PAGE, PAGE, fixed, (void *)first_address_too_high()));
     report("a huge new length", (long)remap(area, PAGE, 1L << 62, MREMAP_MAYMOVE, NULL));
     check("nothing changed", holds(area, 4) && holds(target, 4));
     munmap(target, 4 * PAGE);

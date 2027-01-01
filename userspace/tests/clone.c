@@ -69,7 +69,7 @@ static void bad_arguments(void) {
     refused("clone3: CLONE_DETACHED", use, sizeof use);
     use = thread;
     use.flags |= CLONE_SETTLS;
-    use.tls = 0x800000000000;
+    use.tls = first_address_too_high();
     refused("clone3: a thread pointer in the kernel", use, sizeof use);
 
     // A program that is newer than the kernel: fine as long as it asks for nothing new.

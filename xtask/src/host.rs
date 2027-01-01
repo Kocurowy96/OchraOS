@@ -4,7 +4,7 @@
 //!
 //! In CI the whole machine sometimes stood still in this step, for up to 24 minutes, and what
 //! xtask had printed was lost with the log of the step. So everything here has a time limit, and
-//! nothing waits for a program that does not end even when it is killed (one that waits for the
+//! one for its output, and nothing waits for a program that does not end even when it is killed (one that waits for the
 //! disk does not, until the disk answers). A log of its own, `build/test-host.log`, says what ran
 //! and what the machine was busy with; CI keeps it whatever happens.
 
@@ -21,6 +21,10 @@ use crate::{Result, build_dir, userspace};
 /// How long a test program may take. All are done in a few seconds, even on a slow host; without
 /// a limit, one that hangs there would keep CI busy for hours and say nothing.
 const PROGRAM_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How much it may write. The most so far are 27 KiB. One that had lost its way wrote 1.4 GB in its
+/// 60 seconds, and CI stood still over the error that quoted it.
+const MOST_OUTPUT: usize = 1 << 20;
 
 /// How long the disk may take to write what the boots have left.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(180);
@@ -57,7 +61,7 @@ impl Host {
             written,
             started: Instant::now(),
         };
-        host.note("before the first program");
+        host.note(&format!("before the first program, on {}", processor()));
         host.note_machine("");
         Ok(host)
     }
@@ -131,6 +135,7 @@ impl Host {
 
         let deadline = Instant::now() + limit;
         let mut output = Vec::new();
+        let mut errors = 0;
         let mut open = true;
         let status = loop {
             // Its output ends before it does; then only the end is left to wait for.
@@ -142,7 +147,10 @@ impl Host {
             let wait = deadline.saturating_duration_since(asked).min(tick);
             if open {
                 match receiver.recv_timeout(wait) {
-                    Ok((true, bytes)) => std::io::stderr().write_all(&bytes)?,
+                    Ok((true, bytes)) => {
+                        errors += bytes.len();
+                        std::io::stderr().write_all(&bytes)?;
+                    }
                     Ok((false, bytes)) => output.extend(bytes),
                     // The program and all it started have ended, or at least closed their output.
                     Err(RecvTimeoutError::Disconnected) => open = false,
@@ -157,9 +165,14 @@ impl Host {
             } else {
                 std::thread::sleep(wait);
             }
-            if Instant::now() >= deadline {
-                return Err(self.give_up(name, &mut child, sudo, &output).into());
-            }
+            let why = if output.len().max(errors) > MOST_OUTPUT {
+                "writes without an end"
+            } else if Instant::now() >= deadline {
+                "hangs"
+            } else {
+                continue;
+            };
+            return Err(self.give_up(name, why, &mut child, sudo, &output).into());
         };
         Ok(Outcome {
             ending: ending(status),
@@ -167,9 +180,15 @@ impl Host {
         })
     }
 
-    /// Kills a program whose time is up, but does not wait for its end for long. Returns what to
-    /// report.
-    fn give_up(&self, name: &str, child: &mut Child, sudo: bool, output: &[u8]) -> String {
+    /// Kills a program that has no end, but does not wait for that for long. Returns what to report.
+    fn give_up(
+        &self,
+        name: &str,
+        why: &str,
+        child: &mut Child,
+        sudo: bool,
+        output: &[u8],
+    ) -> String {
         let before = place_of(child);
         if sudo {
             // It is root's. (What it started may stay; the error is what matters.)
@@ -192,8 +211,8 @@ impl Host {
             false => format!("SIGKILL does not end it: {}", place_of(child)),
         };
         let problem = format!(
-            "{name} hangs on the host ({before}; {after}), after it wrote {:?}",
-            String::from_utf8_lossy(output)
+            "{name} {why} on the host ({before}; {after}), after it wrote {}",
+            quoted(output)
         );
         self.note(&problem);
         self.note_machine("");
@@ -209,6 +228,22 @@ impl Drop for Host {
         drop(std::mem::replace(&mut self.lines, closed));
         let _ = self.written.recv_timeout(LAST_WAIT);
     }
+}
+
+/// `output` for an error: the beginning and the end, if it is long.
+fn quoted(output: &[u8]) -> String {
+    const FIRST: usize = 4000;
+    const LAST: usize = 1000;
+    let text = |bytes| format!("{:?}", String::from_utf8_lossy(bytes));
+    if output.len() <= FIRST + LAST {
+        return text(output);
+    }
+    format!(
+        "{} bytes: {} … {}",
+        output.len(),
+        text(&output[..FIRST]),
+        text(&output[output.len() - LAST..])
+    )
 }
 
 /// Reads one of the outputs on a thread of its own, so that the main one can wait with a limit.
@@ -246,6 +281,20 @@ fn place_of(child: &Child) -> String {
     let state = status.lines().find_map(|line| line.strip_prefix("State:"));
     let place = read(&format!("/proc/{id}/wchan"));
     format!("is {} at {place}", state.unwrap_or("gone").trim())
+}
+
+/// What the processor is, and whether it has five levels of page tables: then programs on Linux can
+/// have addresses above 2^47. The machines of CI are not all the same.
+fn processor() -> String {
+    let all = read("/proc/cpuinfo");
+    let field = |name: &str| {
+        let line = all.lines().find(|line| line.starts_with(name));
+        line.and_then(|line| line.split_once(": "))
+            .map_or("?", |(_, value)| value)
+    };
+    let five = field("flags").split(' ').any(|flag| flag == "la57");
+    let levels = if five { "five" } else { "four" };
+    format!("{}, {levels} levels of page tables", field("model name"))
 }
 
 /// What the machine is busy with, in one line: memory, data that has yet to go to the disk, the
@@ -328,6 +377,22 @@ mod tests {
         );
         let outcome = host.watch("b", shell("kill -9 $$"), false, limit).unwrap();
         assert_eq!(outcome.ending, "signal 9");
+    }
+
+    #[test]
+    fn output_without_an_end_is_cut() {
+        for script in ["exec yes ochra", "echo first; exec yes ochra >&2"] {
+            let (host, _log) = host();
+            let started = Instant::now();
+            let result = host.watch("/tests/yes", shell(script), false, Duration::from_secs(60));
+            let error = result.err().expect("it has no end").to_string();
+            assert!(
+                error.starts_with("/tests/yes writes without an end on the host"),
+                "{error}"
+            );
+            assert!(error.len() < 10_000, "{} bytes", error.len());
+            assert!(started.elapsed() < Duration::from_secs(20));
+        }
     }
 
     #[test]
