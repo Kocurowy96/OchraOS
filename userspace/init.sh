@@ -111,6 +111,9 @@ cd /
 # Numbers of processes that are used again. (It checks its own results, and leaves pid_max as it was.)
 /checks/numbers
 
+# What a user may keep in sockets. (The same: it leaves the limits as they were.)
+/checks/sockets
+
 # Disks, when the test disks of `cargo xtask` are there: the partitions the kernel found, the
 # block device files (/checks/blockdev checks its own results), the ext4 and EROFS
 # filesystems on them mounted (/checks/ext4 and /checks/erofs, the same), and the pattern partition of every test disk (NVMe and

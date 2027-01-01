@@ -157,6 +157,7 @@ A test that has tried nothing has failed (`CONTRIBUTING.md`, "Tests"): count the
   `ochra-oomd`, ideas from macOS (plan)
 - `docs/events.md` — wait queues, `epoll`, `eventfd`, `timerfd`: who frees a watch, lock order,
   limits
+- `docs/sockets.md` — pairs of sockets: the three kinds, limits, what is refused until stage 5
 - `docs/processes.md` — starting programs, futexes, signals, timers, CPU time, limits
 - `docs/decisions.md` — log of design decisions
 - `CONTRIBUTING.md` — DCO, AI-assisted contributions, code style

@@ -608,9 +608,9 @@ impl Listing for Descriptors {
     }
 }
 
-/// What a descriptor's link shows: the file's path, `pipe:[inode]` for a pipe, what it is for
-/// one that is nowhere in the tree, or the terminal's node for a terminal opened without a path
-/// (init's console).
+/// What a descriptor's link shows: the file's path, `pipe:[inode]` for a pipe (and the same
+/// for a socket), what it is for one that is nowhere in the tree, or the terminal's node for a
+/// terminal opened without a path (init's console).
 fn describe(file: &dyn File) -> String {
     if let Some(path) = file.path() {
         return path.shown_name();
@@ -618,6 +618,9 @@ fn describe(file: &dyn File) -> String {
     let metadata = file.stat();
     if file.pipe().is_some() {
         return format!("pipe:[{}]", metadata.inode);
+    }
+    if file.socket().is_some() {
+        return format!("socket:[{}]", metadata.inode);
     }
     if let Some(label) = file.label() {
         return format!("anon_inode:{label}");

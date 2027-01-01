@@ -12,6 +12,7 @@ and the system calls in `kernel/src/syscall/{poll,events}.rs`.
 | `epoll` | the kernel remembers the files, and looks only at those where something happened |
 | `eventfd` | a counter as a file: "there is something to do", between threads or processes |
 | `timerfd` | a timer as a file |
+| `socketpair` | two files that are connected to each other (`docs/sockets.md`) |
 | `pidfd` | a process as a file, which is ready when the process has ended (`docs/processes.md`) |
 
 Every file that can be waited for has one or more **wait queues** and a function `poll`, which

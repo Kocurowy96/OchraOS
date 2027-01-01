@@ -2,14 +2,20 @@
 
 //! How much of the kernel's memory a user may fill with what nobody has read yet.
 //!
-//! What waits in a pipe is in the kernel's memory, not in that of a program. So nobody is killed
+//! What waits in a pipe or a socket is in the kernel's memory, not in that of a program. So nobody is killed
 //! for it when memory runs out, and without a limit one program could leave nothing for all the
 //! others. Linux has two limits for it, and so has OchraOS:
 //!
-//! - Above the **soft** one ([`Limit::Soft`]) everything goes on, but new pipes are small.
-//! - Above the **hard** one ([`Limit::Hard`]) there are no new pipes. On Linux it is off at first.
-//!   Here it is on: a user can have so many processes, each with so many descriptors, that the
-//!   small pipes alone would take all the memory.
+//! - Above the **soft** one ([`Limit::Soft`]) everything goes on, but new pipes are small, and
+//!   only a little waits in each socket.
+//! - Above the **hard** one ([`Limit::Hard`]) there are no new pipes and sockets, and nothing more
+//!   goes into those there are. On Linux it is off at first. Here it is on: a user can have so
+//!   many processes, each with so many descriptors, that the little alone would take all the
+//!   memory.
+//!
+//! Linux has them only for pipes. Here both count together. A pipe counts as much as it can hold,
+//! as on Linux, and it stays as it was made. A socket counts what is in it: there are many more of
+//! them, and most are empty.
 //!
 //! Root has no limits. What a pipe takes counts for the user who made it, for as long as it is
 //! there: whoever writes to it, whoever has it by now (`fork`), and whoever its maker has become
@@ -22,7 +28,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use log::warn;
 use ochra_frame::mm::FRAME_SIZE;
@@ -30,8 +36,9 @@ use ochra_frame::mm::frames;
 use ochra_frame::sync::IrqMutex;
 
 use crate::errno::Errno;
-use crate::file::OpenFile;
+use crate::file::{OpenFile, events};
 use crate::process::{self, Process};
+use crate::sched::WaitQueue;
 use crate::time::{self, NANOSECONDS_PER_SECOND};
 
 /// How far a user may go.
@@ -113,6 +120,13 @@ pub fn soft() -> u64 {
 
 pub fn set_soft(pages: u64) -> Result<(), Errno> {
     SOFT.set(pages);
+    // Who waits is not to wait for a limit that is no longer there.
+    for account in Account::all() {
+        let pages = account.pages.lock();
+        account.judge(*pages);
+        drop(pages);
+        account.tell();
+    }
     Ok(())
 }
 
@@ -127,9 +141,16 @@ pub fn set_hard(pages: u64) -> Result<(), Errno> {
 }
 
 /// What one user has. It is there as long as there is a [`Share`] in it.
-struct Account {
+pub struct Account {
     user: u32,
     pages: IrqMutex<u64>,
+    /// It is above the soft limit, or was and is not yet well below. Changes under the lock of
+    /// `pages`.
+    tight: AtomicBool,
+    /// That has ended, and those in `relieved` do not know it yet.
+    news: AtomicBool,
+    /// Those who wait for room in a socket. It may come from any other one of the same user.
+    relieved: WaitQueue,
 }
 
 static ACCOUNTS: IrqMutex<BTreeMap<u32, Weak<Account>>> = IrqMutex::new(BTreeMap::new());
@@ -143,9 +164,45 @@ impl Account {
         let account = Arc::new(Self {
             user,
             pages: IrqMutex::new(0),
+            tight: AtomicBool::new(false),
+            news: AtomicBool::new(false),
+            relieved: WaitQueue::new(),
         });
         accounts.insert(user, Arc::downgrade(&account));
         account
+    }
+
+    pub fn user(&self) -> u32 {
+        self.user
+    }
+
+    /// Everybody's.
+    fn all() -> Vec<Arc<Self>> {
+        // They go outside the lock: the last reference may be among them by then.
+        ACCOUNTS.lock().values().filter_map(Weak::upgrade).collect()
+    }
+
+    /// For whoever has just changed `pages`, and still has the lock. It ends only at three
+    /// quarters of the limit: everybody who waits is woken then, and that must not happen for
+    /// every message when a user is just at the limit.
+    fn judge(&self, pages: u64) {
+        let was = self.tight.load(Ordering::Relaxed);
+        let soft = SOFT.get();
+        let most = if was { soft / 4 * 3 } else { soft };
+        let is = soft != 0 && pages > most;
+        self.tight.store(is, Ordering::Relaxed);
+        if was && !is {
+            self.news.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Tells those who wait for room in a socket, if there is some again. [`Share::set`] cannot do
+    /// it: its caller has the lock of a file, and nobody wakes others under one
+    /// (`docs/events.md`, "Locks"). So this is for after it, wherever less may count than before.
+    pub fn tell(&self) {
+        if self.news.load(Ordering::Relaxed) && self.news.swap(false, Ordering::Relaxed) {
+            self.relieved.wake_for(events::WRITABLE);
+        }
     }
 }
 
@@ -190,22 +247,39 @@ impl Share {
         }
         *all = changed;
         self.pages = pages;
+        self.account.judge(changed);
         true
     }
 
-    /// For [`File::kept`](crate::file::File::kept), by the pipe at address `pipe`.
-    pub fn kept(&self, pipe: usize) -> Kept {
+    /// For [`File::kept`](crate::file::File::kept), by the pipe or pair at address `what`.
+    pub fn kept(&self, what: usize) -> Kept {
         Kept {
             user: self.account.user,
             pages: self.pages,
-            pipe,
+            what,
         }
+    }
+
+    /// Whether the user has too much for more than a little in each socket.
+    pub fn is_tight(&self) -> bool {
+        self.account.tight.load(Ordering::Relaxed)
+    }
+
+    /// Who waits here hears when that ends.
+    pub fn relieved(&self) -> &WaitQueue {
+        &self.account.relieved
+    }
+
+    /// For [`Account::tell`].
+    pub fn account(&self) -> &Arc<Account> {
+        &self.account
     }
 }
 
 impl Drop for Share {
     fn drop(&mut self) {
         self.set(0, Limit::None);
+        self.account.tell();
     }
 }
 
@@ -213,8 +287,8 @@ impl Drop for Share {
 pub struct Kept {
     pub user: u32,
     pub pages: u64,
-    /// The same for both ends of a pipe, and different for each pipe.
-    pub pipe: usize,
+    /// The same for both ends of a pipe or a pair of sockets, and different for each of them.
+    pub what: usize,
 }
 
 /// Says in the log that `user` is at the hard limit, and which program has the most of it: at most
@@ -244,13 +318,14 @@ pub fn tell_limit(user: u32) {
         .max_by_key(|(pages, _)| *pages);
     match most {
         Some((pages, process)) if pages > 0 => warn!(
-            "user {user} is at the limit for pipes, {all} kB: {} has the most, {} kB (process {})",
+            "user {user} is at the limit for pipes and sockets, {all} kB: {} has the most, {} kB \
+             (process {})",
             process.name_for_log(),
             kilobytes(pages),
             process.id,
         ),
         // Whoever had them has ended meanwhile.
-        _ => warn!("user {user} is at the limit for pipes, {all} kB"),
+        _ => warn!("user {user} is at the limit for pipes and sockets, {all} kB"),
     }
 }
 
@@ -263,14 +338,14 @@ fn kept_by(process: &Process, user: u32) -> u64 {
         .descriptors()
         .map(|(_, descriptor)| descriptor.file.clone())
         .collect();
-    // Both ends, and every copy of them, are one pipe.
-    let pipes: BTreeMap<usize, u64> = files
+    // Both ends, and every copy of them, are one pipe or one pair.
+    let all: BTreeMap<usize, u64> = files
         .iter()
         .filter_map(|file| file.file.kept())
         .filter(|kept| kept.user == user)
-        .map(|kept| (kept.pipe, kept.pages))
+        .map(|kept| (kept.what, kept.pages))
         .collect();
-    pipes.values().sum()
+    all.values().sum()
 }
 
 /// How many pages count for `user`.
@@ -282,9 +357,7 @@ pub fn pages_of(user: u32) -> u64 {
 /// The user with the most, and how many pages that is. For the log when memory runs out; who is
 /// to answer for it comes with the OOM killer (stage 4, P5).
 pub fn largest() -> Option<(u32, u64)> {
-    // They go outside the lock: the last reference may be among them by then.
-    let accounts: Vec<Arc<Account>> = ACCOUNTS.lock().values().filter_map(Weak::upgrade).collect();
-    accounts
+    Account::all()
         .iter()
         .map(|account| (account.user, *account.pages.lock()))
         .max_by_key(|(_, pages)| *pages)

@@ -53,8 +53,21 @@ pub const EBADMSG: Errno = 74;
 pub const EOVERFLOW: Errno = 75;
 /// The interpreter of a program (`ld.so`) is not a proper ELF file.
 pub const ELIBBAD: Errno = 80;
+/// The descriptor is not a socket.
+pub const ENOTSOCK: Errno = 88;
+pub const EMSGSIZE: Errno = 90;
+/// A socket has no such option.
+pub const ENOPROTOOPT: Errno = 92;
+pub const EPROTONOSUPPORT: Errno = 93;
+pub const ESOCKTNOSUPPORT: Errno = 94;
 pub const EOPNOTSUPP: Errno = 95;
+pub const EAFNOSUPPORT: Errno = 97;
+pub const ECONNRESET: Errno = 104;
+pub const ENOBUFS: Errno = 105;
+pub const EISCONN: Errno = 106;
+pub const ENOTCONN: Errno = 107;
 pub const ETIMEDOUT: Errno = 110;
+pub const ECONNREFUSED: Errno = 111;
 /// A directory entry names an inode that is no longer in use.
 pub const ESTALE: Errno = 116;
 /// A structure on the disk is corrupted (Linux's `EFSCORRUPTED`).

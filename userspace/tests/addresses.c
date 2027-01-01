@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
@@ -165,6 +166,12 @@ int main(void) {
     }
     look_at("a pipe, to read", pipes[0]);
     look_at("a pipe, to write", pipes[1]);
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) < 0) {
+        return 1;
+    }
+    look_at("a socket", sockets[0]);
+    look_at("the other end", sockets[1]);
     look_at("an eventfd", eventfd(0, 0));
     look_at("a timerfd", timerfd_create(CLOCK_MONOTONIC, 0));
     look_at("an epoll", epoll_create1(0));

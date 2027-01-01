@@ -3,17 +3,19 @@
 //! File descriptor syscalls: seeking, directory listings, closing, duplicating, pipes, and
 //! what else is done to an open file. Reading and writing are in `transfer.rs`.
 
+use alloc::sync::Arc;
+
 use log::debug;
 
 use super::transfer::{MAX_TRANSFER, with_signal};
 use super::{SyscallResult, current, current_thread, read_user, write_user};
 use crate::errno::{EBADF, EINVAL, EISDIR, ENODEV, ENOTTY, EOPNOTSUPP, ESPIPE, Errno};
-use crate::file::{Descriptor, OpenFile, flags};
+use crate::file::{Descriptor, File, OpenFile, flags};
 use crate::limits::{self, Resource};
 use crate::{pipe, pressure};
 
 /// The open file of descriptor `fd`; `EBADF` for one opened with `O_PATH`.
-pub(super) fn open_file(fd: u64) -> Result<alloc::sync::Arc<OpenFile>, Errno> {
+pub(super) fn open_file(fd: u64) -> Result<Arc<OpenFile>, Errno> {
     match current() {
         Ok(process) => process.files.lock().file(fd),
         // The built-in ring 3 self-tests have no process; they write to the console.
@@ -200,42 +202,52 @@ pub fn pipe2(descriptors: u64, pipe_flags: u64) -> SyscallResult {
     if pipe_flags & !allowed != 0 {
         return Err(EINVAL);
     }
-    let status = pipe_flags as u32;
-    let close_on_exec = status & flags::O_CLOEXEC != 0;
     pressure::check()?;
     let [reader, writer] = pipe::pipe()?;
+    insert_two(reader, writer, pipe_flags as u32, descriptors)
+}
+
+/// Gives the program two files that belong together (a pipe, a pair of sockets), opened with the
+/// flags `status`, and writes their numbers as two `int`s. Both or none.
+pub(super) fn insert_two(
+    first: Arc<dyn File>,
+    second: Arc<dyn File>,
+    status: u32,
+    descriptors: u64,
+) -> SyscallResult {
+    let close_on_exec = status & flags::O_CLOEXEC != 0;
     let process = current()?;
-    let (read_fd, write_fd) = {
+    let (first_fd, second_fd) = {
         let mut table = process.files.lock();
-        let read_fd = table.insert(
+        let first_fd = table.insert(
             Descriptor {
-                file: OpenFile::new(reader, status),
+                file: OpenFile::new(first, status),
                 close_on_exec,
             },
             0,
         )?;
-        let write_fd = match table.insert(
+        let second_fd = match table.insert(
             Descriptor {
-                file: OpenFile::new(writer, status),
+                file: OpenFile::new(second, status),
                 close_on_exec,
             },
             0,
         ) {
             Ok(fd) => fd,
             Err(error) => {
-                let _ = table.remove(read_fd);
+                let _ = table.remove(first_fd);
                 return Err(error);
             }
         };
-        (read_fd, write_fd)
+        (first_fd, second_fd)
     };
     let mut numbers = [0; 8];
-    numbers[..4].copy_from_slice(&(read_fd as u32).to_le_bytes());
-    numbers[4..].copy_from_slice(&(write_fd as u32).to_le_bytes());
+    numbers[..4].copy_from_slice(&(first_fd as u32).to_le_bytes());
+    numbers[4..].copy_from_slice(&(second_fd as u32).to_le_bytes());
     if let Err(error) = write_user(descriptors, &numbers) {
         // Linux leaves no descriptors behind when it cannot report them.
         let mut table = process.files.lock();
-        let ends = (table.remove(read_fd), table.remove(write_fd));
+        let ends = (table.remove(first_fd), table.remove(second_fd));
         drop(table);
         drop(ends);
         return Err(error);

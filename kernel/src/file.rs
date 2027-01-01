@@ -29,6 +29,7 @@ use crate::pressure;
 use crate::process::number::Identity;
 use crate::quota::Kept;
 use crate::sched::WaitQueue;
+use crate::socket::Socket;
 use crate::timerfd::TimerFile;
 use crate::vfs::{Credentials, InodeRef, Metadata, NewNode, Path, mode};
 
@@ -105,6 +106,11 @@ pub trait File: Send + Sync {
 
     /// For one end of a pipe or FIFO: the pipe.
     fn pipe(&self) -> Option<&Arc<Pipe>> {
+        None
+    }
+
+    /// For a socket: that.
+    fn socket(&self) -> Option<&Socket> {
         None
     }
 
@@ -220,6 +226,9 @@ pub mod events {
     pub const NVAL: u32 = 0x20;
     pub const RDNORM: u32 = 0x40;
     pub const WRNORM: u32 = 0x100;
+    pub const WRBAND: u32 = 0x200;
+    /// The other end of a socket sends nothing more.
+    pub const RDHUP: u32 = 0x2000;
 
     /// What a file says of itself when there is something to read, and when there is room to
     /// write.
@@ -243,7 +252,7 @@ pub fn anonymous_metadata(mode: u32, rdev: u64, device: u64, inode: u64) -> Meta
 }
 
 /// An inode number for a file that is in no filesystem but has to be told apart from others (a
-/// pipe). Never its address: no address of the kernel is a name for something that a program can
+/// pipe, a socket). Never its address: no address of the kernel is a name for something that a program can
 /// see (`docs/security.md`). This tells in which order they were made, and nothing else.
 pub fn nameless_number() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);

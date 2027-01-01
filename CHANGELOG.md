@@ -29,6 +29,7 @@ Stage 4, full userspace (in progress).
 - Programs that wait for many things at once, such as servers and event loops, can use `epoll`,
   `eventfd` and `timerfd`. With `pidfd` they can wait for the end of other programs in the same way,
   and send them signals that never reach the wrong one.
+- Programs can talk to each other through pairs of sockets (`socketpair`).
 - Starting a program from a large one is fast (`vfork`, `posix_spawn`): nothing is copied.
 - `statx`, `statfs`, `fallocate`, `copy_file_range`, `sendfile`, named pipes (`mkfifo`),
   `chroot`, `O_PATH`, and paths like `/dev/fd/63` and `/proc/self/fd/0`.

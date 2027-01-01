@@ -10,14 +10,14 @@
 //! Opening a FIFO waits for the other side: a reader until there is a writer, a writer until
 //! there is a reader. Reading and writing work the same for both kinds.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use ochra_frame::mm::FRAME_SIZE;
-use ochra_frame::mm::frames::{self, Frame};
 use ochra_frame::sync::IrqMutex;
 
+use crate::byte_queue::ByteQueue;
 use crate::errno::{
     EAGAIN, EBADF, EBUSY, EINVAL, ENFILE, ENOMEM, ENOTTY, ENXIO, EPERM, EPIPE, Errno,
 };
@@ -58,7 +58,7 @@ pub struct Pipe {
 }
 
 struct PipeState {
-    buffer: PipeBuffer,
+    buffer: ByteQueue,
     capacity: usize,
     /// What it counts for the user who made it: as much as it can hold, full or not.
     share: Share,
@@ -74,74 +74,7 @@ struct PipeState {
 impl PipeState {
     /// Whether there is room for every write that must go in whole.
     fn takes_small_write(&self) -> bool {
-        self.capacity - self.buffer.length >= PIPE_BUF
-    }
-}
-
-/// The bytes in a pipe, in frames of their own rather than on the kernel heap: with many full
-/// pipes they are a lot of memory, which a program must not take from the kernel's reserve.
-#[derive(Default)]
-struct PipeBuffer {
-    pages: VecDeque<Frame>,
-    /// Where the first byte is in the first page.
-    start: usize,
-    length: usize,
-}
-
-impl PipeBuffer {
-    /// Adds as much of `data` as there is memory for, and returns how much.
-    fn push(&mut self, data: &[u8]) -> usize {
-        let mut done = 0;
-        while done < data.len() {
-            let end = self.start + self.length;
-            let (page, within) = (end / PAGE, end % PAGE);
-            if page == self.pages.len() {
-                match frames::allocate() {
-                    Some(frame) => self.pages.push_back(frame),
-                    None => break,
-                }
-            }
-            let count = (PAGE - within).min(data.len() - done);
-            self.pages[page].write_bytes(within, &data[done..done + count]);
-            self.length += count;
-            done += count;
-        }
-        done
-    }
-
-    /// Takes as many bytes as `buffer` has room for (or as there are), and returns how many.
-    fn pop(&mut self, buffer: &mut [u8]) -> usize {
-        let total = buffer.len().min(self.length);
-        let mut done = 0;
-        while done < total {
-            let count = (PAGE - self.start).min(total - done);
-            self.pages[0].read_bytes(self.start, &mut buffer[done..done + count]);
-            self.start += count;
-            self.length -= count;
-            done += count;
-            if self.start == PAGE {
-                self.pages.pop_front();
-                self.start = 0;
-            }
-        }
-        if self.length == 0 {
-            // An empty pipe needs no memory.
-            self.pages.clear();
-            self.start = 0;
-        }
-        done
-    }
-
-    /// Whether `count` bytes (at most a page) can be added; gets the memory for them.
-    fn make_room(&mut self, count: usize) -> bool {
-        let needed = (self.start + self.length + count).div_ceil(PAGE);
-        if needed > self.pages.len() {
-            match frames::allocate() {
-                Some(frame) => self.pages.push_back(frame),
-                None => return false,
-            }
-        }
-        true
+        self.capacity - self.buffer.len() >= PIPE_BUF
     }
 }
 
@@ -169,7 +102,7 @@ impl Pipe {
         };
         Ok(Arc::new(Self {
             state: IrqMutex::new(PipeState {
-                buffer: PipeBuffer::default(),
+                buffer: ByteQueue::default(),
                 capacity,
                 share,
                 readers: 0,
@@ -204,7 +137,7 @@ impl Pipe {
         if more && capacity > MAX_CAPACITY && !is_root {
             return Err(EPERM);
         }
-        if state.buffer.length > capacity {
+        if state.buffer.len() > capacity {
             return Err(EBUSY);
         }
         let limit = if is_root { Limit::None } else { Limit::Soft };
@@ -213,7 +146,9 @@ impl Pipe {
             return Err(EPERM);
         }
         state.capacity = capacity;
+        let account = state.share.account().clone();
         drop(state);
+        account.tell();
         self.writable.wake_all();
         Ok(capacity)
     }
@@ -269,6 +204,8 @@ pub fn open_fifo(path: Path, access_mode: u32, nonblocking: bool) -> Result<Arc<
         };
         let nobody_reads = pipe.state.lock().readers == 0;
         if nonblocking && access_mode == flags::O_WRONLY && nobody_reads {
+            // First the lock: with the pipe there may be room for others, who are woken then.
+            drop(fifos);
             return Err(ENXIO);
         }
         PipeEnd::new(&pipe, access_mode, Some(path))
@@ -330,7 +267,7 @@ impl PipeEnd {
         let state = self.pipe.state.lock();
         let mut ready = 0;
         if self.reads {
-            if state.buffer.length > 0 {
+            if state.buffer.len() > 0 {
                 ready |= events::READABLE;
             }
             if state.writers == 0 && self.expects_after != Some(state.writers_ever) {
@@ -361,7 +298,7 @@ impl File for PipeEnd {
         let mut was_full = false;
         let result = pipe.readable.wait_interruptible(|| {
             let mut state = pipe.state.lock();
-            if state.buffer.length > 0 {
+            if state.buffer.len() > 0 {
                 was_full = !state.takes_small_write();
                 Some(Ok(state.buffer.pop(buffer)))
             } else if state.writers == 0 {
@@ -393,7 +330,7 @@ impl File for PipeEnd {
                     // The syscall layer adds `SIGPIPE`.
                     return Some(Err(EPIPE));
                 }
-                let room = state.capacity - state.buffer.length;
+                let room = state.capacity - state.buffer.len();
                 // A small write goes in whole or waits; a large one goes in pieces.
                 let needed = if rest.len() <= PIPE_BUF {
                     rest.len()
@@ -439,7 +376,7 @@ impl File for PipeEnd {
         if request != FIONREAD {
             return Err(ENOTTY);
         }
-        let length = self.pipe.state.lock().buffer.length as u32;
+        let length = self.pipe.state.lock().buffer.len() as u32;
         write_user(argument, &length.to_le_bytes())?;
         Ok(0)
     }

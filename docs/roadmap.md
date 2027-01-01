@@ -183,15 +183,21 @@ Checklist (the decisions behind it are in `docs/decisions.md`, 2026-12-23):
   - [x] P4a1: `epoll`, `eventfd`, `timerfd`; wait queues that also tell watches
         (`docs/events.md`)
   - [x] P4a2: process numbers that are used again; `pidfd`, `waitid`
-  - [ ] P4a3: of the sockets only `socketpair`, with `sendmsg` and `recvmsg`
+  - [x] P4a3: of the sockets only `socketpair`, with `sendmsg` and `recvmsg`
+        (`docs/sockets.md`)
   - [ ] P4a4: starting and ending a process takes 2 ms in most cases and 0.16 ms in some. First
         measure where the time goes: which step, and on which CPU. Before P4b, as
         `multiprocessing` starts many processes
   - [ ] P4b: python with threads, asyncio, `multiprocessing` (the `fork` method), sqlite3, file
         locks, and chosen modules of CPython's own tests, with the reason for each test left out
-- [ ] P5: the OOM killer with `oom_score_adj` (and who answers for what waits in pipes; the
-      kernel counts it for each user already, `docs/memory.md`), `MADV_FREE`; `switch_root`
-      and `root=UUID=` with our BusyBox; the "Done when" test
+- [ ] P5, in this order:
+  - [ ] what one user may take, one step after the other, and with a reserve for root in the first
+        three: processes (`RLIMIT_NPROC`); open files of the whole system (`file-max`); pseudo
+        terminals, as nobody can log in and repair anything without a free one; the size of a
+        tmpfs and the number of its files; timers and mappings
+  - [ ] the OOM killer with `oom_score_adj` (and who answers for what waits in pipes and sockets;
+        the kernel counts it for each user already, `docs/memory.md`), `MADV_FREE`
+  - [ ] `switch_root` and `root=UUID=` with our BusyBox; the "Done when" test
 
 Not in this stage: AVX, the vDSO, swap, other sockets, a real mkinitcpio image.
 
@@ -206,7 +212,8 @@ disks only through the last one), TCP/IP (e.g. smoltcp), sockets (also what pyth
 `forkserver` needs: AF_UNIX with names, and `SCM_RIGHTS`), own init in Rust
 (`ochra-init`), cgroups v2 (`ochra-init` puts every service in a group of its own, so it can
 be limited and stopped whole). What `pidfd` still lacks of Linux 6.12: `PIDFD_THREAD`,
-`pidfd_getfd` and `/proc/<pid>/fdinfo` (`docs/processes.md`).
+`pidfd_getfd` and `/proc/<pid>/fdinfo` (`docs/processes.md`). What sockets lack:
+`SCM_CREDENTIALS`, `SO_PASSCRED`, `SO_PEERPIDFD`, options that can be set (`docs/sockets.md`).
 
 **Done when:** `pacman -S` downloads a package from the internet and installs it. The
 kernel only has to run pacman and its libraries (libarchive, gpgme for the signatures)

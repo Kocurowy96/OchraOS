@@ -51,8 +51,15 @@ struct Case {
 
 /// What the kernel says when `/checks/lowmemory` has used up what a user may have: the program with
 /// the most of it, by a name that holds the end of a line, and not the one that has five pipes.
-const LIMIT_IN_LOG: &str = "user 4003 is at the limit for pipes, 1600 kB: \
+const LIMIT_IN_LOG: &str = "user 4003 is at the limit for pipes and sockets, 1600 kB: \
      /tmp/gree\\ndy has the most, 1260 kB (process ";
+
+/// The same for `/checks/sockets`: first when a pair is refused, next to one pipe of 17 pages, then
+/// for another user when a message is, with 7 messages of 53 pages and 8 pairs.
+const PAIRS_IN_LOG: &str = "user 4005 is at the limit for pipes and sockets, 1600 kB: \
+     /checks/sockets has the most, 1532 kB (process ";
+const MESSAGES_IN_LOG: &str = "user 4006 is at the limit for pipes and sockets, 1516 kB: \
+     /checks/sockets has the most, 1516 kB (process ";
 
 /// Lines that must appear in every boot, before the kernel does anything case-specific.
 const BOOT: &[&str] = &[
@@ -162,6 +169,9 @@ const CASES: &[Case] = &[
             "init: files ochra tree/branch tree/link note",
             "init: /tmp holds 2 entries again",
             "numbers: all 90 checks passed",
+            PAIRS_IN_LOG,
+            MESSAGES_IN_LOG,
+            "sockets: all 94 checks passed",
             // The disks: /proc/partitions as Linux formats it, the block device files, and
             // the pattern partitions read whole (their checksums: `check_partition_sums`).
             "major minor  #blocks  name",
@@ -441,7 +451,7 @@ const CASES: &[Case] = &[
             "Out of memory: Killed process",
             LIMIT_IN_LOG,
             // Another user in the same minute: each has a line of their own.
-            "user 4001 is at the limit for pipes, ",
+            "user 4001 is at the limit for pipes and sockets, ",
             "lowmemory: a fork bomb is running, shell?",
             "shell answers 42 beside the bomb",
             "lowmemory: everybody watches the terminal, shell?",
@@ -450,7 +460,7 @@ const CASES: &[Case] = &[
             "shell answers 43 without memory",
             "lowmemory: it is over, shell?",
             "shell answers 44 as before",
-            "lowmemory: all 61 checks passed",
+            "lowmemory: all 70 checks passed",
         ],
         anywhere: &["boot finished, idling"],
     },
@@ -463,6 +473,9 @@ const CASES: &[Case] = &[
         profile: Profile::Release,
         expected: &[
             "numbers: all 90 checks passed",
+            PAIRS_IN_LOG,
+            MESSAGES_IN_LOG,
+            "sockets: all 94 checks passed",
             "blockdev: all 180 checks passed",
             "ext4: all checks passed (",
             "erofs: all checks passed (",
@@ -473,12 +486,12 @@ const CASES: &[Case] = &[
             "Out of memory: Killed process",
             LIMIT_IN_LOG,
             // Another user in the same minute: each has a line of their own.
-            "user 4001 is at the limit for pipes, ",
+            "user 4001 is at the limit for pipes and sockets, ",
             "shell answers 42 beside the bomb",
             "shell answers 45 while watched",
             "shell answers 43 without memory",
             "shell answers 44 as before",
-            "lowmemory: all 81 checks passed",
+            "lowmemory: all 90 checks passed",
         ],
         anywhere: &["boot finished, idling"],
     },

@@ -21,6 +21,7 @@ mod poll;
 mod process;
 mod scheduling;
 mod signal;
+mod sockets;
 mod stat;
 mod system;
 mod timers;
@@ -90,6 +91,16 @@ mod number {
     pub const SETITIMER: u64 = 38;
     pub const GETPID: u64 = 39;
     pub const SENDFILE: u64 = 40;
+    pub const SENDTO: u64 = 44;
+    pub const RECVFROM: u64 = 45;
+    pub const SENDMSG: u64 = 46;
+    pub const RECVMSG: u64 = 47;
+    pub const SHUTDOWN: u64 = 48;
+    pub const GETSOCKNAME: u64 = 51;
+    pub const GETPEERNAME: u64 = 52;
+    pub const SOCKETPAIR: u64 = 53;
+    pub const SETSOCKOPT: u64 = 54;
+    pub const GETSOCKOPT: u64 = 55;
     pub const CLONE: u64 = 56;
     pub const FORK: u64 = 57;
     pub const VFORK: u64 = 58;
@@ -350,6 +361,16 @@ fn dispatch(context: &mut UserContext) {
         number::IOCTL => files::ioctl(a0, a1, a2),
         number::PIPE => files::pipe2(a0, 0),
         number::PIPE2 => files::pipe2(a0, a1),
+        number::SOCKETPAIR => sockets::socketpair(a0, a1, a2, a3),
+        number::SENDTO => sockets::sendto(a0, a1, a2, a3, a4, a5),
+        number::RECVFROM => sockets::recvfrom(a0, a1, a2, a3, a4, a5),
+        number::SENDMSG => sockets::sendmsg(a0, a1, a2),
+        number::RECVMSG => sockets::recvmsg(a0, a1, a2),
+        number::SHUTDOWN => sockets::shutdown(a0, a1),
+        number::GETSOCKNAME => sockets::getsockname(a0, a1, a2),
+        number::GETPEERNAME => sockets::getpeername(a0, a1, a2),
+        number::GETSOCKOPT => sockets::getsockopt(a0, a1, a2, a3, a4),
+        number::SETSOCKOPT => sockets::setsockopt(a0, a1, a2, a3, a4),
         number::EVENTFD => events::eventfd2(a0, 0),
         number::EVENTFD2 => events::eventfd2(a0, a1),
         number::TIMERFD_CREATE => events::timerfd_create(a0, a1),

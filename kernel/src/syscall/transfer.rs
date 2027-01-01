@@ -11,12 +11,13 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::files::open_file;
-use super::{SyscallResult, current, current_thread, read_u64, read_user, write_user};
+use super::{SyscallResult, current, current_thread, read_u64, read_user, sockets, write_user};
 use crate::errno::{EBADF, EFBIG, EINVAL, EISDIR, EOPNOTSUPP, EPIPE, EXDEV, Errno};
 use crate::file::{OpenFile, flags};
 use crate::limits::{self, Resource};
 use crate::pressure;
 use crate::signal::{self, SIGPIPE, SIGXFSZ};
+use crate::socket::{Kind, Socket};
 use crate::vfs::{SEEK_CUR, SEEK_SET};
 
 /// Most bytes copied through the kernel at once. A larger `read` or `write` goes on in more
@@ -25,13 +26,13 @@ pub const MAX_TRANSFER: usize = 64 * 1024;
 /// Linux's `MAX_RW_COUNT`: one `read` or `write` moves at most this (2 GiB less a page).
 const MAX_RW_COUNT: u64 = 0x7fff_f000;
 /// Linux's `UIO_MAXIOV`: most buffers in one `readv` or `writev`.
-const MAX_BUFFERS: u64 = 1024;
+pub(super) const MAX_BUFFERS: u64 = 1024;
 
 /// A buffer in the program's memory: its address and length.
 type Buffer = (u64, u64);
 
 /// The program's buffers, one after the other, and how far the transfer has come.
-struct Buffers {
+pub(super) struct Buffers {
     /// Each is cut from the front as it is used.
     list: Vec<Buffer>,
     /// The first that is not used up.
@@ -39,7 +40,7 @@ struct Buffers {
 }
 
 impl Buffers {
-    fn one(address: u64, length: u64) -> Self {
+    pub(super) fn one(address: u64, length: u64) -> Self {
         Self {
             list: alloc::vec![(address, length)],
             next: 0,
@@ -47,7 +48,7 @@ impl Buffers {
     }
 
     /// Those in an array of `count` `struct iovec`s: `(address, length)` pairs.
-    fn vector(array: u64, count: u64) -> Result<Self, Errno> {
+    pub(super) fn vector(array: u64, count: u64) -> Result<Self, Errno> {
         if count > MAX_BUFFERS {
             return Err(EINVAL);
         }
@@ -67,7 +68,7 @@ impl Buffers {
     }
 
     /// How much is left in all of them, at most what one call may move.
-    fn left(&self) -> u64 {
+    pub(super) fn left(&self) -> u64 {
         self.list[self.next..]
             .iter()
             .fold(0u64, |sum, &(_, length)| sum.saturating_add(length))
@@ -77,7 +78,7 @@ impl Buffers {
     /// Goes through the next `length` bytes: `copy` gets each part that is in one buffer, as a
     /// range of the `length` bytes and an address. Returns how many went well before a bad
     /// address; an error only if that was none.
-    fn advance(
+    pub(super) fn advance(
         &mut self,
         length: usize,
         mut copy: impl FnMut(Range<usize>, u64) -> Result<(), Errno>,
@@ -109,6 +110,13 @@ impl Buffers {
 /// bytes does not wait for more).
 fn read_into(file: &OpenFile, mut buffers: Buffers, offset: Option<u64>) -> SyscallResult {
     let count = buffers.left();
+    if let (Some(socket), None) = (file.file.socket(), offset) {
+        // A read of nothing does not even look, as opposed to `recv`.
+        if count == 0 {
+            return Ok(0);
+        }
+        return sockets::receive(file, socket, &mut buffers, 0).map(|received| received.length);
+    }
     let mut done = 0;
     loop {
         let mut bytes = pressure::transfer_buffer(((count - done) as usize).min(MAX_TRANSFER));
@@ -149,6 +157,9 @@ struct Destination {
 /// Writes what is in the buffers. In pieces, but all of it unless the file takes less (a
 /// blocking pipe takes everything, as on Linux).
 fn write_from(file: &OpenFile, mut buffers: Buffers, to: Destination) -> SyscallResult {
+    if let (Some(socket), None) = (file.file.socket(), to.offset) {
+        return sockets::send(file, socket, buffers, 0);
+    }
     let count = buffers.left();
     let mut done = 0;
     let result = loop {
@@ -198,11 +209,16 @@ pub(super) fn with_signal(result: SyscallResult) -> SyscallResult {
         Err(EFBIG) if limits::own(Resource::FileSize) != limits::INFINITY => SIGXFSZ,
         _ => return result,
     };
+    raise(signal);
+    result
+}
+
+/// Sends the calling thread a signal because of what it does.
+pub(super) fn raise(signal: u8) {
     if let (Ok(process), Ok(thread)) = (current(), current_thread()) {
         let info = signal::from_user(&process);
         signal::send_to_thread(&process, &thread, signal, info);
     }
-    result
 }
 
 /// An offset argument; `EINVAL` for a negative one.
@@ -383,9 +399,16 @@ pub fn sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> SyscallResu
     if output.file.append() {
         return Err(EINVAL);
     }
-    let copied = with_signal(copy(&input, start, count.min(MAX_RW_COUNT), |bytes, _| {
+    let result = copy(&input, start, count.min(MAX_RW_COUNT), |bytes, _| {
         output.file.write(bytes, output.nonblocking())
-    }))?;
+    });
+    let for_messages = |socket: &Socket| socket.kind() != Kind::Stream;
+    let copied = if output.file.socket().is_some_and(for_messages) {
+        // For these `EPIPE` comes without a signal.
+        result?
+    } else {
+        with_signal(result)?
+    };
     store_end(&input, offset, start + copied)?;
     Ok(copied)
 }

@@ -28,6 +28,7 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
@@ -431,6 +432,30 @@ static int fill_one(void) {
     return write(fds[1], data, sizeof data) == sizeof data ? 0 : -1;
 }
 
+static int socket_one(void) {
+    int fds[2];
+    return socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
+}
+
+// A pair of sockets with as much in it as fits, both ways: bytes, long messages, or a great many
+// that are empty.
+static int fill_sockets_one(void) {
+    static char data[50000];
+    static int number;
+    int fds[2], kind = number++ % 3;
+    if (socketpair(AF_UNIX, kind == 0 ? SOCK_STREAM : SOCK_SEQPACKET, 0, fds) < 0) {
+        return -1;
+    }
+    for (int end = 0; end < 2; end++) {
+        while (send(fds[end], data, kind == 2 ? 0 : sizeof data, MSG_DONTWAIT) >= 0) {
+        }
+        if (errno != EAGAIN) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 // An epoll that watches an eventfd and a timer that is on.
 static int watch_one(void) {
     int epoll = epoll_create1(0), counter = eventfd(0, 0), timer = timerfd_create(CLOCK_MONOTONIC, 0);
@@ -477,6 +502,47 @@ static void pipe_many(void) {
 
 static void fill_pipes(void) {
     until_no_memory("full pipes", fill_one);
+}
+
+static void socket_many(void) {
+    until_no_memory("pairs of sockets", socket_one);
+}
+
+static void fill_sockets(void) {
+    until_no_memory("full pairs of sockets", fill_sockets_one);
+}
+
+// What a socket says it has taken must arrive, also when memory runs out in the middle of it.
+static void send_all_there_is_room_for(void) {
+    enum { PAIRS = 60, PIECE = 3000 };
+    static char data[PIECE], got[65536];
+    int ends[PAIRS][2];
+    // Before memory is short: making one fails earlier than sending.
+    for (int i = 0; i < PAIRS; i++) {
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, ends[i]) < 0) {
+            _exit(1);
+        }
+    }
+    memset(data, PATTERN, sizeof data);
+    memset(got, 0, sizeof got);
+    leave_little();
+    long sent = 0, arrived = 0, more;
+    int used = 0;
+    for (errno = 0; used < PAIRS && errno != ENOMEM; used++) {
+        // No socket has room for this much; one that goes on taking keeps nothing of it.
+        for (long here = 0; here < MIB && (more = send(ends[used][0], data, PIECE, 0)) > 0;) {
+            here += more;
+            sent += more;
+        }
+    }
+    int out_of_memory = errno == ENOMEM;
+    for (int i = 0; i < used; i++) {
+        while ((more = recv(ends[i][1], got, sizeof got, 0)) > 0) {
+            arrived += more;
+        }
+    }
+    printf("lowmemory: sockets took %ld bytes until ENOMEM, %ld arrived\n", sent, arrived);
+    _exit(out_of_memory && sent > 0 && sent == arrived ? 0 : 1);
 }
 
 static void map_many(void) {
@@ -991,9 +1057,30 @@ static void hoard_pipes(void) {
 
 // Only until new ones are small.
 static void hoard_large_pipes(void) {
+    static const char data[65536];
     int ends[2];
     while (pipe(ends) == 0 && fcntl(ends[0], F_GETPIPE_SZ) == 65536) {
+        // An empty one counts as much, but takes nothing.
+        write(ends[1], data, sizeof data);
     }
+}
+
+// The same in pairs of sockets, both ways, with messages as long as they may be.
+static void hoard_sockets(void) {
+    static const char data[212992 - 32];
+    int ends[2];
+    while (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, ends) == 0) {
+        for (int end = 0; end < 2; end++) {
+            while (send(ends[end], data, sizeof data, 0) > 0) {
+            }
+        }
+    }
+}
+
+static void hoard_both(void) {
+    hoard_large_pipes();
+    hoard_sockets();
+    hoard_pipes();
 }
 
 // Starts programs of one user that `hoard` and then keep what they have. Returns the leader of
@@ -1222,6 +1309,9 @@ int main(int count, char **arguments) {
     expect("too many open files: ENOMEM", succeeded(run(open_many)));
     expect("too many pipes: ENOMEM", succeeded(run(pipe_many)));
     expect("too many full pipes: ENOMEM", succeeded(run(fill_pipes)));
+    expect("too many pairs of sockets: ENOMEM", succeeded(run(socket_many)));
+    expect("too many full pairs of sockets: ENOMEM", succeeded(run(fill_sockets)));
+    expect("sockets lose nothing then", succeeded(run(send_all_there_is_room_for)));
     expect("too many areas: ENOMEM", succeeded(run(map_many)));
     expect("too many epolls: ENOMEM", succeeded(run(watch_many)));
     expect("too many children: ENOMEM", succeeded(run(leave_children)));
@@ -1231,6 +1321,9 @@ int main(int count, char **arguments) {
     log_names_who_has_the_most();
     neighbour_gets_memory("pipes", 1, hoard_pipes);
     neighbour_gets_memory("pipes", MOST_HOARDERS, hoard_pipes);
+    neighbour_gets_memory("sockets", 1, hoard_sockets);
+    neighbour_gets_memory("sockets", MOST_HOARDERS, hoard_sockets);
+    neighbour_gets_memory("pipes and sockets", MOST_HOARDERS, hoard_both);
     shell_with_little_room();
 
     cached_files();

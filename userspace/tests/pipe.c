@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -25,6 +26,9 @@ int main(void) {
     report("read from the write end", read(fds[1], buffer, 1));
     report("write to the read end", write(fds[0], "x", 1));
     report("read 0 bytes", read(fds[0], buffer, 0));
+    struct stat file;
+    fstat(fds[0], &file);
+    check("its inode number is no address in the kernel's memory", file.st_ino < 1UL << 32);
     report("close the write end", close(fds[1]));
     report("read after the writer is gone", read(fds[0], buffer, 1));
     report("close the read end", close(fds[0]));

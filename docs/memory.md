@@ -159,7 +159,7 @@ through mappings.
 
 Not yet: page tables that became empty are freed only with the whole address space.
 
-## What a user may keep in pipes
+## What a user may keep in pipes and sockets
 
 What waits in a pipe is in the kernel's memory. It is in no program's `resident`, so nobody would
 be killed for it, and a page that somebody touches ends the wrong one. Until 2027-01-01 there was
@@ -169,8 +169,11 @@ and another user's program got none. Now there are two limits for each user
 
 | `/proc/sys/fs/` | At first | Above it |
 | --- | --- | --- |
-| `pipe-user-pages-soft` | 64 MiB as on Linux, but at most 1/8 of the memory | new pipes hold 8 KiB and not 64, and none can be made larger (`EPERM`) |
-| `pipe-user-pages-hard` | 256 MiB, but at most 1/4 of the memory (**Linux: none**) | no new pipes: `ENFILE`, and `ENOMEM` for a FIFO |
+| `pipe-user-pages-soft` | 64 MiB as on Linux, but at most 1/8 of the memory | new pipes hold 8 KiB and not 64, and none can be made larger (`EPERM`); only 8 KiB or one message wait at each end of a socket |
+| `pipe-user-pages-hard` | 256 MiB, but at most 1/4 of the memory (**Linux: none**) | no new pipes: `ENFILE`, and `ENOMEM` for a FIFO; no new sockets (`ENFILE`), and nothing more goes into those there are (`ENOBUFS`) |
+
+Sockets are in the same count, which Linux does not do; `docs/sockets.md` has what is different for
+them. The rest here is about pipes.
 
 Nothing that works stops working at the soft limit, it only gets slower. A small pipe still takes
 writes of up to `PIPE_BUF` bytes in one piece, and `poll` and `epoll` say of it what a write will
@@ -190,10 +193,12 @@ do. A shell's pipelines took 94 ms instead of 81.
   stays.
 
 At the hard limit a program gets errors that it may not expect, and the reason may be another
-program of the same user. So the log names the one that has the most, counting each pipe once:
+program of the same user. So the log names the one that has the most, counting each pipe and each
+pair once (in one line):
 
 ```
-user 1000 is at the limit for pipes, 262144 kB: /bin/example has the most, 251904 kB (process 812)
+user 1000 is at the limit for pipes and sockets, 262144 kB:
+    /bin/example has the most, 251904 kB (process 812)
 ```
 
 At most once a minute for each user, or a program that tries again and again would fill the log.
@@ -211,6 +216,7 @@ programs:
 | soft limit | 19.9 MiB | 64 MiB |
 | most processes (`pressure::process_limit`) | about 630 | 16384 |
 | soft limit, and 12 KiB for each of their 4096 descriptors | 29 GiB, so **all of it** | 767 GiB, so **all of it** |
+| the same with sockets, each with one message of 208 KiB | 0.5 TiB | 13 TiB |
 | with the hard limit | **39.7 MiB** | **256 MiB** |
 
 That is why there is a hard limit at first, unlike on Linux. The records of the pipes come on top,

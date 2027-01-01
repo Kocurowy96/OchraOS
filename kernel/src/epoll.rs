@@ -111,7 +111,8 @@ pub struct Watch {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     fd: u32,
-    /// The address of the [`OpenFile`].
+    /// The address of the [`OpenFile`]. It cannot come to mean another one: the watch has a weak
+    /// reference, and its memory is not used again as long as there is one.
     file: usize,
 }
 
