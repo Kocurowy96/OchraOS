@@ -631,8 +631,10 @@ fn describe(file: &dyn File) -> String {
 
 /// The state letter and name of `/proc/<pid>/stat` and `status`.
 fn state(seen: &Seen) -> (char, &'static str) {
-    // The main thread stays, as a zombie, when it ends before the others.
-    if seen.thread.ended.load(Ordering::Relaxed) {
+    // Not as soon as the last thread has ended: a program that sees a zombie counts on its memory
+    // and its files being gone. (The main thread stays, as a zombie, when it ends before others.)
+    let ended = seen.thread.ended.load(Ordering::Relaxed);
+    if ended && (seen.exit().is_some() || seen.outlived_main()) {
         ('Z', "zombie")
     } else if seen.thread.stopped.load(Ordering::Relaxed) {
         ('T', "stopped")

@@ -57,6 +57,8 @@ pub(super) struct Threads {
     stopping: Option<u8>,
     /// All have done so, and the parent knows.
     stopped: bool,
+    /// The main thread has ended, and others went on.
+    outlived_main: bool,
     /// What those that are gone from the list have used.
     pub past: Reading,
     pub past_faults: u64,
@@ -79,6 +81,7 @@ impl Threads {
             alone: None,
             stopping: None,
             stopped: false,
+            outlived_main: false,
             past: Reading::default(),
             past_faults: 0,
         }
@@ -145,6 +148,12 @@ impl Process {
         self.threads.lock().stopped
     }
 
+    /// Whether the main thread has ended while others went on. It is a zombie then, although the
+    /// process is not one.
+    pub fn outlived_main(&self) -> bool {
+        self.threads.lock().outlived_main
+    }
+
     /// Whether other threads run besides the caller's.
     pub fn has_others(&self) -> bool {
         self.threads.lock().live > 1
@@ -189,6 +198,8 @@ impl Process {
                 threads.remember(thread);
                 threads.list.retain(|other| !Arc::ptr_eq(other, thread));
                 OTHERS.fetch_sub(1, Ordering::Relaxed);
+            } else if threads.live > 0 {
+                threads.outlived_main = true;
             }
             let last = threads.live == 0;
             let ended = last.then(|| threads.ending.unwrap_or(how));
@@ -229,6 +240,8 @@ impl Process {
                 return None;
             }
             let former = threads.list.remove(0);
+            // It has a new one, which runs.
+            threads.outlived_main = false;
             threads.remember(&former);
             OTHERS.fetch_sub(1, Ordering::Relaxed);
             thread.set_id(self.id);

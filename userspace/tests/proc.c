@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -163,6 +164,42 @@ static char state_of(pid_t child) {
     return fields[2][0];
 }
 
+static void *leave_in_a_new_program(void *path) {
+    execl(path, path, "leave", NULL);
+    return NULL;
+}
+
+// Whoever sees a zombie can count on its memory being gone. The moment in between is short, so many
+// times, and without a pause. With `threads`, the child's main thread is one that was not at first:
+// it has called execve. (While it does so, the old main thread is a zombie for a moment. So the new
+// program stops, and only when it goes on is its end waited for.)
+static void zombies_have_no_memory(char *program, int threads) {
+    int wrong = 0;
+    for (int i = 0; i < 150; i++) {
+        pid_t child = fork();
+        if (child == 0) {
+            pthread_t thread;
+            if (threads && pthread_create(&thread, NULL, leave_in_a_new_program, program) == 0) {
+                pthread_join(thread, NULL);
+            }
+            _exit(0);
+        }
+        if (threads) {
+            waitpid(child, NULL, WUNTRACED);
+            kill(child, SIGCONT);
+        }
+        while (state_of(child) != 'Z') {
+        }
+        char path[64], link[64];
+        snprintf(path, sizeof path, "/proc/%d/cmdline", child);
+        wrong += slurp(path, text, sizeof text) != 0;
+        snprintf(path, sizeof path, "/proc/%d/exe", child);
+        wrong += readlink(path, link, sizeof link) != -1;
+        waitpid(child, NULL, 0);
+    }
+    printf("zombies%s that still had something: %d\n", threads ? " with threads" : "", wrong);
+}
+
 static void children(void) {
     pid_t child = fork();
     if (child == 0) {
@@ -272,10 +309,16 @@ static void when_read(void) {
     close(fd);
 }
 
-int main(void) {
+int main(int count, char **arguments) {
+    if (count == 2 && strcmp(arguments[1], "leave") == 0) {
+        raise(SIGSTOP);
+        return 0;
+    }
     self_files();
     descriptors();
     children();
+    zombies_have_no_memory("/proc/self/exe", 0);
+    zombies_have_no_memory("/proc/self/exe", 1);
     system_files();
     when_read();
     return 0;
