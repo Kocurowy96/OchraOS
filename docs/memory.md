@@ -159,6 +159,76 @@ through mappings.
 
 Not yet: page tables that became empty are freed only with the whole address space.
 
+## What a user may keep in pipes
+
+What waits in a pipe is in the kernel's memory. It is in no program's `resident`, so nobody would
+be killed for it, and a page that somebody touches ends the wrong one. Until 2027-01-01 there was
+no limit: one program without any rights filled all of the tests' memory (147856 of 147856 KiB),
+and another user's program got none. Now there are two limits for each user
+(`kernel/src/quota.rs`), in Linux's files:
+
+| `/proc/sys/fs/` | At first | Above it |
+| --- | --- | --- |
+| `pipe-user-pages-soft` | 64 MiB as on Linux, but at most 1/8 of the memory | new pipes hold 8 KiB and not 64, and none can be made larger (`EPERM`) |
+| `pipe-user-pages-hard` | 256 MiB, but at most 1/4 of the memory (**Linux: none**) | no new pipes: `ENFILE`, and `ENOMEM` for a FIFO |
+
+Nothing that works stops working at the soft limit, it only gets slower. A small pipe still takes
+writes of up to `PIPE_BUF` bytes in one piece, and `poll` and `epoll` say of it what a write will
+do. A shell's pipelines took 94 ms instead of 81.
+
+- **Who it counts for:** the real user of the program that makes the pipe, for as long as the pipe
+  is there. After `fork` it is still one pipe, and counts once, until the last one closes it.
+  After `setuid` it still counts for the user of before, and new ones for the new user. A
+  set-user-ID program counts for the user who has started it.
+- **What counts:** the pages that a pipe can hold at most, full or not, as on Linux. Here that is
+  one more than its size, as the bytes may begin in the middle of a page. So the limit is what is
+  really used, and not only about.
+- **Root has no limits.** It is asked when the pipe is made. What root has made and given away
+  stays large, but the user cannot make it larger.
+- **0 switches a limit off**, as on Linux. There `pipe-user-pages-hard` is 0 at first; here it is
+  on from the start, and root can switch it off or change it at any time. What is there already
+  stays.
+
+At the hard limit a program gets errors that it may not expect, and the reason may be another
+program of the same user. So the log names the one that has the most, counting each pipe once:
+
+```
+user 1000 is at the limit for pipes, 262144 kB: /bin/example has the most, 251904 kB (process 812)
+```
+
+At most once a minute for each user, or a program that tries again and again would fill the log.
+The name is the path of the program, so the user chooses it: control characters are written as
+`\n` or `\u{1b}`, and cannot begin a line that looks like the kernel's.
+
+### The most that a user can take
+
+The soft limit alone stops nobody. Above it each pipe still takes 3 pages, a program can have 4096
+descriptors (1024 at first; the writing end can be closed, and the data stays), and there are many
+programs:
+
+| | the tests' machine, 158 MiB | 16 GiB |
+| --- | --- | --- |
+| soft limit | 19.9 MiB | 64 MiB |
+| most processes (`pressure::process_limit`) | about 630 | 16384 |
+| soft limit, and 12 KiB for each of their 4096 descriptors | 29 GiB, so **all of it** | 767 GiB, so **all of it** |
+| with the hard limit | **39.7 MiB** | **256 MiB** |
+
+That is why there is a hard limit at first, unlike on Linux. The records of the pipes come on top,
+about 1 KiB for each, which has at least 12 KiB in the count. Each user has limits of their own;
+only root can make users.
+
+**Not limited by this:** what else a program makes the kernel keep, such as the records of open
+files (about 1 KiB for each descriptor). Linux has `file-max` for it, and OchraOS nothing yet.
+
+When a program is killed for want of memory, the log also says which user has the most in pipes.
+Who of them is to go is decided with the OOM killer (step P5): a pipe may belong to several
+programs, and the one who filled it may be gone.
+
+Tests: `userspace/tests/pipe_limit_root.c` (its expected output comes from Linux),
+`userspace/checks/lowmemory.c` (one program and 40 of one user, and the neighbour who wants 16
+MiB; pipelines of a shell above both limits; the line in the log; 0 for no limit),
+`kernel/src/selftest/quota.rs`.
+
 ## Three layers
 
 Goal: under memory pressure the system stays responsive, the user decides what to close,

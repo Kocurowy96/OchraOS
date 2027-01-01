@@ -39,7 +39,7 @@ use crate::errno::{ENOMEM, Errno};
 use crate::memory::{AddressSpace, FaultError, Touch};
 use crate::process::{self, Exit, Process};
 use crate::signal::SIGKILL;
-use crate::{block, fs, thread, time, vfs};
+use crate::{block, fs, quota, thread, time, vfs};
 
 /// Allocations up to this size need no check: they may come from the reserve.
 const SMALL: usize = 4096;
@@ -225,6 +225,17 @@ pub fn handle_fault(process: &Process, address: u64, touch: Touch) -> Result<(),
             process.name(),
             space.tables.resident() * FRAME_SIZE / 1024
         );
+        /// Less than this (1 MiB) is not the reason.
+        const WORTH_TELLING: u64 = 256;
+        // It is in nobody's `resident`, so it would be missed.
+        if let Some((user, pages)) = quota::largest()
+            && pages >= WORTH_TELLING
+        {
+            warn!(
+                "Out of memory: most in pipes has user {user}, up to {} kB",
+                pages * FRAME_SIZE / 1024
+            );
+        }
         process.end(Exit::Signal(SIGKILL));
     }
     Err(FaultError::NoMemory)

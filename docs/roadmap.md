@@ -189,8 +189,9 @@ Checklist (the decisions behind it are in `docs/decisions.md`, 2026-12-23):
         `multiprocessing` starts many processes
   - [ ] P4b: python with threads, asyncio, `multiprocessing` (the `fork` method), sqlite3, file
         locks, and chosen modules of CPython's own tests, with the reason for each test left out
-- [ ] P5: the OOM killer with `oom_score_adj`, `MADV_FREE`; `switch_root` and `root=UUID=` with
-      our BusyBox; the "Done when" test
+- [ ] P5: the OOM killer with `oom_score_adj` (and who answers for what waits in pipes; the
+      kernel counts it for each user already, `docs/memory.md`), `MADV_FREE`; `switch_root`
+      and `root=UUID=` with our BusyBox; the "Done when" test
 
 Not in this stage: AVX, the vDSO, swap, other sockets, a real mkinitcpio image.
 

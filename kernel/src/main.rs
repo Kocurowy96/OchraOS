@@ -41,6 +41,7 @@ mod pidfd;
 mod pipe;
 mod pressure;
 mod process;
+mod quota;
 mod sched;
 mod selftest;
 mod signal;

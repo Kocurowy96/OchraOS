@@ -29,6 +29,8 @@ pub const ENODEV: Errno = 19;
 pub const ENOTDIR: Errno = 20;
 pub const EISDIR: Errno = 21;
 pub const EINVAL: Errno = 22;
+/// Too many open files in the whole system, or too much in pipes for this user.
+pub const ENFILE: Errno = 23;
 pub const EMFILE: Errno = 24;
 pub const ENOTTY: Errno = 25;
 /// A program that runs is opened for writing, or the other way round.

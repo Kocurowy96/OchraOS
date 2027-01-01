@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# What pipe_limit_root.c prints on Linux, as root (it must also exit with 0). Lines that
+# start with # at the top are not part of it. CI checks this against the host under sudo.
+root sets the limits: yes
+they are set: yes
+first large ones, up to the soft limit: yes
+then small ones, up to the hard limit: yes
+then errno 23
+a FIFO that nobody has open: -1 errno 12
+closed: there is all the room again: yes
+a small one holds: 8192
+make it larger: -1 errno 1
+the same size: 8192
+make a large one smaller: 4096
+and large again, as there is room: 65536
+but no more than it was: -1 errno 1
+another one holds: 8192
+and when two are smaller: 65536
+write a page: 4096
+and another: 4096
+it is full: -1 errno 11
+writable: 0
+EPOLLET says: 0
+after one byte: 0
+after the page: 1
+once: 0
+a page fits: 4096
+poll and write agree: yes
+every page arrives: yes
+and in one piece: yes
+close: no room before yes, room for another user yes, all room after yes
+exit: no room before yes, room for another user yes, all room after yes
+killed: no room before yes, room for another user yes, all room after yes
+execve: no room before yes, room for another user yes, all room after yes
+inherited: no room before yes, room for another user yes, all room after yes
+bad pointers, bad flags, nobody reads: yes
+no descriptor for either end, or for one: yes
+all room after what failed: yes
+never above the hard limit: yes
+and all of it was taken: yes
+the last place has one at a time: yes
+all room after that: yes
+root has no limits, large pipes: 30
+they stay large: yes
+but the user cannot make them larger: -1 errno 1
+smaller, yes: 4096
+its pipes do not count for the user who has them: yes
+a set-user-ID program of root has no limits either: 30
+but it counts for the user who started it: yes
+0 is no limit: yes
+put back: yes

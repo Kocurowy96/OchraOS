@@ -203,7 +203,7 @@ pub fn pipe2(descriptors: u64, pipe_flags: u64) -> SyscallResult {
     let status = pipe_flags as u32;
     let close_on_exec = status & flags::O_CLOEXEC != 0;
     pressure::check()?;
-    let (reader, writer) = pipe::pipe();
+    let [reader, writer] = pipe::pipe()?;
     let process = current()?;
     let (read_fd, write_fd) = {
         let mut table = process.files.lock();

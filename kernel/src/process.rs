@@ -241,6 +241,18 @@ impl Process {
         self.name.lock().clone()
     }
 
+    /// The name for a line in the log. It is the path of the program, so whoever started it has
+    /// chosen it: it must not end the line and begin one that looks like the kernel's, or change
+    /// the colours of the terminal.
+    pub fn name_for_log(&self) -> String {
+        const MOST: usize = 100;
+        let name = self.name();
+        name.chars()
+            .take(MOST)
+            .flat_map(char::escape_debug)
+            .collect()
+    }
+
     /// The main thread, whose ID is that of the process.
     pub fn main(&self) -> Arc<Thread> {
         self.threads.lock().list[0].clone()

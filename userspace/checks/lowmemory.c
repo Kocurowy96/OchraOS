@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -966,7 +967,236 @@ static void as_init(void) {
     }
 }
 
-int main(void) {
+// One user keeps as much as they can in the kernel, and another one only wants some memory.
+enum { HOARDER = 4001, NEIGHBOUR = 4002, GREEDY = 4003, MOST_HOARDERS = 40 };
+
+static void become(uid_t user) {
+    if (setresuid(user, user, user) != 0) {
+        _exit(3);
+    }
+}
+
+// As many pipes as there may be, each as large as it may be, and full. Without the end for
+// writing what is in it stays, and each takes one descriptor only.
+static void hoard_pipes(void) {
+    static const char data[65536];
+    int ends[2];
+    while (pipe2(ends, O_NONBLOCK) == 0) {
+        fcntl(ends[0], F_SETPIPE_SZ, MIB);
+        while (write(ends[1], data, sizeof data) > 0) {
+        }
+        close(ends[1]);
+    }
+}
+
+// Only until new ones are small.
+static void hoard_large_pipes(void) {
+    int ends[2];
+    while (pipe(ends) == 0 && fcntl(ends[0], F_GETPIPE_SZ) == 65536) {
+    }
+}
+
+// Starts programs of one user that `hoard` and then keep what they have. Returns the leader of
+// their group, once all are done.
+static pid_t start_hoarders(int count, void (*hoard)(void)) {
+    int done[2];
+    pipe(done);
+    pid_t leader = fork();
+    if (leader == 0) {
+        setpgid(0, 0);
+        become(HOARDER);
+        for (int i = 1; i < count && fork() != 0; i++) {
+        }
+        hoard();
+        write(done[1], "", 1);
+        for (;;) {
+            pause();
+        }
+    }
+    close(done[1]);
+    int finished = 0;
+    struct pollfd wait_for = {done[0], POLLIN, 0};
+    char byte;
+    while (finished < count && poll(&wait_for, 1, 10000) > 0 && read(done[0], &byte, 1) == 1) {
+        finished++;
+    }
+    close(done[0]);
+    if (finished < count) {
+        printf("lowmemory: only %d of %d programs had what they wanted\n", finished, count);
+    }
+    return leader;
+}
+
+static void stop_hoarders(pid_t leader) {
+    for (int i = 0; i < 2000 && kill(-leader, SIGKILL) == 0; i++) {
+        waitpid(leader, NULL, WNOHANG);
+        pause_ms(5);
+    }
+}
+
+static void want_some_memory(void) {
+    become(NEIGHBOUR);
+    const long size = 16 * MIB;
+    unsigned char *area = must_map(size, 0);
+    for (long at = 0; at < size; at += PAGE) {
+        area[at] = PATTERN;
+    }
+    _exit(0);
+}
+
+static void neighbour_gets_memory(const char *what, int count, void (*hoard)(void)) {
+    long before = meminfo("MemAvailable:");
+    pid_t leader = start_hoarders(count, hoard);
+    long after = meminfo("MemAvailable:");
+    int status = run(want_some_memory);
+    stop_hoarders(leader);
+    printf("lowmemory: %s, %d programs of one user: %ld of %ld KiB gone; the neighbour %s\n", what,
+           count, (before - after) / 1024, before / 1024,
+           succeeded(status) ? "gets 16 MiB" : killed(status) ? "is killed" : "gets ENOMEM");
+    // Or there was nothing to protect anybody from.
+    expect("they have taken a lot", before - after > 16 * MIB);
+    expect("the neighbour gets its memory", succeeded(status));
+}
+
+// Runs `command` in a shell of the same user, and says whether it printed `expected`.
+static int shell_prints(const char *command, const char *expected) {
+    int output[2];
+    pipe(output);
+    pid_t shell = fork();
+    if (shell == 0) {
+        dup2(output[1], 1);
+        close(output[0]);
+        close(output[1]);
+        become(HOARDER);
+        // Nobody would wait for a pipeline that hangs.
+        alarm(20);
+        execl("/bin/sh", "sh", "-c", command, NULL);
+        _exit(4);
+    }
+    close(output[1]);
+    char text[256];
+    long length = 0, more;
+    while ((more = read(output[0], text + length, sizeof text - 1 - length)) > 0) {
+        length += more;
+    }
+    text[length] = 0;
+    close(output[0]);
+    waitpid(shell, NULL, 0);
+    return strcmp(text, expected) == 0;
+}
+
+static long now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void shell_with_little_room(void) {
+    static const char command[] = "yes ochra | head -n 500000 | wc -c; "
+                                  "seq 1 200000 | cat | tr 0-9 a-j | cat | wc -l";
+    long start = now_ms();
+    expect("pipelines of a shell", shell_prints(command, "3000000\n200000\n"));
+    long with_room = now_ms() - start;
+    pid_t leader = start_hoarders(1, hoard_large_pipes);
+    start = now_ms();
+    expect("the same above the soft limit", shell_prints(command, "3000000\n200000\n"));
+    printf("lowmemory: pipelines took %ld ms, and %ld ms with small pipes\n", with_room,
+           now_ms() - start);
+    stop_hoarders(leader);
+    // An error, and no shell that waits for ever.
+    leader = start_hoarders(4, hoard_pipes);
+    expect("an error above the hard limit",
+           shell_prints("(echo ochra | cat) 2>/dev/null || echo none", "none\n"));
+    stop_hoarders(leader);
+}
+
+// Two programs of one user have pipes until the hard limit: 5 and all others. `cargo xtask test`
+// looks for the line in the log, which is to name the second one, once, and with the right numbers.
+// Its name holds the end of a line: that must not look like another one.
+// (Not in /tmp/lowmemory, where only root may look.)
+#define MODEST "/tmp/modest"
+#define TAKES_THE_REST "/tmp/gree\ndy"
+
+static long setting(const char *path, long value) {
+    char text[32] = "";
+    int fd = open(path, O_RDWR);
+    read(fd, text, sizeof text - 1);
+    dprintf(fd, "%ld\n", value);
+    close(fd);
+    return atol(text);
+}
+
+// What the two do. Tells on descriptor 1 how often it got a pipe, and how often `ENFILE`.
+static int keep_pipes(int wanted) {
+    int ends[2], counts[2] = {0, 0};
+    for (int i = 0; i < wanted; i++) {
+        int ok = pipe(ends) == 0;
+        counts[0] += ok;
+        counts[1] += !ok && errno == ENFILE;
+    }
+    // A copy is no other pipe.
+    dup(ends[0]);
+    write(1, counts, sizeof counts);
+    pause();
+    return 0;
+}
+
+static void log_names_who_has_the_most(void) {
+    static const char *const names[] = {MODEST, TAKES_THE_REST};
+    static const char *const wanted[] = {"5", "1000"};
+    long soft = setting("/proc/sys/fs/pipe-user-pages-soft", 0);
+    long hard = setting("/proc/sys/fs/pipe-user-pages-hard", 400);
+    pid_t children[2];
+    int counts[2][2] = {{0}};
+    for (int i = 0; i < 2; i++) {
+        int output[2];
+        pipe(output);
+        symlink("/checks/lowmemory", names[i]);
+        children[i] = fork();
+        if (children[i] == 0) {
+            dup2(output[1], 1);
+            close(output[0]);
+            close(output[1]);
+            become(GREEDY);
+            execl(names[i], names[i], wanted[i], NULL);
+            _exit(4);
+        }
+        close(output[1]);
+        read(output[0], counts[i], sizeof counts[i]);
+        close(output[0]);
+    }
+    // 17 pages each, and then 3 for small ones: 5 * 17 + 18 * 17 + 3 * 3 = 400.
+    expect("one has five pipes", counts[0][0] == 5 && counts[0][1] == 0);
+    expect("the other one gets ENFILE many times", counts[1][0] == 21 && counts[1][1] == 979);
+    for (int i = 0; i < 2; i++) {
+        kill(children[i], SIGKILL);
+        waitpid(children[i], NULL, 0);
+        unlink(names[i]);
+    }
+    // 0 is no limit, as on Linux.
+    setting("/proc/sys/fs/pipe-user-pages-hard", 0);
+    int output[2];
+    pipe(output);
+    pid_t child = fork();
+    if (child == 0) {
+        dup2(output[1], 1);
+        become(GREEDY);
+        keep_pipes(100);
+    }
+    read(output[0], counts[0], sizeof counts[0]);
+    expect("with 0 there is no limit", counts[0][0] == 100 && counts[0][1] == 0);
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    close(output[0]);
+    close(output[1]);
+    setting("/proc/sys/fs/pipe-user-pages-soft", soft);
+    setting("/proc/sys/fs/pipe-user-pages-hard", hard);
+}
+
+int main(int count, char **arguments) {
+    if (count > 1) {
+        return keep_pipes(atoi(arguments[1]));
+    }
     // One write for each line: the shell prints meanwhile.
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (getpid() == 1) {
@@ -997,6 +1227,11 @@ int main(void) {
     expect("too many children: ENOMEM", succeeded(run(leave_children)));
     expect("too many files: ENOMEM", succeeded(run(create_many)));
     expect("a program starts again", succeeded(run(clean_up)));
+
+    log_names_who_has_the_most();
+    neighbour_gets_memory("pipes", 1, hoard_pipes);
+    neighbour_gets_memory("pipes", MOST_HOARDERS, hoard_pipes);
+    shell_with_little_room();
 
     cached_files();
     changed_files();

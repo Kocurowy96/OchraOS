@@ -35,6 +35,8 @@ mod locks;
 #[cfg(feature = "selftest")]
 mod mapped;
 #[cfg(feature = "selftest")]
+mod quota;
+#[cfg(feature = "selftest")]
 mod root;
 #[cfg(feature = "selftest")]
 mod storage;
@@ -80,9 +82,10 @@ pub fn runs_user_tests(command_line: &str) -> bool {
             .any(|argument| argument == "test=usertests")
 }
 
-/// Runs the test programs from `/tests`, one at a time, and logs one line per program: how
-/// it ended, and its output in hexadecimal (so the line stays one line whatever the program
-/// printed). `cargo xtask test` runs the same programs on the host Linux and compares.
+/// Runs the test programs from `/tests`, one at a time, and logs for each its output, and how it
+/// ended. The output is in hexadecimal (so a line stays one line whatever the program printed),
+/// and in parts: the end of a very long line is lost when there is no room for it in the serial
+/// port's buffer. `cargo xtask test` runs the same programs on the host Linux and compares.
 ///
 /// As on the host, stdin is empty (`/dev/null`), stdout is a pipe read until its end (so
 /// output from children that outlive the program counts too), stderr is the console.
@@ -104,11 +107,15 @@ fn run_user_tests() -> ! {
         let (ending, output) = run_user_test(name);
         let took = (crate::time::monotonic() - started) / 1_000_000;
         log::debug!("user test {name} took {took} ms");
-        let hex: alloc::string::String = output
-            .iter()
-            .map(|byte| alloc::format!("{byte:02x}"))
-            .collect();
-        log::info!("user test {name}: {ending}, output {hex}");
+        for part in output.chunks(1024) {
+            let hex: alloc::string::String = part
+                .iter()
+                .map(|byte| alloc::format!("{byte:02x}"))
+                .collect();
+            log::info!("user test {name} wrote {hex}");
+        }
+        // With the length, a part that is missing shows.
+        log::info!("user test {name}: {ending}, {} bytes", output.len());
     }
     log::info!("user tests: {} programs finished", names.len());
 
@@ -236,7 +243,7 @@ fn run_user_test(name: &str) -> (alloc::string::String, alloc::vec::Vec<u8>) {
 
     let path = alloc::format!("/tests/{name}");
     PROGRAM_STARTED.store(crate::time::ticks(), core::sync::atomic::Ordering::Relaxed);
-    let (reader, writer) = pipe();
+    let [reader, writer] = pipe().expect("root has no limit");
     let mut files = FdTable::default();
     let descriptor = |file, mode| Descriptor {
         file: OpenFile::new(file, mode),
@@ -620,6 +627,7 @@ pub fn spawn_tasks() {
     spawn_user_program("hello");
     storage::spawn_readers();
     locks::spawn_tasks();
+    quota::spawn_tasks();
     events::spawn_tasks();
     cow::spawn_tasks();
 }
@@ -674,6 +682,7 @@ pub fn tasks_finished() -> bool {
     return TASKS_DONE.load(core::sync::atomic::Ordering::Acquire) == 2
         && storage::readers_finished()
         && locks::finished()
+        && quota::finished()
         && events::finished()
         && cow::finished()
         && !USER_TESTS_RUNNING.load(core::sync::atomic::Ordering::Acquire);

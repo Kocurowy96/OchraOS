@@ -27,6 +27,7 @@ use crate::errno::{
 use crate::pipe::Pipe;
 use crate::pressure;
 use crate::process::number::Identity;
+use crate::quota::Kept;
 use crate::sched::WaitQueue;
 use crate::timerfd::TimerFile;
 use crate::vfs::{Credentials, InodeRef, Metadata, NewNode, Path, mode};
@@ -104,6 +105,11 @@ pub trait File: Send + Sync {
 
     /// For one end of a pipe or FIFO: the pipe.
     fn pipe(&self) -> Option<&Arc<Pipe>> {
+        None
+    }
+
+    /// What it keeps in the kernel's memory for a user, if that is limited (`quota`).
+    fn kept(&self) -> Option<Kept> {
         None
     }
 

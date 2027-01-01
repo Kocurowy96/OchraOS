@@ -18,8 +18,11 @@ use ochra_frame::mm::FRAME_SIZE;
 use ochra_frame::mm::frames::{self, Frame};
 use ochra_frame::sync::IrqMutex;
 
-use crate::errno::{EAGAIN, EBADF, EBUSY, EINVAL, ENOMEM, ENOTTY, ENXIO, EPERM, EPIPE, Errno};
+use crate::errno::{
+    EAGAIN, EBADF, EBUSY, EINVAL, ENFILE, ENOMEM, ENOTTY, ENXIO, EPERM, EPIPE, Errno,
+};
 use crate::file::{File, anonymous_metadata, events, flags, nameless_number};
+use crate::quota::{self, Kept, Limit, Share};
 use crate::sched::WaitQueue;
 use crate::syscall::write_user;
 use crate::thread;
@@ -28,6 +31,9 @@ use crate::vfs::{Metadata, Path, Timestamp, mode};
 const PAGE: usize = FRAME_SIZE as usize;
 /// How much a pipe holds at first: Linux's default, 16 pages.
 const DEFAULT_CAPACITY: usize = 16 * PAGE;
+/// How much a new one holds if its user has too much in pipes already ([`Limit::Soft`]), as on
+/// Linux. With a single page a writer and a reader would hardly ever run at the same time.
+const SMALL_CAPACITY: usize = 2 * PAGE;
 /// How much a program that is not root may make it hold (`/proc/sys/fs/pipe-max-size`).
 const MAX_CAPACITY: usize = 1024 * 1024;
 /// Writes up to this size are atomic: never mixed with other writers' bytes (POSIX).
@@ -54,6 +60,8 @@ pub struct Pipe {
 struct PipeState {
     buffer: PipeBuffer,
     capacity: usize,
+    /// What it counts for the user who made it: as much as it can hold, full or not.
+    share: Share,
     /// How many have it open for reading, and for writing.
     readers: usize,
     writers: usize,
@@ -137,13 +145,33 @@ impl PipeBuffer {
     }
 }
 
+/// The most pages that `capacity` bytes take: they may begin in the middle of the first one.
+fn pages_for(capacity: usize) -> u64 {
+    (capacity / PAGE + 1) as u64
+}
+
 impl Pipe {
-    fn new() -> Arc<Self> {
+    /// `ENFILE` if its user has too much in pipes for even a small one.
+    fn new() -> Result<Arc<Self>, Errno> {
         let credentials = thread::credentials();
-        Arc::new(Self {
+        let mut share = Share::new(credentials.user);
+        let (soft, hard) = match credentials.is_root() {
+            true => (Limit::None, Limit::None),
+            false => (Limit::Soft, Limit::Hard),
+        };
+        let capacity = if share.set(pages_for(DEFAULT_CAPACITY), soft) {
+            DEFAULT_CAPACITY
+        } else if share.set(pages_for(SMALL_CAPACITY), hard) {
+            SMALL_CAPACITY
+        } else {
+            quota::tell_limit(credentials.user);
+            return Err(ENFILE);
+        };
+        Ok(Arc::new(Self {
             state: IrqMutex::new(PipeState {
                 buffer: PipeBuffer::default(),
-                capacity: DEFAULT_CAPACITY,
+                capacity,
+                share,
                 readers: 0,
                 writers: 0,
                 readers_ever: 0,
@@ -155,7 +183,7 @@ impl Pipe {
             created: Timestamp::now(),
             inode: nameless_number(),
             owner: (credentials.effective_user, credentials.effective_group),
-        })
+        }))
     }
 
     /// `F_GETPIPE_SZ`.
@@ -171,12 +199,18 @@ impl Pipe {
             return Err(EINVAL);
         }
         let capacity = size.max(PAGE).next_power_of_two();
-        if capacity > MAX_CAPACITY && !is_root {
+        let mut state = self.state.lock();
+        let more = capacity > state.capacity;
+        if more && capacity > MAX_CAPACITY && !is_root {
             return Err(EPERM);
         }
-        let mut state = self.state.lock();
         if state.buffer.length > capacity {
             return Err(EBUSY);
+        }
+        let limit = if is_root { Limit::None } else { Limit::Soft };
+        // Less is always allowed, also above the limit.
+        if !state.share.set(pages_for(capacity), limit) {
+            return Err(EPERM);
         }
         state.capacity = capacity;
         drop(state);
@@ -199,11 +233,11 @@ pub struct PipeEnd {
 }
 
 /// Creates a pipe and returns its read end and write end.
-pub fn pipe() -> (Arc<dyn File>, Arc<dyn File>) {
-    let pipe = Pipe::new();
+pub fn pipe() -> Result<[Arc<dyn File>; 2], Errno> {
+    let pipe = Pipe::new()?;
     let reader = open(&pipe, flags::O_RDONLY);
     let writer = open(&pipe, flags::O_WRONLY);
-    (reader, writer)
+    Ok([reader, writer])
 }
 
 /// Opens a pipe once more (through `/proc/<pid>/fd`), which never waits.
@@ -226,6 +260,8 @@ pub fn open_fifo(path: Path, access_mode: u32, nonblocking: bool) -> Result<Arc<
         let pipe = match fifos.get(&key).and_then(Weak::upgrade) {
             Some(pipe) => pipe,
             None => {
+                // Linux's error for a FIFO, where a pipe gets `ENFILE`.
+                let new = new.map_err(|_| ENOMEM)?;
                 fifos.retain(|_, pipe| pipe.strong_count() > 0);
                 fifos.insert(key, Arc::downgrade(&new));
                 new
@@ -443,6 +479,11 @@ impl File for PipeEnd {
 
     fn pipe(&self) -> Option<&Arc<Pipe>> {
         Some(&self.pipe)
+    }
+
+    fn kept(&self) -> Option<Kept> {
+        let state = self.pipe.state.lock();
+        Some(state.share.kept(Arc::as_ptr(&self.pipe).addr()))
     }
 }
 

@@ -64,6 +64,10 @@ Stage 4, full userspace (in progress).
 
 - The inode number of a pipe was an address in the kernel's memory. Every program could read it
   with `fstat` or in `/proc/<pid>/fd`, which is a help for an attack on the kernel.
+- One program could fill all the memory with pipes that nobody reads, and nothing was left for the
+  programs of others. Now a user has a limit for it, as on Linux (`pipe-user-pages-soft` and
+  `pipe-user-pages-hard` in `/proc/sys/fs`), and the second one is on from the start. The log says
+  which program has the most.
 
 ## Stage 3: files and disks — 2026-12-23
 

@@ -49,6 +49,11 @@ struct Case {
     anywhere: &'static [&'static str],
 }
 
+/// What the kernel says when `/checks/lowmemory` has used up what a user may have: the program with
+/// the most of it, by a name that holds the end of a line, and not the one that has five pipes.
+const LIMIT_IN_LOG: &str = "user 4003 is at the limit for pipes, 1600 kB: \
+     /tmp/gree\\ndy has the most, 1260 kB (process ";
+
 /// Lines that must appear in every boot, before the kernel does anything case-specific.
 const BOOT: &[&str] = &[
     r"/\_____/\",
@@ -225,24 +230,31 @@ const CASES: &[Case] = &[
             "self-test disk reader 3: 40 reads checked",
             "self-test disk interrupts: ok",
             "self-test lock contention: ok",
+            "self-test quota: ok",
             "self-test epoll: ok",
             // The keys typed on the console came by interrupt.
             "ttyS0: first input interrupt",
             "boot finished, idling",
         ],
     },
-    // The syscall test programs; their results are compared with the host afterwards.
+    // The syscall test programs; their results are compared with the host afterwards. In two
+    // boots, as all of them together would come near the time limit ([`programs_of`]).
     Case {
-        name: "usertests",
+        name: USER_TESTS[0],
         command_line: "test=usertests",
         qemu_args: &[],
         initramfs: true,
         profile: Profile::Debug,
-        expected: &[
-            "programs finished",
-            "no frames or heap memory leaked",
-            "boot finished, idling",
-        ],
+        expected: USER_TESTS_EXPECTED,
+        anywhere: &[],
+    },
+    Case {
+        name: USER_TESTS[1],
+        command_line: "test=usertests",
+        qemu_args: &[],
+        initramfs: true,
+        profile: Profile::Debug,
+        expected: USER_TESTS_EXPECTED,
         anywhere: &[],
     },
     // Init must never end: the kernel panics, as Linux does. `/bin/hello` exits at once.
@@ -427,6 +439,9 @@ const CASES: &[Case] = &[
         expected: &[
             "init: starting a shell",
             "Out of memory: Killed process",
+            LIMIT_IN_LOG,
+            // Another user in the same minute: each has a line of their own.
+            "user 4001 is at the limit for pipes, ",
             "lowmemory: a fork bomb is running, shell?",
             "shell answers 42 beside the bomb",
             "lowmemory: everybody watches the terminal, shell?",
@@ -435,7 +450,7 @@ const CASES: &[Case] = &[
             "shell answers 43 without memory",
             "lowmemory: it is over, shell?",
             "shell answers 44 as before",
-            "lowmemory: all 51 checks passed",
+            "lowmemory: all 61 checks passed",
         ],
         anywhere: &["boot finished, idling"],
     },
@@ -456,11 +471,14 @@ const CASES: &[Case] = &[
             "init: checks done",
             "init: starting a shell",
             "Out of memory: Killed process",
+            LIMIT_IN_LOG,
+            // Another user in the same minute: each has a line of their own.
+            "user 4001 is at the limit for pipes, ",
             "shell answers 42 beside the bomb",
             "shell answers 45 while watched",
             "shell answers 43 without memory",
             "shell answers 44 as before",
-            "lowmemory: all 71 checks passed",
+            "lowmemory: all 81 checks passed",
         ],
         anywhere: &["boot finished, idling"],
     },
@@ -822,12 +840,39 @@ const LONG_BOOT: Duration = Duration::from_secs(60);
 /// How long to keep reading after a final line, to catch the rest of a panic message.
 const DRAIN_TIME: Duration = Duration::from_millis(500);
 
+/// The cases that run the programs of `userspace/tests`, each of them half.
+const USER_TESTS: [&str; 2] = ["usertests", "usertests2"];
+const USER_TESTS_EXPECTED: &[&str] = &[
+    "programs finished",
+    "no frames or heap memory leaked",
+    "boot finished, idling",
+];
+
+/// The programs that the case `case` runs, of `all` there are. Those that were chosen all run in the
+/// first one. Otherwise each case gets every second one of the list, so that a new program is in
+/// one of them without anybody having to think of it.
+fn programs_of<'a>(case: &str, all: &[&'a str], chosen: Option<&str>) -> Vec<&'a str> {
+    let Some(half) = USER_TESTS.iter().position(|name| *name == case) else {
+        return Vec::new();
+    };
+    if let Some(chosen) = chosen {
+        let is_chosen = |name: &&str| half == 0 && chosen.split(',').any(|other| other == *name);
+        return all.iter().copied().filter(is_chosen).collect();
+    }
+    let mut all = all.to_vec();
+    all.sort_unstable();
+    all.into_iter()
+        .skip(half)
+        .step_by(USER_TESTS.len())
+        .collect()
+}
+
 /// What `cargo xtask test` runs: some of the [`CASES`] (all by default), each booted
 /// `repeat` times, to chase a failure that comes only now and then.
 pub struct Selection {
     cases: Vec<&'static Case>,
     repeat: u32,
-    /// The programs that the `usertests` case runs, separated by commas; `None`: all.
+    /// The programs that the `usertests` case runs, separated by commas; `None`: all, in two cases.
     programs: Option<String>,
 }
 
@@ -861,6 +906,9 @@ pub fn parse(arguments: &[String]) -> Result<Selection> {
     if cases.is_empty() {
         cases = CASES.iter().collect();
     }
+    if programs.is_some() {
+        cases.retain(|case| case.name != USER_TESTS[1]);
+    }
     Ok(Selection {
         cases,
         repeat,
@@ -886,6 +934,16 @@ pub fn run(selection: &Selection) -> Result<()> {
         programs,
         tree,
     } = userspace::build()?;
+    let tests: Vec<&str> = programs
+        .iter()
+        .filter_map(|program| program.path.strip_prefix("/tests/"))
+        .collect();
+    let chosen = selection.programs.as_deref();
+    if let Some(chosen) = chosen
+        && let Some(unknown) = chosen.split(',').find(|name| !tests.contains(name))
+    {
+        return Err(format!("there is no test program {unknown:?}").into());
+    }
     let image = build_dir()?.join("test.img");
     let disks = disk::build(&build_dir()?, &tree)?;
 
@@ -907,12 +965,11 @@ pub fn run(selection: &Selection) -> Result<()> {
                 _ => &debug_kernel,
             };
             let with_initramfs = case.initramfs.then_some(initramfs.as_path());
-            let command_line = match &selection.programs {
-                Some(names) if case.name == "usertests" => {
-                    format!("{} programs={names}", case.command_line)
-                }
-                _ => String::from(case.command_line),
-            };
+            let mut command_line = String::from(case.command_line);
+            let own_tests = programs_of(case.name, &tests, chosen);
+            if !own_tests.is_empty() {
+                command_line += &format!(" programs={}", own_tests.join(","));
+            }
             image::create(&image, kernel, &bootloader, with_initramfs, &command_line)?;
             step(&format!("test {}: booting{suffix}", case.name));
             let typing = TYPING.iter().find(|typing| typing.case == case.name);
@@ -1001,22 +1058,14 @@ pub fn run(selection: &Selection) -> Result<()> {
         &mut |log| check_partition_sums(log, &sum).map(|()| PATTERN_PARTITIONS.join(", ")),
     );
     // Stage 2: Linux programs behave the same on OchraOS as on Linux.
-    let chosen = |name: &str| match &selection.programs {
-        Some(names) => names.split(',').any(|other| other == name),
-        None => true,
-    };
-    let tests: Vec<&userspace::Program> = programs
-        .iter()
-        .filter(|program| program.path.strip_prefix("/tests/").is_some_and(chosen))
-        .collect();
-    if let Some(names) = &selection.programs {
-        let known = |name: &&str| tests.iter().any(|test| test.path[7..] == **name);
-        if let Some(unknown) = names.split(',').find(|name| !known(name)) {
-            return Err(format!("there is no test program {unknown:?}").into());
-        }
-    }
-    let mut on_host = Vec::new();
-    if !logs_of("usertests").is_empty() {
+    let booted = |case: &str| selection.cases.iter().any(|booted| booted.name == case);
+    let halves = USER_TESTS
+        .into_iter()
+        .filter(|case| booted(case))
+        .map(|case| (case, programs_of(case, &tests, chosen)))
+        .collect::<Vec<_>>();
+    let mut on_host = BTreeMap::new();
+    if !halves.is_empty() {
         let host = Host::new()?;
         if boots_passed {
             // Nobody needs to look into them, and what is not on the disk yet never has to go.
@@ -1026,46 +1075,21 @@ pub fn run(selection: &Selection) -> Result<()> {
         step("writing what the boots have left to the disk");
         eprintln!("    ok ({:.1} s)", host.sync()?.as_secs_f64());
         step("running the test programs on the host");
-        for program in &tests {
-            on_host.push(host_result(program, &host)?);
+        for program in &programs {
+            if let Some(name) = program.path.strip_prefix("/tests/")
+                && halves.iter().any(|(_, names)| names.contains(&name))
+            {
+                on_host.insert(name, host_result(program, &host)?);
+            }
         }
     }
-    across(
-        "linux abi: user programs give the same results as on the host",
-        "usertests",
-        &mut |log| {
-            let mut differences = Vec::new();
-            for (program, on_host) in tests.iter().zip(&on_host) {
-                let name = &program.path["/tests/".len()..];
-                let on_host = match on_host {
-                    Ok(outcome) => outcome,
-                    Err(problem) => {
-                        differences.push(format!("{name}: {problem}"));
-                        continue;
-                    }
-                };
-                // Two that say nothing are not the same result: neither has tried anything.
-                if on_host.output.is_empty() {
-                    differences.push(format!("{name}: it prints nothing on the host"));
-                    continue;
-                }
-                match result_in_log(log, name) {
-                    Some(in_ochra) if in_ochra == *on_host => {}
-                    Some(in_ochra) => differences.push(format!(
-                        "{name}:\n      host:    {}\n      OchraOS: {}",
-                        on_host.describe(),
-                        in_ochra.describe()
-                    )),
-                    None => differences.push(format!("{name}: no result in the log")),
-                }
-            }
-            if differences.is_empty() {
-                Ok(format!("{} programs", tests.len()))
-            } else {
-                Err(differences.join("\n    "))
-            }
-        },
-    );
+    for (case, names) in &halves {
+        across(
+            "linux abi: user programs give the same results as on the host",
+            case,
+            &mut |log| compare_with_host(log, names, &on_host),
+        );
+    }
 
     // KASLR: Limine picks a new random address at every boot. The chance that all boots land
     // on the same one by accident is negligible (the offset is chosen in 4 KiB steps).
@@ -1229,24 +1253,86 @@ fn host_is_root() -> Result<bool> {
     Ok(effective == "0")
 }
 
-/// Finds `user test <name>: <ending>, output <hex>` in the log.
-fn result_in_log(log: &str, name: &str) -> Option<Outcome> {
+/// What the log says of the test program `name`: lines `user test <name> wrote <hex>`, then one
+/// `user test <name>: <ending>, <length> bytes`. An error if it does not say all of it.
+fn result_in_log(log: &str, name: &str) -> std::result::Result<Outcome, String> {
     let log = strip_ansi(log);
-    let prefix = format!("user test {name}: ");
-    let line = log
-        .lines()
-        .find_map(|line| Some(&line[line.find(&prefix)? + prefix.len()..]))?;
-    // An empty output leaves nothing after "output" (the trailing space is trimmed).
-    let (ending, hex) = line.trim_end().split_once(", output")?;
-    let hex = hex.trim_start();
-    let output = (0..hex.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(hex.get(index..index + 2)?, 16).ok())
-        .collect::<Option<Vec<u8>>>()?;
-    Some(Outcome {
-        ending: ending.to_string(),
-        output,
-    })
+    let wrote = format!("user test {name} wrote ");
+    let ended = format!("user test {name}: ");
+    let mut output = Vec::new();
+    for line in log.lines() {
+        if let Some((_, hex)) = line.split_once(&wrote) {
+            let hex = hex.trim_end();
+            for index in (0..hex.len()).step_by(2) {
+                let byte = hex
+                    .get(index..index + 2)
+                    .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+                    .ok_or("a line of its output is damaged in the log")?;
+                output.push(byte);
+            }
+        } else if let Some((_, end)) = line.split_once(&ended) {
+            let (ending, length) = end
+                .trim_end()
+                .trim_end_matches(" bytes")
+                .rsplit_once(", ")
+                .ok_or("the line about its end is damaged in the log")?;
+            if length != output.len().to_string() {
+                return Err(format!(
+                    "it wrote {length} bytes, and {} of them are in the log",
+                    output.len()
+                ));
+            }
+            return Ok(Outcome {
+                ending: ending.to_string(),
+                output,
+            });
+        }
+    }
+    Err(String::from("no result in the log"))
+}
+
+/// Whether the programs `names` did in OchraOS, by its log, what they did on the host.
+fn compare_with_host(
+    log: &str,
+    names: &[&str],
+    on_host: &BTreeMap<&str, std::result::Result<Outcome, String>>,
+) -> std::result::Result<String, String> {
+    let mut differences = Vec::new();
+    for name in names {
+        let on_host = match on_host.get(name) {
+            Some(Ok(outcome)) => outcome,
+            Some(Err(problem)) => {
+                differences.push(format!("{name}: {problem}"));
+                continue;
+            }
+            None => {
+                differences.push(format!("{name}: it did not run on the host"));
+                continue;
+            }
+        };
+        // Two that say nothing are not the same result: neither has tried anything.
+        if on_host.output.is_empty() {
+            differences.push(format!("{name}: it prints nothing on the host"));
+            continue;
+        }
+        match result_in_log(log, name) {
+            Ok(in_ochra) if in_ochra == *on_host => {}
+            Ok(in_ochra) => differences.push(format!(
+                "{name}:\n      host:    {}\n      OchraOS: {}",
+                on_host.describe(),
+                in_ochra.describe()
+            )),
+            Err(problem) => differences.push(format!("{name}: {problem}")),
+        }
+    }
+    if names.is_empty() {
+        return Err(String::from("no program was to run"));
+    }
+    if differences.is_empty() {
+        Ok(format!("{} programs", names.len()))
+    } else {
+        Err(differences.join("\n    "))
+    }
 }
 
 /// Saves the log of a failed boot under `build/failed/`, with the reason and QEMU's error
@@ -1442,6 +1528,7 @@ fn check(case: &Case, log: &str) -> std::result::Result<(), String> {
         }
     }
 
+    check_limit_lines(kernel_log)?;
     for line in case.anywhere {
         if !kernel_log.contains(line) {
             return Err(format!("missing: {line:?}"));
@@ -1455,6 +1542,23 @@ fn check(case: &Case, log: &str) -> std::result::Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The kernel says at most once a minute that a user is at the limit for pipes, however often a
+/// program tries. A boot is over after [`BOOT_TIMEOUT`], so there can be two lines for each.
+fn check_limit_lines(log: &str) -> std::result::Result<(), String> {
+    let most = 1 + (BOOT_TIMEOUT.as_secs() / 60) as usize;
+    let mut lines: BTreeMap<&str, usize> = BTreeMap::new();
+    for (at, _) in log.match_indices(" is at the limit for pipes") {
+        let user = log[..at].rsplit(' ').next().unwrap_or_default();
+        *lines.entry(user).or_default() += 1;
+    }
+    match lines.iter().find(|(_, count)| **count > most) {
+        Some((user, count)) => Err(format!(
+            "the limit of user {user} is in the log {count} times"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Checks that the steps of tasks A and B interleave: only their order counts, never timing.
@@ -1532,7 +1636,7 @@ fn strip_ansi(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CASES, parse};
+    use super::{CASES, USER_TESTS, parse, programs_of, result_in_log};
 
     fn arguments(text: &str) -> Vec<String> {
         text.split_whitespace().map(String::from).collect()
@@ -1551,6 +1655,64 @@ mod tests {
         let names: Vec<&str> = selection.cases.iter().map(|case| case.name).collect();
         assert_eq!(names, ["onecpu", "boot"]);
         assert_eq!(selection.repeat, 3);
+    }
+
+    #[test]
+    fn a_result_is_read_whole_or_not_at_all() {
+        let log = "x: user test pipe wrote 6f6b\nother\nx: user test pipe wrote 0a\n\
+                   x: user test pipes wrote 00\nx: user test pipe: exit 0, 3 bytes\n\
+                   x: user test quiet: signal 9, 0 bytes\n";
+        let result = result_in_log(log, "pipe").expect("whole");
+        assert_eq!(
+            (result.ending.as_str(), &*result.output),
+            ("exit 0", &b"ok\n"[..])
+        );
+        let result = result_in_log(log, "quiet").expect("whole");
+        assert_eq!(
+            (result.ending.as_str(), &*result.output),
+            ("signal 9", &b""[..])
+        );
+        assert!(result_in_log(log, "fork").is_err());
+        // A part that is missing, one that was cut, and one with another line in it.
+        assert!(result_in_log(&log.replace("user test pipe wrote 0a", ""), "pipe").is_err());
+        assert!(result_in_log(&log.replace("6f6b", "6f6"), "pipe").is_err());
+        assert!(result_in_log(&log.replace("6f6b", "6f[DEBUG"), "pipe").is_err());
+    }
+
+    #[test]
+    fn every_program_runs_in_one_half() {
+        let all = ["pipe", "fork", "futex", "write", "epoll"];
+        let mut seen: Vec<&str> = USER_TESTS
+            .iter()
+            .flat_map(|case| programs_of(case, &all, None))
+            .collect();
+        assert_eq!(seen.len(), all.len());
+        seen.sort_unstable();
+        assert_eq!(seen, ["epoll", "fork", "futex", "pipe", "write"]);
+        // Both halves have something to do, and the others nothing.
+        assert!(
+            USER_TESTS
+                .iter()
+                .all(|case| programs_of(case, &all, None).len() >= 2)
+        );
+        assert!(programs_of("boot", &all, None).is_empty());
+    }
+
+    #[test]
+    fn chosen_programs_run_in_the_first_half_alone() {
+        let all = ["pipe", "fork", "futex"];
+        assert_eq!(
+            programs_of(USER_TESTS[0], &all, Some("futex,pipe")),
+            ["pipe", "futex"]
+        );
+        assert!(programs_of(USER_TESTS[1], &all, Some("futex,pipe")).is_empty());
+        let selection = parse(&arguments("--programs pipe")).expect("valid");
+        assert!(
+            selection
+                .cases
+                .iter()
+                .all(|case| case.name != USER_TESTS[1])
+        );
     }
 
     #[test]

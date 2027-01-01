@@ -39,6 +39,7 @@ use crate::memory::MappedFile;
 use crate::pressure;
 use crate::process::number::{self, Identity};
 use crate::process::{self, Process};
+use crate::quota;
 use crate::sched;
 use crate::signal::{self, Masks};
 use crate::syscall::{ABI_TARGET_RELEASE, SYSTEM_NAME, VERSION};
@@ -986,9 +987,17 @@ const SETTINGS: &[(&str, Maker)] = &[
     }),
 ];
 
-const FILE_SETTINGS: &[(&str, Maker)] = &[("epoll", || {
-    synthetic::directory(attributes(31, 0o555, (0, 0)), Box::new(EPOLL_SETTINGS))
-})];
+const FILE_SETTINGS: &[(&str, Maker)] = &[
+    ("epoll", || {
+        synthetic::directory(attributes(31, 0o555, (0, 0)), Box::new(EPOLL_SETTINGS))
+    }),
+    ("pipe-user-pages-hard", || {
+        number_file(33, quota::hard, quota::set_hard)
+    }),
+    ("pipe-user-pages-soft", || {
+        number_file(34, quota::soft, quota::set_soft)
+    }),
+];
 
 const EPOLL_SETTINGS: &[(&str, Maker)] = &[("max_user_watches", || {
     number_file(32, epoll::max_watches, epoll::set_max_watches)
