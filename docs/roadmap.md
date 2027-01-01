@@ -184,6 +184,9 @@ Checklist (the decisions behind it are in `docs/decisions.md`, 2026-12-23):
         (`docs/events.md`)
   - [x] P4a2: process numbers that are used again; `pidfd`, `waitid`
   - [ ] P4a3: of the sockets only `socketpair`, with `sendmsg` and `recvmsg`
+  - [ ] P4a4: starting and ending a process takes 2 ms in most cases and 0.16 ms in some. First
+        measure where the time goes: which step, and on which CPU. Before P4b, as
+        `multiprocessing` starts many processes
   - [ ] P4b: python with threads, asyncio, `multiprocessing` (the `fork` method), sqlite3, file
         locks, and chosen modules of CPython's own tests, with the reason for each test left out
 - [ ] P5: the OOM killer with `oom_score_adj`, `MADV_FREE`; `switch_root` and `root=UUID=` with
@@ -192,6 +195,10 @@ Checklist (the decisions behind it are in `docs/decisions.md`, 2026-12-23):
 Not in this stage: AVX, the vDSO, swap, other sockets, a real mkinitcpio image.
 
 ## Stage 5 — Network and init
+
+First step, before there are more places that ask it: the hook for Ochra Guard learns which program
+asks, for which place and what for, and is asked before any lock is taken (`docs/security.md`, "What
+the hook of today lacks"). It still allows everything.
 
 virtio-net, virtio-blk and virtio-scsi (the same queues; many virtual machines offer their
 disks only through the last one), TCP/IP (e.g. smoltcp), sockets (also what python's
@@ -246,6 +253,9 @@ A/B updates and recovery (`docs/updates.md`) need: the first step of `ochra-boot
 slot before Limine; writing to FAT; the system image checked as it is read; a driver for the
 hardware watchdog; a restart after a panic; encryption of the data partition. First of all, a small
 trial of `ochra-boot` against systemd-boot.
+
+Ochra Guard with its levels, rules and prompts (`docs/security.md`), and with it Landlock's
+syscalls. On a server without a desktop, its command.
 
 One base image (rootfs), from which the server edition and the container `ochra-box create ochraos`
 are made.

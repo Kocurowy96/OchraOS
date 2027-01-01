@@ -87,7 +87,9 @@ Stored and checked from P1, although every process runs as root for now:
   file only if some execute bit is set;
 - `may_access` is the only place that decides about access: every syscall asks it, nothing
   checks mode bits itself. It has a hook for later policy (Ochra Guard), called after the
-  mode bits allow the access and able only to refuse it, as Linux security modules (LSM) do;
+  mode bits allow the access and able only to refuse it, as Linux security modules (LSM) do.
+  It does not know the program, the place of the file or the kind of access yet
+  (`docs/security.md`, "What the hook of today lacks");
 - `may_delete(directory, victim, credentials)` adds the sticky bit rule (restricted
   deletion): in a directory with mode bit `S_ISVTX` (as `/tmp`, mode 1777) only the owner
   of the entry, the owner of the directory or root may remove or rename it;

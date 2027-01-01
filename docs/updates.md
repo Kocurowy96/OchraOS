@@ -148,9 +148,110 @@ disk could put one back.
   the three has the new one, and never locks out what the computer may need to fall back to.
   Recovery counts with the oldest of its parts. While its image is not valid, or the manifest of a
   slot cannot be read, nothing goes up.
-- It is kept in a counter of the TPM, if there is one; otherwise in an EFI variable that only
-  programs started by the firmware can change, not the running system (without the attribute for
-  runtime access). With Secure Boot off neither stops somebody who can start a program of their own.
+- It is kept **for this installation,** together with the installation's ID: in the TPM, if there
+  is one, as a value that `ochra-boot` writes and then locks until the next restart; otherwise in
+  an EFI variable that only programs started by the firmware can see and change, not the running
+  system (without the attribute for runtime access). With Secure Boot off neither stops somebody
+  who can start a program of their own.
+- Not in one of the TPM's *counters*. These never go down, not even when one is deleted and made
+  anew. A computer could not be set up with an older version any more, even with an empty disk.
+- **The data partition carries the number as well,** protected by its key. A version that is lower
+  than that closes it again.
+
+**For an installation that exists the number never goes down.** There is no key, no screen and no
+setting for it, not for the owner either. Otherwise somebody with the laptop in their hands could
+start an old version with a hole, and wait until the owner types the password of the disk.
+
+**An older version can only begin anew, on erased data.** "Erased" must not mean what the disk
+says, as who has the laptop can write to the disk what they like, also put back a copy. So it
+hangs on a secret that is not on the disk:
+
+- To open the data partition takes **two things: what the user types, and a secret of this
+  installation.** `ochra-boot` keeps the secret next to the number, locked in the same way, and
+  hands it only to a version that is not below the number.
+- If the version on the disk is lower than any number that `ochra-boot` knows, it stops and says:
+
+  > This is an older version of OchraOS with known holes. It can only start as a new
+  > installation. **The files of the installation from 3 March will be lost for good,** unless
+  > you have its recovery key. If you have not installed this yourself, switch the computer off,
+  > and do not type your password.
+
+- **Nothing happens by one key.** "Switch off" is chosen beforehand, and is what happens by itself
+  after a minute. To go on, somebody has to type the word `DELETE`. (Not "hold a key": a firmware
+  does not tell reliably that a key is held. And that word is in the same place on the usual Latin
+  keyboards, as the firmware does not know the layout.)
+- Only then `ochra-boot` **destroys the secret of the old installation,** and after that begins a
+  new one with a number, an ID and a secret of its own. From then on the password alone opens
+  nothing of the old data, in no version, not even from a copy of the disk.
+- `ochra-boot` remembers the old number, and shows the same text, without the question, at every
+  start until the system is updated. So the owner sees it, if somebody else has done this.
+
+What is left:
+
+- **The recovery key** opens the data without the secret: that is what it is for. Who types it
+  into an old version has to rely on that version closing the data again. Therefore the last
+  sentence of the text.
+- Who has the laptop can make the data unreadable but for the recovery key. They could break the
+  disk as well.
+- Without Secure Boot, or without encryption, none of this holds: then who has the laptop reads
+  the disk or starts what they like.
+
+### Where the secret is, with a TPM and without
+
+| | TPM 2.0 | No TPM, or only an old TPM 1.2 |
+| --- | --- | --- |
+| Where the secret and the number are | in the TPM | in an EFI variable, in the memory chip of the firmware |
+| A program with root, while the system runs | cannot read the secret: it is locked until the restart | cannot read it: the variable is not visible any more |
+| Somebody who changes only the disk | gets nothing | gets nothing |
+| Somebody who starts another system on this computer | gets nothing, if the value is tied to what the firmware has started | **can read it,** if the firmware starts that system: with Secure Boot on every signed one, also those with known holes |
+| Somebody who opens the computer and has some minutes | gets nothing by simple means | **can read the chip,** as the variable is not encrypted |
+
+So without a TPM the secret helps against a changed disk, and no longer against somebody with the
+computer, a screwdriver and time. They still do not have the password; but then it is as strong as
+the password alone, which is how it is on most Linux systems today. An old version still cannot be
+started for an installation that exists, as long as nobody changes the variable.
+
+Most computers since about 2016 have a TPM 2.0. In some it is switched off in the settings of the
+firmware. If there is none, the installer says so in the step "Encryption", and where to look for
+it.
+
+### When the recovery key is needed
+
+Whenever the computer has lost its secret, or never had it:
+
+- **after an update of the firmware (BIOS, UEFI), on some computers:** it clears the TPM or the
+  EFI variables;
+- after the settings of the firmware were reset, or its battery was taken out;
+- after the TPM was cleared in the settings ("security chip");
+- with a new mainboard;
+- with the disk in another computer.
+
+The screen for the disk password says so itself, in place of "wrong password":
+
+  > This computer has lost its part of the key, so your password alone is not enough. Please type
+  > your **recovery key**.
+  >
+  > This is normal after an update or a reset of the firmware (BIOS), with a new mainboard, or when
+  > the disk was moved to another computer. **If nothing of this has happened, switch the computer
+  > off and type nothing:** somebody may have changed it.
+
+The help has a page with the same list, and with what to do **before** an update of the firmware:
+have the recovery key at hand, not on this computer. Where the system makes such an update itself,
+it asks for that first.
+
+**What happens then,** for instance with the disk in a new computer:
+
+1. `ochra-boot` does not know this installation. It makes a new secret for it, and hands that to
+   the system, marked as new.
+2. The user types the recovery key, and the data partition opens.
+3. **The number comes back from the data partition.** If this version is lower, it closes the
+   partition again and says which version is needed. Otherwise it leaves the number for
+   `ochra-boot`, which takes it over at the next start. It takes only a higher one than its own,
+   so nobody can lower it in this way.
+4. The system asks for a password, the old one or a new one, and makes a new way in from that
+   password and the new secret. The old one, which belonged to the lost secret, is removed.
+5. From the next start on **the password is enough again.** The recovery key stays as it was.
+   Settings can make a new one, which ends the old one.
 
 **Ordinary updates** leave the security version as it is, and the previous version stays on the
 other slot until the next update.
@@ -259,6 +360,14 @@ None of it exists, and none is planned before stage 7, except the first:
 
 ## Open
 
+- **The TPM:** the number, which the running system may read; the secret, which it must get only
+  from `ochra-boot`, and which should be tied to what the firmware has started, so that no other
+  system gets it. To be checked against the specification (`TPM2_NV_WriteLock`,
+  `TPM2_NV_ReadLock`, a policy on PCRs), and tried in QEMU with a software TPM. What is tied to
+  the firmware's own state is lost with each of its updates, and not only on some computers: how
+  strict it can be has to be tried, too.
+- **Two installations on one computer,** of which one is older on purpose: by the rule above the
+  older one cannot begin without ending the other. Is that wanted?
 - **The ESP of a computer with Windows** has often only 100 MB. Four sets of Limine, kernel and
   initramfs have to fit beside Windows' own files, or OchraOS makes an ESP of its own. Today a
   set is below 5 MB, but it will grow with the drivers.

@@ -41,9 +41,14 @@ are examples, not decisions.
   explains how to make some in Windows, which knows its own files.
 - **Erasing a disk that holds anything is never selected beforehand:** not Windows, not another
   system, not a partition with files. The user has to choose it, and to confirm it in the summary.
-- **Encryption is on by default.** It covers the data partition (A/B) or the whole system (Classic),
-  not the system image, which is public and signed. The installer goes on only after the user has
-  confirmed that the recovery key is saved.
+- **Encryption is on by default.** It covers the data partition (A/B) or the whole system
+  (Classic), not the system image, which is public and signed.
+- **The recovery key has to be copied for real.** It is needed not only when the password is
+  forgotten, but also after many a repair or update of the firmware (`docs/updates.md`, "When the
+  recovery key is needed"). A tick at "I have saved it" proves nothing. So the installer hides the
+  key and asks for **two of its groups, chosen at random.** If one is wrong, it shows the key
+  again, and then asks for two others. It does not offer to save the key on the disk that it
+  opens.
 - **SSH:** only on a server, only with a key. Without a key it does not start.
 
 ### A laptop without its charger
@@ -129,8 +134,50 @@ another disk.
 What does not come back in Classic: packages that the user installed. The installer saves their
 list, to install them again.
 
+### An old USB stick
+
+Every image has a security version, and every computer with A/B a lowest one allowed
+(`docs/updates.md`, "No way back to an old version"). The installer compares the two before the
+first write.
+
+| The stick is | "Keep my files" | "Erase the disk" |
+| --- | --- | --- |
+| new enough | goes on | goes on |
+| too old | **refused.** For an existing installation the number never goes down, so the new system would not start; and its known hole would meet the user's files. The installer says that a newer stick is needed, and which version | a warning that this version has a known hole; the user may go on |
+| unknown, as the number cannot be read | **refused,** with one exception (below) | the same warning; the user may go on |
+
+**Where the number comes from.** The installer cannot read it by itself: the EFI variable can be
+seen only before a system runs. The `ochra-boot` on the stick reads it, or the value in the TPM,
+and hands it over on the kernel's command line. The second place is the data partition, as soon as
+it is unlocked, which is the first step of "keep my files" anyway. If the two differ, the higher
+one counts.
+
+**When it cannot be read:**
+
+- No number, and no OchraOS on the disk: a new computer. There is nothing to compare.
+- No number, but OchraOS is there (the firmware was reset or updated, the TPM cleared, or the disk
+  comes from another computer): then the secret of the installation is gone as well, and the data
+  partition opens only with the recovery key. The number in it counts.
+- None there either, or it is damaged: **unknown counts as "too old".** The manifests in the slots
+  are no help, as they may be the old ones that somebody has put there. The exception: if the
+  update server says that the stick has the newest release, nothing newer can have been there, and
+  the installation goes on.
+
+**After "erase" with an old stick:**
+
+1. At the first start `ochra-boot` says that this is an older version and that the files from
+   before will be lost for good. "Switch off" is chosen beforehand; to go on, somebody has to type
+   a word. Only then the way to the old data is destroyed, and the old version may begin
+   (`docs/updates.md`).
+2. Right after the first login, before Ochra Welcome, the system offers the update. It does so at
+   every login until it is done; without a network it says that it needs one. On a server the text
+   at login says it.
+
 ### Open
 
+- **Classic has no security version,** as no manifest of ours covers it (`docs/updates.md`,
+  "Open"). With an old USB stick the installer can only compare the releases in `/etc/os-release`.
+  Is a warning enough there?
 - Partition sizes: when there is an image of the desktop (`docs/updates.md`).
 - The USB stick would have to carry two images, desktop and server, to install both without a
   network. Or it carries the desktop, and there is a smaller one for servers.
@@ -147,6 +194,11 @@ be changed later in Settings.
 4. **Applications,** with recipes for Windows programs.
 5. **Habits:** what starts with the computer, what happens when windows are closed, crash reports.
 
+- **After five days it reminds of the recovery key,** once: is it still at hand? Who wants can
+  check it by typing the whole key, which is tried on the data partition. (Not two groups as in
+  the installer: for that the system would have to keep something of each group, and a short group
+  is quickly guessed.) Who does not find it makes a new one there. "Later" asks again after a
+  week. On a server the text at login says it.
 - There is **one set of keyboard shortcuts,** whatever the layout. More may come later.
 - **Nothing starts by itself** unless the user allowed it, even if the program asks for it.
 - **Closing the last window ends the application.** This can be switched off.
