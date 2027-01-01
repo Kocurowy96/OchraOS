@@ -26,7 +26,7 @@ use log::debug;
 use ochra_frame::task;
 use ochra_frame::user_mode::UserContext;
 
-use super::{Exit, Process, Report, Request, exit, notify_parent, number, store, tasks};
+use super::{Change, Exit, Process, Request, exit, notify_parent, number, store, tasks};
 use crate::cpu_time::Reading;
 use crate::errno::{EAGAIN, ENOMEM, ERESTARTNOINTR, Errno};
 use crate::sched::{self, UserThread};
@@ -304,7 +304,7 @@ impl Process {
     /// `SIGCONT` may come at any moment.
     fn stopped_now(&self, threads: &mut Threads) -> Option<u8> {
         let signal = threads.all_stopped()?;
-        *self.report.lock() = Some(Report::Stopped(signal));
+        *self.report.lock() = Some(Change::Stopped(signal));
         Some(signal)
     }
 
@@ -314,7 +314,7 @@ impl Process {
             self.id,
             self.name()
         );
-        notify_parent(self, signal::child_stopped(self, Some(signal)));
+        notify_parent(self, signal::child_info(self, Change::Stopped(signal)));
     }
 
     /// `SIGCONT` was sent: a stopped process runs again, and its parent hears of it.
@@ -326,14 +326,14 @@ impl Process {
             }
             let was_stopped = core::mem::take(&mut threads.stopped);
             if was_stopped {
-                *self.report.lock() = Some(Report::Continued);
+                *self.report.lock() = Some(Change::Continued);
             }
             was_stopped
         });
         self.resumed.wake_all();
         if was_stopped {
             debug!("process {} ({}) continued", self.id, self.name());
-            notify_parent(self, signal::child_stopped(self, None));
+            notify_parent(self, signal::child_info(self, Change::Continued));
         }
     }
 }

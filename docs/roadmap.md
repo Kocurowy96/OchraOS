@@ -182,8 +182,8 @@ Checklist (the decisions behind it are in `docs/decisions.md`, 2026-12-23):
 - [ ] P4: what event loops need, then python:
   - [x] P4a1: `epoll`, `eventfd`, `timerfd`; wait queues that also tell watches
         (`docs/events.md`)
-  - [ ] P4a2: `pidfd`, `waitid`, process numbers that are used again; of the sockets only
-        `socketpair`
+  - [x] P4a2: process numbers that are used again; `pidfd`, `waitid`
+  - [ ] P4a3: of the sockets only `socketpair`, with `sendmsg` and `recvmsg`
   - [ ] P4b: python with threads, asyncio, `multiprocessing` (the `fork` method), sqlite3, file
         locks, and chosen modules of CPython's own tests, with the reason for each test left out
 - [ ] P5: the OOM killer with `oom_score_adj`, `MADV_FREE`; `switch_root` and `root=UUID=` with
@@ -197,7 +197,8 @@ virtio-net, virtio-blk and virtio-scsi (the same queues; many virtual machines o
 disks only through the last one), TCP/IP (e.g. smoltcp), sockets (also what python's
 `forkserver` needs: AF_UNIX with names, and `SCM_RIGHTS`), own init in Rust
 (`ochra-init`), cgroups v2 (`ochra-init` puts every service in a group of its own, so it can
-be limited and stopped whole).
+be limited and stopped whole). What `pidfd` still lacks of Linux 6.12: `PIDFD_THREAD`,
+`pidfd_getfd` and `/proc/<pid>/fdinfo` (`docs/processes.md`).
 
 **Done when:** `pacman -S` downloads a package from the internet and installs it. The
 kernel only has to run pacman and its libraries (libarchive, gpgme for the signatures)

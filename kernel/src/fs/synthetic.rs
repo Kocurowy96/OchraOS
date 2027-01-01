@@ -13,6 +13,7 @@ use core::any::Any;
 
 use crate::errno::{EBADF, EINVAL, ENOENT, EPERM, ESRCH, Errno};
 use crate::file::{File, flags};
+use crate::process::number::Identity;
 use crate::sched::Mutex;
 use crate::vfs::{DirectoryEntry, Inode, InodeRef, Metadata, Path, Timestamp, mode};
 
@@ -47,6 +48,19 @@ pub trait Listing: Send + Sync {
             .find(|entry| entry.name == name)
             .map(|entry| entry.inode)
             .ok_or(ENOENT)
+    }
+
+    /// Whose directory it is, for `/proc/<pid>`.
+    fn process(&self) -> Option<Identity> {
+        None
+    }
+}
+
+/// The process whose directory `inode` is, if it is `/proc/<pid>`.
+pub fn process_of(inode: &InodeRef) -> Option<Identity> {
+    match &inode.as_any().downcast_ref::<Node>()?.kind {
+        Kind::Directory(listing) => listing.process(),
+        _ => None,
     }
 }
 

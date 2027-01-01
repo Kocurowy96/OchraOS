@@ -7,9 +7,11 @@ use alloc::sync::Arc;
 
 use ochra_frame::user_mode::UserContext;
 
+use super::files::open_file;
 use super::system::read_timespec;
 use super::{SyscallResult, current, current_thread, read_user, write_user};
-use crate::errno::{EAGAIN, EINTR, EINVAL, EPERM, ERESTARTNOHAND, ESRCH, Errno};
+use crate::errno::{EAGAIN, EBADF, EINTR, EINVAL, EPERM, ERESTARTNOHAND, ESRCH, Errno};
+use crate::fs::synthetic;
 use crate::process::{self, Process};
 use crate::sched::{self, UserThread, WaitQueue};
 use crate::signal::{
@@ -229,7 +231,6 @@ pub fn rt_sigreturn(context: &mut UserContext) -> SyscallResult {
     signal::sigreturn(&*current()?, &*current_thread()?, context)
 }
 
-/// Sends `number` (0: only check that the targets exist) to `targets`.
 /// Whom a `kill` reaches, which decides how refusals are reported (Linux's
 /// `kill_something_info`): for one process, its error; for a group, success if the signal
 /// reached anyone; for everyone (-1), refusals do not count at all.
@@ -352,21 +353,98 @@ fn signal_thread(process: Option<u32>, thread: u32, number: u64) -> SyscallResul
             Some(UserThread { process, thread })
         }),
     };
-    let target = target.ok_or(ESRCH)?;
+    send_to_thread(&sender, &target.ok_or(ESRCH)?, number, None)
+}
+
+/// Sends signal `number` (0: only checks) to one thread. Without `info`, that of `tkill`.
+fn send_to_thread(
+    sender: &Process,
+    target: &UserThread,
+    number: u64,
+    info: Option<Info>,
+) -> SyscallResult {
     let signal = match number {
         0 => None,
         number => Some(signal_number(number)?),
     };
     let own = current_thread()?.credentials.lock().clone();
     let theirs = target.thread.credentials.lock().clone();
-    may_signal(&sender, &own, &target.process, &theirs, signal)?;
+    may_signal(sender, &own, &target.process, &theirs, signal)?;
     if let Some(signal) = signal {
-        let info = Info::Sent {
+        let info = info.unwrap_or(Info::Sent {
             code: code::SI_TKILL,
             sender: sender.id,
             user: own.user,
-        };
+        });
         signal::send_to_thread(&target.process, &target.thread, signal, info);
     }
     Ok(0)
+}
+
+/// `pidfd_send_signal(pidfd, sig, info, flags)`: `kill` for the process that a descriptor stands
+/// for, and for no other: `ESRCH` once its parent has waited for it, whoever has its number then.
+/// The descriptor itself gives no rights. They are checked each time, as `kill` does.
+///
+/// A descriptor of the directory `/proc/<pid>` will do, too: that is how it was before
+/// `pidfd_open`.
+pub fn pidfd_send_signal(fd: u64, number: u64, info: u64, send_flags: u64) -> SyscallResult {
+    // Only to the main thread, to the process as a whole (also without a flag), or to the
+    // process group that has its name.
+    const PIDFD_SIGNAL_THREAD: u32 = 1;
+    const PIDFD_SIGNAL_THREAD_GROUP: u32 = 2;
+    const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 4;
+    const KNOWN: u32 = PIDFD_SIGNAL_THREAD | PIDFD_SIGNAL_THREAD_GROUP | PIDFD_SIGNAL_PROCESS_GROUP;
+    let send_flags = send_flags as u32;
+    if send_flags & !KNOWN != 0 || send_flags.count_ones() > 1 {
+        return Err(EINVAL);
+    }
+    let file = open_file(fd)?;
+    let whom = file.file.process().or_else(|| {
+        let directory = file.file.directory()?;
+        synthetic::process_of(directory.inode())
+    });
+    let whom = whom.ok_or(EBADF)?;
+    let sender = current()?;
+    let to_group = send_flags == PIDFD_SIGNAL_PROCESS_GROUP;
+    let to_itself = sender.identity() == whom && !to_group;
+    let info = match info {
+        0 => None,
+        address => Some(read_info(address, number, to_itself)?),
+    };
+    if to_group {
+        let members = process::matching(|target| target.group_identity() == whom);
+        let info = info.unwrap_or_else(|| signal::from_user(&sender));
+        return send_to(&sender, &members, number, info, Reach::Group);
+    }
+    let process = process::find_again(whom).ok_or(ESRCH)?;
+    if send_flags == PIDFD_SIGNAL_THREAD {
+        let thread = process.main();
+        return send_to_thread(&sender, &UserThread { process, thread }, number, info);
+    }
+    let info = info.unwrap_or_else(|| signal::from_user(&sender));
+    send_to(&sender, &[process], number, info, Reach::One)
+}
+
+/// The `siginfo_t` that a program made for signal `number`. To others it may not pretend that the
+/// signal comes from the kernel or from `kill` (codes from 0 on), or from `tkill`.
+fn read_info(address: u64, number: u64, to_itself: bool) -> Result<Info, Errno> {
+    let mut bytes = [0; 128];
+    read_user(&mut bytes, address)?;
+    let word = |offset: usize| {
+        let bytes = bytes[offset..][..4].try_into().expect("4 bytes");
+        u32::from_le_bytes(bytes)
+    };
+    if u64::from(word(0)) != number {
+        return Err(EINVAL);
+    }
+    let code = word(8) as i32;
+    if !to_itself && (code >= 0 || code == code::SI_TKILL) {
+        return Err(EPERM);
+    }
+    Ok(Info::Queued {
+        code,
+        sender: word(16),
+        user: word(20),
+        value: u64::from(word(24)) | u64::from(word(28)) << 32,
+    })
 }

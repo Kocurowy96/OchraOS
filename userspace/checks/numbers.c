@@ -13,11 +13,13 @@
 //
 // Covered: pid_max (proc_sys_kernel(5)); EAGAIN from fork(2) and clone(2), and that they work
 // again; groups, sessions and zombies that keep a number; threads and execve(2) that give one
-// back; a terminal, wait4(2) and /proc that remember an old one; fork and exit on all CPUs.
+// back; a terminal, wait4(2), /proc and pidfd_open(2) that remember an old one, also thousands of
+// descriptors at once; fork and exit on all CPUs.
 
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -28,6 +30,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -434,6 +437,117 @@ static void in_proc(void) {
     close(directory);
 }
 
+static int open_process(pid_t pid) {
+    return syscall(SYS_pidfd_open, pid, 0);
+}
+
+static int send(int fd, int signal) {
+    return syscall(SYS_pidfd_send_signal, fd, signal, NULL, 0);
+}
+
+static int send_to_group(int fd, int signal) {
+    return syscall(SYS_pidfd_send_signal, fd, signal, NULL, 4);
+}
+
+static int is_hung_up(int fd) {
+    struct pollfd entry = {.fd = fd, .events = POLLIN};
+    return poll(&entry, 1, 0) == 1 && entry.revents == (POLLIN | POLLHUP);
+}
+
+// A descriptor of a process that is gone, and another process with its number.
+static void descriptors(void) {
+    allow(1);
+    pid_t old = idle_child();
+    int fd = open_process(old);
+    setpgid(old, old);
+    expect("a descriptor", fd >= 0 && send(fd, 0) == 0 && send_to_group(fd, 0) == 0);
+    end_child(old);
+    expect("it keeps no number", !no_number_left());
+    pid_t next = idle_child();
+    expect("the next child has the number", next == old);
+    expect("no signal reaches it", send(fd, SIGKILL) == -1 && errno == ESRCH);
+    expect("no check either", send(fd, 0) == -1 && errno == ESRCH);
+    setpgid(next, next);
+    expect("nor does one for its group", send_to_group(fd, SIGKILL) == -1 && errno == ESRCH);
+    siginfo_t info;
+    kill(next, SIGSTOP);
+    waitid(P_PID, next, &info, WSTOPPED | WNOWAIT);
+    expect("waitid does not take it for the old one",
+           waitid(P_PIDFD, fd, &info, WEXITED | WSTOPPED | WNOHANG) == -1 && errno == ECHILD);
+    expect("the old one is gone", is_hung_up(fd));
+    int another = open_process(next);
+    struct pollfd entry = {.fd = another, .events = POLLIN};
+    expect("the next one is not", poll(&entry, 1, 0) == 0 && send(another, SIGKILL) == 0);
+    expect("its own descriptor is for it",
+           waitid(P_PIDFD, another, &info, WEXITED) == 0 && info.si_pid == next);
+    close(fd);
+    close(another);
+}
+
+// Thousands of processes that are gone, each with a descriptor that is still open.
+static void many_descriptors(void) {
+    enum { MANY = 3000 };
+    struct rlimit limit = {MANY + 100, MANY + 100};
+    expect("so many descriptors", setrlimit(RLIMIT_NOFILE, &limit) == 0);
+    static int all[MANY];
+    int opened = 0, gone = 0;
+    for (int i = 0; i < MANY; i++) {
+        // No memory is copied for it, so this takes a fraction of the time of fork.
+        pid_t child = vfork();
+        if (child == 0) {
+            _exit(0);
+        }
+        all[i] = child > 0 ? open_process(child) : -1;
+        opened += all[i] >= 0;
+        waitpid(child, NULL, 0);
+    }
+    for (int i = 0; i < MANY; i++) {
+        gone += is_hung_up(all[i]) && send(all[i], 0) == -1 && errno == ESRCH;
+    }
+    expect("a descriptor of each", opened == MANY);
+    expect("all of them are gone", gone == MANY);
+    pid_t child = idle_child();
+    expect("and there is a number for the next one", child > 0);
+    end_child(child);
+}
+
+// Each worker sends SIGKILL to its old children, whose numbers the others' children have by then.
+static void killers(void) {
+    allow(7);
+    shared->wrong = shared->rounds = 0;
+    long long end = now_ms() + 400;
+    pid_t workers[3];
+    for (int i = 0; i < 3; i++) {
+        workers[i] = fork_soon();
+        if (workers[i] == 0) {
+            int old[16];
+            for (int j = 0; j < 16; j++) {
+                old[j] = -1;
+            }
+            for (int round = 0; now_ms() < end; round++) {
+                pid_t child = idle_child();
+                int *fd = &old[round % 16], status = 0;
+                close(*fd);
+                *fd = open_process(child);
+                for (int j = 0; j < 16; j++) {
+                    shared->wrong += old[j] != *fd && old[j] >= 0 && send(old[j], SIGKILL) == 0;
+                }
+                // It can only have ended by what its own parent sends it.
+                send(*fd, SIGTERM);
+                shared->wrong += waitpid(child, &status, 0) != child || !WIFSIGNALED(status) ||
+                                 WTERMSIG(status) != SIGTERM;
+                shared->rounds++;
+            }
+            _exit(0);
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        waitpid(workers[i], NULL, 0);
+    }
+    expect("many were killed", shared->rounds > 30);
+    expect("and no one else", shared->wrong == 0);
+}
+
 static atomic_int go_on[8];
 
 static void *until_told(void *argument) {
@@ -616,6 +730,10 @@ int main(int count, char **arguments) {
     allow(3);
     in_child("threads that wait", waiting_threads);
     in_proc();
+    descriptors();
+    allow(3);
+    in_child("many descriptors", many_descriptors);
+    killers();
     allow(5);
     in_child("threads in /proc", threads);
     allow(2);

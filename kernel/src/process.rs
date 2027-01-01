@@ -38,13 +38,14 @@ use ochra_frame::user_mode::UserContext;
 use crate::cpu_time::{Reading, Split};
 use crate::errno::{EACCES, EAGAIN, ECHILD, ENOMEM, EPERM, ESRCH, Errno};
 use crate::exec::{Strings, load_program};
-use crate::file::FdTable;
+use crate::file::{Descriptor, FdTable, OpenFile};
 use crate::futex;
 use crate::limits::Limits;
 use crate::memory::{AddressSpace, FaultError, Touch};
+use crate::pidfd::{Life, ProcessFile, Stage};
 use crate::pressure;
 use crate::sched::{self, UserThread, WaitQueue};
-use crate::signal::{self, AlternateStack, SIGCHLD, Signals};
+use crate::signal::{self, AlternateStack, SIGCHLD, Signals, code};
 use crate::syscall::write_user;
 use crate::thread::Thread;
 use crate::timers::{self, Timers};
@@ -77,8 +78,8 @@ pub struct Process {
     /// Whether the process has called `execve` (its parent may no longer move it to another
     /// group, `setpgid` gives `EACCES`).
     executed: AtomicBool,
-    /// That it stopped or continued, if `wait4` has not reported that yet.
-    report: IrqMutex<Option<Report>>,
+    /// That it stopped or continued, if `wait4` has not reported that yet. (Its end is in `exit`.)
+    report: IrqMutex<Option<Change>>,
     /// Woken when the process is continued. (Whoever ends it wakes the threads themselves.)
     resumed: WaitQueue,
     /// When it started, in monotonic nanoseconds (`/proc/<pid>/stat`).
@@ -105,6 +106,8 @@ pub struct Process {
     pub files: IrqMutex<FdTable>,
     /// How the process ended, once it has.
     exit: IrqMutex<Option<Exit>>,
+    /// The same for descriptors of the process, which may outlive this record (`pidfd.rs`).
+    pub life: Arc<Life>,
     /// The parent is gone and nobody will `wait4`: the process is removed when it exits.
     orphan: AtomicBool,
     /// Woken when a child exits (`wait4` waits here).
@@ -167,11 +170,34 @@ struct Accounts {
     children: Usage,
 }
 
-/// What the parent's `wait4` has yet to see.
+/// What happened to a process, for its parent.
 #[derive(Clone, Copy)]
-enum Report {
+pub enum Change {
+    Ended(Exit),
+    /// By this signal.
     Stopped(u8),
     Continued,
+}
+
+impl Change {
+    /// The status word of `wait4`, as the `W*` macros decode it.
+    pub fn wait_status(self) -> u32 {
+        match self {
+            Self::Ended(exit) => exit.wait_status(),
+            Self::Stopped(signal) => u32::from(signal) << 8 | 0x7f,
+            Self::Continued => 0xffff,
+        }
+    }
+
+    /// The same in the two parts that `siginfo_t` has for it: `si_code` and `si_status`.
+    pub fn code_and_status(self) -> (i32, i32) {
+        match self {
+            Self::Ended(Exit::Status(status)) => (code::CLD_EXITED, status.into()),
+            Self::Ended(Exit::Signal(signal)) => (code::CLD_KILLED, signal.into()),
+            Self::Stopped(signal) => (code::CLD_STOPPED, signal.into()),
+            Self::Continued => (code::CLD_CONTINUED, signal::SIGCONT.into()),
+        }
+    }
 }
 
 /// How a process ended (what `wait4` reports).
@@ -278,6 +304,8 @@ impl Process {
         self.session.give_up();
         self.main().number.give_up();
         self.own.give_up();
+        // Last: whoever hears of this may count on the number being free.
+        self.life.advance(Stage::Gone);
     }
 
     /// The address space; `ESRCH` once the process has exited (it never runs then).
@@ -378,6 +406,7 @@ impl Process {
             space: IrqMutex::new(Some(space)),
             files: IrqMutex::new(FdTable::default()),
             exit: IrqMutex::new(None),
+            life: Arc::new(Life::new()),
             orphan: AtomicBool::new(false),
             children_changed: WaitQueue::new(),
             threads: IrqMutex::new(Threads::new(main)),
@@ -496,6 +525,8 @@ pub struct Request {
     /// Where to write its ID: in the caller's memory, and in its own.
     pub id_for_parent: Option<u64>,
     pub id_for_child: Option<u64>,
+    /// Where to write a descriptor of the new process (`CLONE_PIDFD`).
+    pub descriptor: Option<u64>,
     /// See [`Thread::clear_at_end`].
     pub clear_at_end: Option<u64>,
 }
@@ -566,9 +597,19 @@ pub fn fork(
     let child = Arc::new(child);
     let user = main_thread_of(child.clone());
     let tables = space.tables.clone();
-    let Some(task) = sched::fork_task(tables, context, request.differences, user, reserve) else {
-        space.leave();
-        return Err(ENOMEM);
+    // The last two things that can fail, before anyone can find the child.
+    let task = sched::fork_task(tables, context, request.differences, user, reserve)
+        .ok_or(ENOMEM)
+        .and_then(|task| match request.descriptor {
+            Some(address) => give_descriptor(parent, &child, address).map(|()| task),
+            None => Ok(task),
+        });
+    let task = match task {
+        Ok(task) => task,
+        Err(error) => {
+            space.leave();
+            return Err(error);
+        }
     };
     if let Some(address) = request.id_for_parent {
         let _ = write_user(address, &child.id.to_le_bytes());
@@ -582,6 +623,24 @@ pub fn fork(
         });
     }
     Ok(child.id)
+}
+
+/// Gives `process` a descriptor of `child`, and writes its number to `address`.
+fn give_descriptor(process: &Process, child: &Process, address: u64) -> Result<(), Errno> {
+    let file = OpenFile::new(ProcessFile::new(child), 0);
+    let descriptor = Descriptor {
+        file: file.clone(),
+        close_on_exec: true,
+    };
+    let fd = process.files.lock().insert(descriptor, 0)?;
+    write_user(address, &(fd as u32).to_le_bytes()).inspect_err(|_| {
+        // Unless another thread has closed it and uses the number for something else.
+        let mut table = process.files.lock();
+        let ours = table.get(fd).is_ok_and(|it| Arc::ptr_eq(&it.file, &file));
+        let removed = ours.then(|| table.remove(fd));
+        drop(table);
+        drop(removed);
+    })
 }
 
 /// Writes `bytes` into the memory of a process that does not run yet, as if it did so itself:
@@ -748,9 +807,11 @@ fn exit(process: Arc<Process>, exit: Exit) -> ! {
         signal::send_to_group(group, signal::SIGHUP, signal::from_kernel());
         signal::send_to_group(group, signal::SIGCONT, signal::from_kernel());
     }
+    process.life.advance(Stage::Ended);
     match parent {
         Some(parent) => {
-            signal::send(&parent, SIGCHLD, signal::child_info(&process, exit));
+            let info = signal::child_info(&process, Change::Ended(exit));
+            signal::send(&parent, SIGCHLD, info);
             parent.children_changed.wake_all();
         }
         None => KERNEL_CHILDREN.wake_all(),
@@ -775,7 +836,7 @@ fn leave_filesystems(process: &Process) {
     drop((program, cwd, own_root));
 }
 
-/// Which children `wait4` waits for. Not by number: while it sleeps, another thread may wait for
+/// Which children `wait` waits for. Not by number: while it sleeps, another thread may wait for
 /// the same child, and a new one get its number.
 #[derive(Clone, Copy)]
 pub enum Selector {
@@ -800,24 +861,38 @@ impl Selector {
     }
 }
 
-/// What `wait4` reports besides exits (`WUNTRACED`, `WCONTINUED`).
+/// What `wait` looks for, and how.
 #[derive(Clone, Copy, Default)]
 pub struct WaitFor {
+    /// Children that ended (`WEXITED`), stopped (`WSTOPPED`), continued (`WCONTINUED`).
+    pub ended: bool,
     pub stopped: bool,
     pub continued: bool,
+    /// Only look: the next call finds the same (`WNOWAIT`).
+    pub keep: bool,
+    /// Do not wait if nothing has happened yet (`WNOHANG`).
+    pub no_hang: bool,
 }
 
-/// `wait4`: waits for a child of `process` that matches `selector` to exit (or stop or
-/// continue, if `also` asks), and returns its ID, its status word, and what it and its own
-/// children used. An exited child is removed
-/// from the table. With `no_hang`, returns `None` at once if nothing happened. A signal ends
+/// What `wait` found.
+pub struct Found {
+    pub child: u32,
+    /// Its real user.
+    pub user: u32,
+    pub change: Change,
+    /// What it used, and its own children.
+    pub usage: Usage,
+}
+
+/// `wait4` and `waitid`: waits until something happens to a child of `process` that matches
+/// `selector`. A child that has ended is then removed from the table. `None` if nothing happened
+/// and the caller does not want to wait; `ECHILD` if there is no child to wait for. A signal ends
 /// the wait (`ERESTARTSYS`).
 pub fn wait(
     process: &Process,
     selector: Selector,
-    also: WaitFor,
-    no_hang: bool,
-) -> Result<Option<(u32, u32, Usage)>, Errno> {
+    options: WaitFor,
+) -> Result<Option<Found>, Errno> {
     process.children_changed.wait_interruptible(|| {
         let mut table = TABLE.lock();
         let matches = |child: &Process| {
@@ -834,34 +909,44 @@ pub fn wait(
             if !matches(child) {
                 continue;
             }
-            any = true;
             if let Some(exit) = child.exit() {
-                found = Some((child.clone(), exit.wait_status(), true));
-                break;
+                if options.ended {
+                    found = Some((child.clone(), Change::Ended(exit)));
+                    break;
+                }
+                // Nothing else will happen to it, so it is not worth waiting for.
+                continue;
             }
+            any = true;
             let mut report = child.report.lock();
-            let status = match *report {
-                // As the `W*` macros decode it: 0x7f marks "stopped", 0xffff "continued".
-                Some(Report::Stopped(signal)) if also.stopped => u32::from(signal) << 8 | 0x7f,
-                Some(Report::Continued) if also.continued => 0xffff,
+            let change = match *report {
+                Some(change @ Change::Stopped(_)) if options.stopped => change,
+                Some(change @ Change::Continued) if options.continued => change,
                 _ => continue,
             };
-            *report = None;
-            found = Some((child.clone(), status, false));
+            if !options.keep {
+                *report = None;
+            }
+            found = Some((child.clone(), change));
             break;
         }
         match found {
-            Some((child, status, exited)) => {
+            Some((child, change)) => {
                 let mut usage = child.usage();
                 usage.add(&child.children_usage());
-                if exited {
+                if matches!(change, Change::Ended(_)) && !options.keep {
                     forget(&mut table, child.id);
                     process.accounts.lock().children.add(&usage);
                 }
-                Some(Ok(Some((child.id, status, usage))))
+                Some(Ok(Some(Found {
+                    child: child.id,
+                    user: child.credentials().user,
+                    change,
+                    usage,
+                })))
             }
             None if !any => Some(Err(ECHILD)),
-            None if no_hang => Some(Ok(None)),
+            None if options.no_hang => Some(Ok(None)),
             None => None,
         }
     })?

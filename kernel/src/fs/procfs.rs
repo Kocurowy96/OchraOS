@@ -179,8 +179,7 @@ pub fn may_inspect(target: &Process) -> Result<(), Errno> {
 /// has a file of an old process open must not see into the one that has its number now.
 #[derive(Clone)]
 struct Subject {
-    id: u32,
-    process: Weak<Process>,
+    process: Identity,
     /// For the files in `/proc/<pid>/task/<tid>`.
     thread: Option<Weak<Thread>>,
 }
@@ -204,17 +203,14 @@ impl core::ops::Deref for Seen {
 impl Subject {
     fn new(process: &Arc<Process>) -> Self {
         Self {
-            id: process.id,
-            process: Arc::downgrade(process),
+            process: process.identity(),
             thread: None,
         }
     }
 
     /// A process exists until its parent has waited for it, a thread until it ends.
     fn find(&self) -> Result<Seen, Errno> {
-        let process = process::find(self.id)
-            .filter(|process| core::ptr::eq(Arc::as_ptr(process), self.process.as_ptr()))
-            .ok_or(ENOENT)?;
+        let process = process::find_again(self.process).ok_or(ENOENT)?;
         let thread = match &self.thread {
             None => process.main(),
             Some(thread) => {
@@ -243,7 +239,7 @@ impl Subject {
         const OF_THREAD: u64 = 0x800;
         match self.thread.as_ref().and_then(Weak::upgrade) {
             Some(thread) => u64::from(thread.id()) << 16 | OF_THREAD,
-            None => u64::from(self.id) << 16,
+            None => u64::from(self.process.number()) << 16,
         }
     }
 }
@@ -454,7 +450,7 @@ impl ProcessDirectory {
                     Box::new(move || Ok((subject.read()?.thread.name() + "\n").into_bytes()))
                 },
                 Arc::new(move |name| match process::current() {
-                    Some(current) if current.id == subject.id => {
+                    Some(current) if current.identity() == subject.process => {
                         let name = String::from_utf8_lossy(name);
                         subject.find()?.thread.set_name(&name);
                         Ok(())
@@ -502,6 +498,10 @@ impl Listing for ProcessDirectory {
     fn lookup(&self, name: &str) -> Result<InodeRef, Errno> {
         let file = self.files().find(|file| file.name == name);
         self.make(file.ok_or(ENOENT)?)
+    }
+
+    fn process(&self) -> Option<Identity> {
+        self.0.thread.is_none().then_some(self.0.process)
     }
 }
 

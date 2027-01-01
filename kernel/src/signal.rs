@@ -52,7 +52,7 @@ use crate::errno::{
 use crate::futex;
 use crate::memory::FaultError;
 use crate::process::number::Identity;
-use crate::process::{self, Exit, Order, Process};
+use crate::process::{self, Change, Exit, Order, Process};
 use crate::syscall::{read_user, write_user};
 use crate::thread::{self, Thread};
 use crate::timers;
@@ -158,6 +158,14 @@ pub enum Info {
     /// Sent by a process (`kill`: `SI_USER`, `tkill`: `SI_TKILL`) or by the kernel. With the
     /// sender's real user.
     Sent { code: i32, sender: u32, user: u32 },
+    /// Made up by the program that sent it, as `sigqueue` does: who it says it is, and a value
+    /// along with it.
+    Queued {
+        code: i32,
+        sender: u32,
+        user: u32,
+        value: u64,
+    },
     /// A child exited (`SIGCHLD`): its real user, and the CPU time it used in ticks.
     Child {
         code: i32,
@@ -202,6 +210,17 @@ impl Info {
             Self::Sent { code, sender, user } => {
                 bytes[16..20].copy_from_slice(&sender.to_le_bytes());
                 bytes[20..24].copy_from_slice(&user.to_le_bytes());
+                code
+            }
+            Self::Queued {
+                code,
+                sender,
+                user,
+                value,
+            } => {
+                bytes[16..20].copy_from_slice(&sender.to_le_bytes());
+                bytes[20..24].copy_from_slice(&user.to_le_bytes());
+                bytes[24..32].copy_from_slice(&value.to_le_bytes());
                 code
             }
             Self::Child {
@@ -1080,25 +1099,9 @@ fn bad_frame(process: &Process, thread: &Thread) -> Errno {
     EFAULT
 }
 
-/// The `SIGCHLD` information for a child that stopped (`signal`) or continued (`None`).
-pub fn child_stopped(child: &Process, signal: Option<u8>) -> Info {
-    let (code, status) = match signal {
-        Some(signal) => (code::CLD_STOPPED, i32::from(signal)),
-        None => (code::CLD_CONTINUED, i32::from(SIGCONT)),
-    };
-    child_changed(child, code, status)
-}
-
-/// The `si_code` of a `SIGCHLD` and the status for a child that ended with `exit`.
-pub fn child_info(child: &Process, exit: Exit) -> Info {
-    let (code, status) = match exit {
-        Exit::Status(status) => (code::CLD_EXITED, i32::from(status)),
-        Exit::Signal(signal) => (code::CLD_KILLED, i32::from(signal)),
-    };
-    child_changed(child, code, status)
-}
-
-fn child_changed(child: &Process, code: i32, status: i32) -> Info {
+/// The information of the `SIGCHLD` that tells of a `change` of `child`.
+pub fn child_info(child: &Process, change: Change) -> Info {
+    let (code, status) = change.code_and_status();
     let time = child.cpu_time();
     Info::Child {
         code,

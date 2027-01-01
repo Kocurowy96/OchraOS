@@ -37,6 +37,7 @@ mod logger;
 mod memory;
 mod nvme;
 mod pci;
+mod pidfd;
 mod pipe;
 mod pressure;
 mod process;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Process syscalls: `execve`, `exit`, `wait4`, IDs, and per-thread settings. `fork` and its
-//! relatives are in `clone.rs`.
+//! Process syscalls: `execve`, `exit`, `wait4` and `waitid`, IDs, `pidfd_open`, and per-thread
+//! settings. `fork` and its relatives are in `clone.rs`.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -11,13 +11,20 @@ use log::{debug, info};
 use ochra_frame::user_mode::UserContext;
 use ochra_frame::{random, task};
 
+use super::events::descriptor;
+use super::files::open_file;
 use super::usage::rusage;
 use super::{SyscallResult, current, current_thread, read_string, read_u64, read_user, write_user};
-use crate::errno::{E2BIG, EFAULT, EINVAL, ENAMETOOLONG, ENOENT, EPERM, ESRCH, Errno};
+use crate::errno::{
+    E2BIG, EAGAIN, EBADF, EFAULT, EINVAL, ENAMETOOLONG, ENOENT, EPERM, ESRCH, Errno,
+};
 use crate::exec::Strings;
+use crate::file::flags;
 use crate::memory::STACK_LIMIT;
-use crate::process::{self, Exit, Selector};
-use crate::signal::MAX_SIGNAL;
+use crate::pidfd::ProcessFile;
+use crate::pressure;
+use crate::process::{self, Exit, Found, Selector, WaitFor};
+use crate::signal::{MAX_SIGNAL, SIGCHLD};
 use crate::thread;
 
 /// Longest path `execve` takes, with its NUL (Linux's `PATH_MAX`).
@@ -91,18 +98,39 @@ pub fn exit_group(status: i32) -> SyscallResult {
     Ok(0)
 }
 
+/// The options of `wait4` and `waitid` (`include/uapi/linux/wait.h`).
+mod option {
+    pub const WNOHANG: u32 = 1;
+    /// Children that stopped; `wait4` calls it `WUNTRACED`.
+    pub const WSTOPPED: u32 = 2;
+    /// Those that ended, which `wait4` always reports.
+    pub const WEXITED: u32 = 4;
+    pub const WCONTINUED: u32 = 8;
+    /// Leave the child as it is.
+    pub const WNOWAIT: u32 = 0x100_0000;
+    /// Which children count: those of the calling thread only (`__WNOTHREAD`); and those that
+    /// end without `SIGCHLD` (`__WALL`, `__WCLONE`), which there are none of. All children are
+    /// those of the process here.
+    pub const WHOSE: u32 = 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
+}
+
+/// What the options ask for, apart from children that ended.
+fn wait_for(options: u32) -> WaitFor {
+    WaitFor {
+        ended: options & option::WEXITED != 0,
+        stopped: options & option::WSTOPPED != 0,
+        continued: options & option::WCONTINUED != 0,
+        keep: options & option::WNOWAIT != 0,
+        no_hang: options & option::WNOHANG != 0,
+    }
+}
+
 /// `wait4(pid, wstatus, options, rusage)`.
 pub fn wait4(pid: i64, status: u64, options: u64, usage: u64) -> SyscallResult {
-    const WNOHANG: u64 = 1;
-    /// Also report children that stopped, and that continued.
-    const WUNTRACED: u64 = 2;
-    const WCONTINUED: u64 = 8;
-    // Which children count: those of the calling thread only; and those that end without
-    // `SIGCHLD`, which there are none of. All children are those of the process here.
-    const WNOTHREAD: u64 = 0x2000_0000;
-    const WALL: u64 = 0x4000_0000;
-    const WCLONE: u64 = 0x8000_0000;
-    if options & !(WNOHANG | WUNTRACED | WCONTINUED | WNOTHREAD | WALL | WCLONE) != 0 {
+    use option::*;
+    // An `int`.
+    let options = options as u32;
+    if options & !(WNOHANG | WSTOPPED | WCONTINUED | WHOSE) != 0 {
         return Err(EINVAL);
     }
     let process = current()?;
@@ -112,22 +140,96 @@ pub fn wait4(pid: i64, status: u64, options: u64, usage: u64) -> SyscallResult {
         pid if pid < -1 => Selector::group(pid.unsigned_abs() as u32)?,
         pid => Selector::process(pid as u32)?,
     };
-    let also = process::WaitFor {
-        stopped: options & WUNTRACED != 0,
-        continued: options & WCONTINUED != 0,
-    };
-    let Some((child, word, used)) =
-        process::wait(&process, selector, also, options & WNOHANG != 0)?
-    else {
+    let Some(found) = process::wait(&process, selector, wait_for(options | WEXITED))? else {
         return Ok(0);
     };
     if status != 0 {
-        write_user(status, &word.to_le_bytes())?;
+        write_user(status, &found.change.wait_status().to_le_bytes())?;
     }
     if usage != 0 {
-        write_user(usage, &rusage(&used))?;
+        write_user(usage, &rusage(&found.usage))?;
     }
-    Ok(u64::from(child))
+    Ok(u64::from(found.child))
+}
+
+/// `waitid(idtype, id, infop, options, rusage)`: `wait4` with more to choose from. The caller
+/// says which changes it wants to hear of, can only look (`WNOWAIT`), and can name the child by
+/// a descriptor. The answer is a `siginfo_t`, as that of the child's `SIGCHLD`.
+pub fn waitid(id_type: u64, id: u64, info: u64, options: u64, usage: u64) -> SyscallResult {
+    let found = wait_by_type(id_type as u32, id as i32, options as u32);
+    let mut bytes = [0; 28];
+    if let Ok(Some(found)) = &found {
+        if usage != 0 {
+            write_user(usage, &rusage(&found.usage))?;
+        }
+        let (code, status) = found.change.code_and_status();
+        bytes[0..4].copy_from_slice(&i32::from(SIGCHLD).to_le_bytes());
+        bytes[8..12].copy_from_slice(&code.to_le_bytes());
+        bytes[16..20].copy_from_slice(&found.child.to_le_bytes());
+        bytes[20..24].copy_from_slice(&found.user.to_le_bytes());
+        bytes[24..28].copy_from_slice(&status.to_le_bytes());
+    }
+    // Zeros if nothing was found: that is how the program tells. Only the fields that count
+    // here, not what is between and behind them.
+    if info != 0 {
+        write_user(info, &bytes[..12])?;
+        write_user(info.wrapping_add(16), &bytes[16..])?;
+    }
+    found.map(|_| 0)
+}
+
+fn wait_by_type(id_type: u32, id: i32, options: u32) -> Result<Option<Found>, Errno> {
+    use option::*;
+    const P_ALL: u32 = 0;
+    const P_PID: u32 = 1;
+    const P_PGID: u32 = 2;
+    const P_PIDFD: u32 = 3;
+    const CHANGES: u32 = WEXITED | WSTOPPED | WCONTINUED;
+    if options & !(CHANGES | WNOHANG | WNOWAIT | WHOSE) != 0 || options & CHANGES == 0 {
+        return Err(EINVAL);
+    }
+    let process = current()?;
+    let number = || u32::try_from(id).map_err(|_| EINVAL);
+    let mut wanted = wait_for(options);
+    let mut nonblocking = false;
+    let selector = match id_type {
+        P_ALL => Selector::Any,
+        P_PID if id > 0 => Selector::process(number()?)?,
+        P_PGID if id == 0 => Selector::Group(process.group_identity()),
+        P_PGID => Selector::group(number()?)?,
+        P_PIDFD => {
+            let file = open_file(number()?.into())?;
+            // With `O_NONBLOCK` it does not wait either, but says so in another way.
+            nonblocking = file.nonblocking() && !wanted.no_hang;
+            wanted.no_hang |= nonblocking;
+            Selector::Process(file.file.process().ok_or(EBADF)?)
+        }
+        _ => return Err(EINVAL),
+    };
+    match process::wait(&process, selector, wanted)? {
+        None if nonblocking => Err(EAGAIN),
+        found => Ok(found),
+    }
+}
+
+/// `pidfd_open(pid, flags)`: a descriptor of the process (see `crate::pidfd`). Anyone may have
+/// one of any process: what it is good for is checked when it is used.
+pub fn pidfd_open(pid: u64, open_flags: u64) -> SyscallResult {
+    // `PIDFD_NONBLOCK`. Linux 6.12 also knows `PIDFD_THREAD`, for a single thread. That is a known
+    // difference (`docs/processes.md`), planned for stage 5.
+    if open_flags as u32 & !flags::O_NONBLOCK != 0 {
+        return Err(EINVAL);
+    }
+    let pid = u32::try_from(pid as i32).ok().filter(|&pid| pid != 0);
+    let pid = pid.ok_or(EINVAL)?;
+    pressure::check()?;
+    let Some(process) = process::find(pid) else {
+        // The number may be that of a thread that is not the main one.
+        return Err(process::find_thread(pid).map_or(ESRCH, |_| EINVAL));
+    };
+    // It is never left open for another program by mistake.
+    let open_flags = open_flags as u32 | flags::O_CLOEXEC;
+    descriptor(ProcessFile::new(&process), open_flags)
 }
 
 /// `getpid()`.

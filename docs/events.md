@@ -12,6 +12,7 @@ and the system calls in `kernel/src/syscall/{poll,events}.rs`.
 | `epoll` | the kernel remembers the files, and looks only at those where something happened |
 | `eventfd` | a counter as a file: "there is something to do", between threads or processes |
 | `timerfd` | a timer as a file |
+| `pidfd` | a process as a file, which is ready when the process has ended (`docs/processes.md`) |
 
 Every file that can be waited for has one or more **wait queues** and a function `poll`, which
 tells what it is ready for now. Whoever changes something in the file first changes it, then wakes
@@ -157,7 +158,7 @@ Timers are as precise as the tick, 10 ms.
 - Linux 7 saves the wake-up for a write to a pipe that still has data, if all epolls on it are
   level-triggered; older versions and OchraOS do not. It shows only for an epoll with `EPOLLET` on
   top of a level-triggered one.
-- `/proc/<pid>/fdinfo` and `poll` on files in `/proc` are not there yet.
+- `/proc/<pid>/fdinfo` (stage 5) and `poll` on files in `/proc` are not there yet.
 
 ## Tests
 

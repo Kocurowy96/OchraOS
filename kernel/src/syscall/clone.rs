@@ -30,6 +30,7 @@ mod flag {
     pub const FS: u64 = 0x200;
     pub const FILES: u64 = 0x400;
     pub const SIGHAND: u64 = 0x800;
+    pub const PIDFD: u64 = 0x1000;
     pub const PTRACE: u64 = 0x2000;
     pub const VFORK: u64 = 0x4000;
     pub const THREAD: u64 = 0x1_0000;
@@ -57,6 +58,7 @@ mod flag {
 #[derive(Clone, Copy, Debug, Default)]
 struct Arguments {
     flags: u64,
+    pidfd: u64,
     child_tid: u64,
     parent_tid: u64,
     exit_signal: u64,
@@ -105,6 +107,8 @@ pub fn clone(
         context,
         &Arguments {
             flags: flags & !flag::SIGNAL,
+            // It has no argument of its own here.
+            pidfd: parent_tid,
             child_tid,
             parent_tid,
             exit_signal: flags & flag::SIGNAL,
@@ -140,7 +144,7 @@ pub fn clone3(context: &UserContext, address: u64, size: u64) -> SyscallResult {
     }
     let [
         flags,
-        _pidfd,
+        pidfd,
         child_tid,
         parent_tid,
         exit_signal,
@@ -167,6 +171,7 @@ pub fn clone3(context: &UserContext, address: u64, size: u64) -> SyscallResult {
         context,
         &Arguments {
             flags,
+            pidfd,
             child_tid,
             parent_tid,
             exit_signal,
@@ -177,12 +182,14 @@ pub fn clone3(context: &UserContext, address: u64, size: u64) -> SyscallResult {
 }
 
 fn run(context: &UserContext, arguments: &Arguments) -> SyscallResult {
-    let has = |flag: u64| arguments.flags & flag != 0;
+    let has = |flags: u64| arguments.flags & flags == flags;
     let is_thread = has(flag::THREAD);
     // These are Linux's rules.
     if is_thread && !has(flag::SIGHAND)
         || has(flag::SIGHAND) && !has(flag::VM)
         || has(flag::SIGHAND) && has(flag::CLEAR_SIGHAND)
+        || has(flag::PIDFD) && has(flag::DETACHED)
+        || has(flag::PIDFD | flag::PARENT_SETTID) && arguments.pidfd == arguments.parent_tid
     {
         return Err(EINVAL);
     }
@@ -191,7 +198,7 @@ fn run(context: &UserContext, arguments: &Arguments) -> SyscallResult {
     let possible = match is_thread {
         true => rest == flag::THREAD | flag::SHARED_BY_THREADS,
         false => {
-            rest & !(flag::VM | flag::VFORK | flag::CLEAR_SIGHAND) == 0
+            rest & !(flag::VM | flag::VFORK | flag::CLEAR_SIGHAND | flag::PIDFD) == 0
                 && arguments.exit_signal == u64::from(SIGCHLD)
         }
     };
@@ -213,6 +220,7 @@ fn run(context: &UserContext, arguments: &Arguments) -> SyscallResult {
         },
         id_for_parent: if_asked(flag::PARENT_SETTID, arguments.parent_tid),
         id_for_child: if_asked(flag::CHILD_SETTID, arguments.child_tid),
+        descriptor: if_asked(flag::PIDFD, arguments.pidfd),
         clear_at_end: if_asked(flag::CHILD_CLEARTID, arguments.child_tid),
     };
     let (process, thread) = (current()?, current_thread()?);

@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# What pidfd_root.c prints on Linux, as root (it must also exit with 0). Lines that
+# start with # at the top are not part of it. CI checks this against the host under sudo.
+root may signal user 4001: 0
+and user 4002: 0
+user 4001 may signal its own: 0
+but not 4002: -1 errno 1
+nor root: -1 errno 1
+only SIGCONT, as all are in one session: 0
+it may open one of 4002: yes
+which is no use: -1 errno 1
+as 4002, with root as the real user: -1 errno 1
+as 4002: -1 errno 1
+its own: 0
+as root again: 0
+it was killed: 9
+the user of the child: yes

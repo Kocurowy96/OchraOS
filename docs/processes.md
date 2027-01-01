@@ -51,7 +51,8 @@ Who keeps a number for longer than one look at the process table, and how:
 | `wait4` for one child or a group, while it sleeps | an identity, looked up once at the start |
 | groups that an exit leaves stopped and orphaned | identities; they get their signals after the table is unlocked |
 | the parent's number | only the number: children get a new parent before it is free |
-| a file or directory of `/proc/<pid>` that is open | a weak reference to the process, and to the thread |
+| a descriptor of a process (`pidfd`) | an identity, and a share in a small record of its end (below) |
+| a file or directory of `/proc/<pid>` that is open | an identity, and a weak reference to the thread |
 | a timer that signals one thread | a weak reference to the thread |
 | the sender in `siginfo` | only the number, as on Linux: it says who it was |
 
@@ -69,6 +70,51 @@ first are full. Giving a number back frees no memory and waits for nothing, as i
 interrupt handler or under any other lock. The search goes on under the lock: with all but one of
 the 4 million in use it takes 6 microseconds (self-test, in the kernel compiled for debugging).
 
+### A process as a descriptor
+
+`pidfd_open`, or `clone` with `CLONE_PIDFD`, gives a descriptor that means the same process for
+ever (`kernel/src/pidfd.rs`). Event loops use it: the end of a child is one more file to wait for
+with `poll` or `epoll`, next to their sockets and timers.
+
+A program may have thousands of them for processes that are long gone, and all that time they must
+cost nobody anything that is scarce. So the descriptor keeps neither the number nor the process's
+record, but two small things:
+
+- the **identity**, to find the process as long as there is one;
+- a share in the process's **`Life`**: how far it has come, and a queue of those who wait for the
+  next step. It is the only part of a process that can outlive it.
+
+The end of a process has **two moments**, often far apart, and the descriptor tells of each:
+
+1. **It has ended** (`Ended`): all its threads are gone, and it is a zombie until somebody waits
+   for it. The descriptor is ready from now on. **The number is still taken:** `kill` finds the
+   zombie, and no new process gets its number.
+2. **It has been collected** (`Gone`): its parent has waited for it, or there is nobody who ever
+   will. Now the number is free, and nothing leads to the process any more.
+
+| The process | Its number | `poll` says | `waitid(P_PIDFD)` by its parent | `pidfd_send_signal` |
+| --- | --- | --- | --- | --- |
+| runs, or is stopped | taken | nothing | waits | sends it |
+| has ended | **still taken** | `POLLIN` | takes it | 0, without effect, as `kill` |
+| has been collected | free, perhaps somebody else's | `POLLIN` and `POLLHUP` | `ECHILD` | `ESRCH`, whoever has the number now |
+
+- The order at the first moment: the exit status is there, then the descriptor is ready, then the
+  parent gets `SIGCHLD`. Who was woken by the descriptor finds the child with `WNOHANG`.
+- At the second: the number is free, then `POLLHUP` is told.
+- **It gives no rights.** Anyone may open one of any process. At every signal the sender's user is
+  checked as it is then, as for `kill`; so a program that has given up root cannot use what it
+  opened before.
+- A program may make up the `siginfo_t` of its signal, but to others it cannot pretend that the
+  kernel, `kill` or `tkill` has sent it.
+
+**Known differences from Linux 6.12,** which is our target; all are planned for stage 5:
+
+| Missing | Here | What it needs |
+| --- | --- | --- |
+| descriptors of a single thread: `PIDFD_THREAD`, and `CLONE_PIDFD` together with `CLONE_THREAD` (both since Linux 6.9) | `EINVAL` | a `Life` for each thread, too |
+| `pidfd_getfd`, a copy of another process's descriptor | `ENOSYS` | the check of `/proc/<pid>/fd` (`may_inspect`), and the same rules as `SCM_RIGHTS`, which comes in stage 5 |
+| `/proc/<pid>/fdinfo`, where the C library looks up the number for a descriptor (`pidfd_getpid`) | no such directory | the number as the reader sees it, -1 once the process has been collected |
+
 ### Starting one
 
 `clone3`, `clone`, `fork` and `vfork` (`kernel/src/syscall/clone.rs`) all lead to one of two
@@ -85,6 +131,9 @@ use no others.
 With `CLONE_VFORK` the parent sleeps until the child has started another program or has ended.
 Nothing of its memory has to be copied, and the child may use its stack. That makes starting a
 program from a large one much cheaper.
+
+With `CLONE_PIDFD` the parent gets a descriptor of the new process together with its number. If
+there is no room for it, or no place to write it to, no process is started.
 
 The new thread gets its stack, its thread pointer (the FS register, where thread-local variables
 are) and a word in memory: when it ends, the kernel sets that word to 0 and wakes whoever waits
@@ -110,8 +159,8 @@ that sleep in a syscall give it up.
 ### Locks
 
 Locks are taken in this order: the process table, a process's list of threads, its signals, a
-thread's own signals. That of the numbers in use comes after all others. Sending a signal allocates nothing, as it may happen in an interrupt or
-when there is no memory left.
+thread's own signals. That of the numbers in use comes after all others. Sending a signal
+allocates nothing, as it may happen in an interrupt or when there is no memory left.
 
 ## Starting a program
 
@@ -161,7 +210,7 @@ Every lock of a C library is built on it; a lock nobody waits for never enters t
   used (`si_uid`, `si_utime`, `si_stime`).
 - `sigwait` and its relatives (`rt_sigtimedwait`) take a signal without a handler. A thread that
   waits like this for a blocked signal counts as one that can take it.
-- Not there: queued real-time signals (one of each kind can be pending), `sigqueue`, `waitid`.
+- Not there: queued real-time signals (one of each kind can be pending), `sigqueue`.
 
 ## Timers
 

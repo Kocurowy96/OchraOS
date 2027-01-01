@@ -26,6 +26,7 @@ use crate::errno::{
 };
 use crate::pipe::Pipe;
 use crate::pressure;
+use crate::process::number::Identity;
 use crate::sched::WaitQueue;
 use crate::timerfd::TimerFile;
 use crate::vfs::{Credentials, InodeRef, Metadata, NewNode, Path, mode};
@@ -113,6 +114,11 @@ pub trait File: Send + Sync {
 
     /// For a timer (`timerfd_create`): that.
     fn timer(&self) -> Option<&TimerFile> {
+        None
+    }
+
+    /// For a process (`pidfd_open`): who it is, or was.
+    fn process(&self) -> Option<Identity> {
         None
     }
 

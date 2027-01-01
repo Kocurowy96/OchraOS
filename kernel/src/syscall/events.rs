@@ -34,7 +34,7 @@ fn checked_flags(given: u64) -> Result<u32, Errno> {
 }
 
 /// A descriptor for a new file.
-fn descriptor(file: Arc<dyn File>, open_flags: u32) -> SyscallResult {
+pub(super) fn descriptor(file: Arc<dyn File>, open_flags: u32) -> SyscallResult {
     let descriptor = Descriptor {
         file: OpenFile::new(file, open_flags),
         close_on_exec: open_flags & flags::O_CLOEXEC != 0,

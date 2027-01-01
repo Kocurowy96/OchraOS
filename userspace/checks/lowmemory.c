@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +28,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -440,6 +442,16 @@ static int watch_one(void) {
                : 0;
 }
 
+// A child with a descriptor, which stays when the child is gone.
+static int child_one(void) {
+    int fd = -1;
+    pid_t child = syscall(SYS_clone, CLONE_PIDFD | SIGCHLD, NULL, &fd, NULL, 0);
+    if (child == 0) {
+        _exit(0);
+    }
+    return child < 0 || waitpid(child, NULL, 0) != child ? -1 : fd;
+}
+
 // Every second page with other rights, so that no two areas can be merged.
 static int map_one(void) {
     static int number;
@@ -469,6 +481,10 @@ static void map_many(void) {
 
 static void watch_many(void) {
     until_no_memory("epolls with a counter and a timer", watch_one);
+}
+
+static void leave_children(void) {
+    until_no_memory("children that left a descriptor", child_one);
 }
 
 static void too_large(void) {
@@ -973,6 +989,7 @@ int main(void) {
     expect("too many full pipes: ENOMEM", succeeded(run(fill_pipes)));
     expect("too many areas: ENOMEM", succeeded(run(map_many)));
     expect("too many epolls: ENOMEM", succeeded(run(watch_many)));
+    expect("too many children: ENOMEM", succeeded(run(leave_children)));
     expect("too many files: ENOMEM", succeeded(run(create_many)));
     expect("a program starts again", succeeded(run(clean_up)));
 

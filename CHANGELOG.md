@@ -27,7 +27,8 @@ Stage 4, full userspace (in progress).
 - Programs can have several threads, which run on several CPUs at once: those of C libraries
   (`pthread`), and python's. `sort` uses them for large files.
 - Programs that wait for many things at once, such as servers and event loops, can use `epoll`,
-  `eventfd` and `timerfd`.
+  `eventfd` and `timerfd`. With `pidfd` they can wait for the end of other programs in the same way,
+  and send them signals that never reach the wrong one.
 - Starting a program from a large one is fast (`vfork`, `posix_spawn`): nothing is copied.
 - `statx`, `statfs`, `fallocate`, `copy_file_range`, `sendfile`, named pipes (`mkfifo`),
   `chroot`, `O_PATH`, and paths like `/dev/fd/63` and `/proc/self/fd/0`.

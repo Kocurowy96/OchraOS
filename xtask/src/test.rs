@@ -156,7 +156,7 @@ const CASES: &[Case] = &[
             "init: here-document with 42",
             "init: files ochra tree/branch tree/link note",
             "init: /tmp holds 2 entries again",
-            "numbers: all 70 checks passed",
+            "numbers: all 90 checks passed",
             // The disks: /proc/partitions as Linux formats it, the block device files, and
             // the pattern partitions read whole (their checksums: `check_partition_sums`).
             "major minor  #blocks  name",
@@ -435,7 +435,7 @@ const CASES: &[Case] = &[
             "shell answers 43 without memory",
             "lowmemory: it is over, shell?",
             "shell answers 44 as before",
-            "lowmemory: all 50 checks passed",
+            "lowmemory: all 51 checks passed",
         ],
         anywhere: &["boot finished, idling"],
     },
@@ -447,7 +447,7 @@ const CASES: &[Case] = &[
         initramfs: true,
         profile: Profile::Release,
         expected: &[
-            "numbers: all 70 checks passed",
+            "numbers: all 90 checks passed",
             "blockdev: all 180 checks passed",
             "ext4: all checks passed (",
             "erofs: all checks passed (",
@@ -460,7 +460,7 @@ const CASES: &[Case] = &[
             "shell answers 45 while watched",
             "shell answers 43 without memory",
             "shell answers 44 as before",
-            "lowmemory: all 70 checks passed",
+            "lowmemory: all 71 checks passed",
         ],
         anywhere: &["boot finished, idling"],
     },

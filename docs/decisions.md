@@ -4,6 +4,8 @@ Short record of what was decided and why. Newest first.
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| 2027-01-01 | A `pidfd` keeps the identity of the process and a share in a small record of its end (`Life`), not the process's own record, not even weakly | a weak `Arc` keeps the memory of the whole record. A program with thousands of descriptors of dead processes now costs a few hundred bytes for each, and no numbers |
+| 2027-01-01 | `PIDFD_THREAD`, `pidfd_getfd` and `/proc/<pid>/fdinfo` wait for stage 5: known differences from Linux 6.12, our target (`docs/processes.md`). The flags of `pidfd_send_signal` from Linux 6.9 work | descriptors of threads need a record of every thread's end, and `pidfd_getfd` the same rules as `SCM_RIGHTS`, which comes in stage 5; nothing in stage 4 needs them |
 | 2027-01-01 | Editions: desktop, server (headless), minimal, and a container, all from one base image. The server comes first, after stage 5, as a disk image for virtual machines | the same kernel and packages with less work than separate systems; the server needs no graphics |
 | 2027-01-01 | A/B only for desktop and server; minimal is always Classic | in A/B the system is a signed image that nobody can change, and "add the rest yourself" does not fit that |
 | 2027-01-01 | `ochra-boot` is a part of stage 7, in two steps: first a small program before Limine, which picks the slot, counts attempts and checks the files; the boot picker that replaces Limine later. Plan B is systemd-boot before Limine | Limine 12.11.1 counts no attempts and panics on a wrong hash instead of going on to the other slot |

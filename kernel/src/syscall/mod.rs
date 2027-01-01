@@ -201,6 +201,7 @@ mod number {
     pub const EPOLL_WAIT: u64 = 232;
     pub const EPOLL_CTL: u64 = 233;
     pub const TGKILL: u64 = 234;
+    pub const WAITID: u64 = 247;
     pub const OPENAT: u64 = 257;
     pub const MKDIRAT: u64 = 258;
     pub const MKNODAT: u64 = 259;
@@ -238,6 +239,8 @@ mod number {
     pub const PREADV2: u64 = 327;
     pub const PWRITEV2: u64 = 328;
     pub const STATX: u64 = 332;
+    pub const PIDFD_SEND_SIGNAL: u64 = 424;
+    pub const PIDFD_OPEN: u64 = 434;
     pub const CLONE3: u64 = 435;
     pub const CLOSE_RANGE: u64 = 436;
     pub const FACCESSAT2: u64 = 439;
@@ -379,6 +382,8 @@ fn dispatch(context: &mut UserContext) {
         number::EXIT => process::exit(a0 as i32),
         number::EXIT_GROUP => process::exit_group(a0 as i32),
         number::WAIT4 => process::wait4(a0 as i64, a1, a2, a3),
+        number::WAITID => process::waitid(a0, a1, a2, a3, a4),
+        number::PIDFD_OPEN => process::pidfd_open(a0, a1),
         number::GETPID => process::getpid(),
         number::GETTID => process::gettid(),
         number::GETPPID => process::getppid(),
@@ -436,6 +441,7 @@ fn dispatch(context: &mut UserContext) {
         number::RT_SIGTIMEDWAIT => signal::rt_sigtimedwait(a0, a1, a2, a3),
         number::PAUSE => signal::pause(),
         number::KILL => signal::kill(a0 as i32, a1),
+        number::PIDFD_SEND_SIGNAL => signal::pidfd_send_signal(a0, a1, a2, a3),
         number::SIGALTSTACK => signal::sigaltstack(context, a0, a1),
         number::UNAME => system::uname(a0),
         number::SETHOSTNAME => system::set_name(&hostname::HOST, a0, a1),
